@@ -1,0 +1,9 @@
+tls:
+  certificates:
+    - certFile: /certs/fullchain.crt
+      keyFile: /certs/tls.key
+  stores:
+    default:
+      defaultCertificate:
+        certFile: /certs/fullchain.crt
+        keyFile: /certs/tls.key

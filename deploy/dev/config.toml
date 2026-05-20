@@ -1,0 +1,14 @@
+rp_id = "pk.test"
+rp_name = "pk.test (dev)"
+auth_host = "auth.pk.test"
+cookie_domain = "pk.test"
+redirect_domains = ["pk.test"]
+db_path = "/data/gateway.db"
+rate_limit_per_minute = 1000   # the e2e suite logs in from one IP
+
+[public]
+hosts = ["www.pk.test"]
+
+[hosts]
+"grafana.pk.test" = "grafana"
+"n8n.pk.test" = "n8n"

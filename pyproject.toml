@@ -1,0 +1,16 @@
+[project]
+name = "passkey-gateway"
+version = "0.1.0"
+requires-python = ">=3.11"
+dependencies = [
+    "python-multipart>=0.0.34",
+    "starlette>=1.10.0",
+    "uvicorn>=0.54.0",
+    "webauthn>=3.0.1",
+]
+
+[dependency-groups]
+dev = [
+    "playwright>=1.65.2",
+    "pytest>=9.2.0",
+]

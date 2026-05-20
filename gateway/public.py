@@ -1,0 +1,266 @@
+"""Public app: the forwardAuth endpoint plus the passkey pages on the auth host."""
+
+from __future__ import annotations
+
+import secrets
+import time
+from collections import defaultdict, deque
+from urllib.parse import quote, urlsplit
+
+from starlette.applications import Starlette
+from starlette.requests import Request
+from starlette.responses import HTMLResponse, JSONResponse, PlainTextResponse, RedirectResponse, Response
+from starlette.routing import Route
+from webauthn import (generate_authentication_options, generate_registration_options,
+                      options_to_json, verify_authentication_response, verify_registration_response)
+from webauthn.helpers import base64url_to_bytes
+from webauthn.helpers.structs import (AuthenticatorSelectionCriteria, PublicKeyCredentialDescriptor,
+                                      ResidentKeyRequirement, UserVerificationRequirement)
+
+from . import pages
+from .config import Config
+from .store import Store
+
+CHALLENGE_COOKIE = "pkg_chal"
+CHALLENGE_TTL = 300
+
+
+class Challenges:
+    """In-flight WebAuthn challenges, keyed by a short-lived cookie. Lost on restart, which is fine."""
+
+    def __init__(self):
+        self.items: dict[str, tuple[float, str, bytes, int | None]] = {}
+
+    def put(self, purpose: str, challenge: bytes, invite_id: int | None = None) -> str:
+        t = time.time()
+        self.items = {k: v for k, v in self.items.items() if v[0] > t}
+        key = secrets.token_urlsafe(18)
+        self.items[key] = (t + CHALLENGE_TTL, purpose, challenge, invite_id)
+        return key
+
+    def pop(self, key: str | None, purpose: str) -> tuple[bytes, int | None] | None:
+        item = self.items.pop(key or "", None)
+        if item is None or item[0] < time.time() or item[1] != purpose:
+            return None
+        return item[2], item[3]
+
+
+class RateLimit:
+    def __init__(self, per_minute: int):
+        self.per_minute = per_minute
+        self.hits: dict[str, deque] = defaultdict(deque)
+
+    def allow(self, key: str) -> bool:
+        t = time.time()
+        q = self.hits[key]
+        while q and q[0] < t - 60:
+            q.popleft()
+        if len(q) >= self.per_minute:
+            return False
+        q.append(t)
+        return True
+
+
+def client_ip(request: Request) -> str:
+    return (request.headers.get("x-real-ip")
+            or request.headers.get("x-forwarded-for", "").split(",")[-1].strip()
+            or (request.client.host if request.client else "?"))
+
+
+def header_safe(value: str) -> str:
+    return "".join(c for c in value if 32 <= ord(c) < 127)
+
+
+def create_app(cfg: Config, store: Store) -> Starlette:
+    challenges = Challenges()
+    limiter = RateLimit(per_minute=cfg.rate_limit_per_minute)
+    site = cfg.rp_name
+
+    def safe_redirect(rd: str) -> str:
+        try:
+            u = urlsplit(rd)
+        except ValueError:
+            return "/"
+        if u.scheme == cfg.auth_scheme and u.netloc and cfg.redirect_allowed(u.netloc):
+            return rd
+        return "/"
+
+    def err(msg: str, status: int = 400, **extra) -> JSONResponse:
+        return JSONResponse({"error": msg, **extra}, status_code=status)
+
+    def with_challenge(resp: Response, key: str) -> Response:
+        resp.set_cookie(CHALLENGE_COOKIE, key, max_age=CHALLENGE_TTL, path="/api",
+                        httponly=True, secure=cfg.secure_cookies, samesite="strict")
+        return resp
+
+    def current_identity(request: Request):
+        token = request.cookies.get(cfg.cookie_name)
+        return store.identity(token, cfg.session_idle) if token else None
+
+    # ---- forwardAuth ---------------------------------------------------
+
+    async def verify(request: Request) -> Response:
+        h = request.headers
+        fwd_host = h.get("x-forwarded-host", "")
+        host = fwd_host.split(":")[0].lower()
+        if not host:
+            return PlainTextResponse("Forbidden", 403)
+        if cfg.is_public(host):
+            return Response(status_code=200)
+
+        ident = current_identity(request)
+        if ident is None:
+            target = f"{h.get('x-forwarded-proto', 'https')}://{fwd_host}{h.get('x-forwarded-uri', '/')}"
+            wants_page = (h.get("x-forwarded-method", "GET") == "GET"
+                          and (h.get("sec-fetch-mode") == "navigate" or "text/html" in h.get("accept", "")))
+            if wants_page:
+                return RedirectResponse(f"{cfg.auth_origin}/?rd={quote(target, safe='')}", 302)
+            return PlainTextResponse("Authentication required", 401)
+
+        if not ident.allows(cfg.scope_for(host)):
+            return HTMLResponse(pages.message_page(
+                "No access", f"{ident.name} is not allowed to use {host}.",
+                f"{cfg.auth_origin}/?rd={quote('https://' + fwd_host + '/', safe='')}"), 403)
+
+        return Response(status_code=200, headers={
+            "X-Auth-User": header_safe(ident.name),
+            "X-Auth-Credential": header_safe(ident.label),
+            "X-Auth-Scopes": " ".join(sorted(ident.scopes)),
+        })
+
+    # ---- pages ---------------------------------------------------------
+
+    async def index(request: Request) -> Response:
+        ident = current_identity(request)
+        rd = request.query_params.get("rd", "")
+        if ident and rd:
+            return RedirectResponse(safe_redirect(rd), 302)
+        return HTMLResponse(pages.login_page(site, ident.name if ident else None))
+
+    async def enroll(request: Request) -> Response:
+        return HTMLResponse(pages.enroll_page(site))
+
+    async def logout(request: Request) -> Response:
+        token = request.cookies.get(cfg.cookie_name)
+        if token:
+            store.delete_session(token)
+        resp = RedirectResponse("/", 303)
+        resp.delete_cookie(cfg.cookie_name, domain=cfg.cookie_domain, path="/",
+                           secure=cfg.secure_cookies, httponly=True, samesite="lax")
+        return resp
+
+    async def health(request: Request) -> Response:
+        return PlainTextResponse("ok")
+
+    # ---- WebAuthn API --------------------------------------------------
+
+    async def guarded_json(request: Request) -> dict | Response:
+        if not limiter.allow(client_ip(request)):
+            return err("Too many attempts. Wait a minute and try again.", 429)
+        try:
+            return await request.json()
+        except Exception:
+            return {}
+
+    async def login_options(request: Request) -> Response:
+        body = await guarded_json(request)
+        if isinstance(body, Response):
+            return body
+        opts = generate_authentication_options(
+            rp_id=cfg.rp_id, user_verification=UserVerificationRequirement.REQUIRED)
+        key = challenges.put("login", opts.challenge)
+        return with_challenge(Response(options_to_json(opts), media_type="application/json"), key)
+
+    async def login_verify(request: Request) -> Response:
+        body = await guarded_json(request)
+        if isinstance(body, Response):
+            return body
+        state = challenges.pop(request.cookies.get(CHALLENGE_COOKIE), "login")
+        if state is None:
+            return err("Login timed out. Try again.")
+        cred_json = body.get("credential") or {}
+        try:
+            cred = store.credential(base64url_to_bytes(cred_json.get("rawId", "")))
+        except Exception:
+            cred = None
+        if cred is None:
+            return err("This passkey is not registered here. It may have been removed.", 403)
+        try:
+            result = verify_authentication_response(
+                credential=cred_json, expected_challenge=state[0], expected_rp_id=cfg.rp_id,
+                expected_origin=cfg.auth_origin, credential_public_key=cred["public_key"],
+                credential_current_sign_count=cred["sign_count"], require_user_verification=True)
+        except Exception as e:
+            return err(f"Passkey check failed: {e}", 403)
+
+        if cred["status"] == "pending":
+            return err("This passkey has not been approved yet.", 403,
+                       pairing_code=cred["pairing_code"])
+        expired = cred["access_expires_at"] is not None and cred["access_expires_at"] <= time.time()
+        if cred["status"] != "approved" or cred["invite_revoked"] or expired:
+            return err("This passkey no longer has access.", 403)
+
+        store.record_login(cred["credential_id"], result.new_sign_count)
+        token = store.create_session(cred["credential_id"], cfg.session_max)
+        resp = JSONResponse({"redirect": safe_redirect(body.get("rd") or "")})
+        resp.set_cookie(cfg.cookie_name, token, max_age=cfg.session_max, domain=cfg.cookie_domain,
+                        path="/", secure=cfg.secure_cookies, httponly=True, samesite="lax")
+        return resp
+
+    async def enroll_options(request: Request) -> Response:
+        body = await guarded_json(request)
+        if isinstance(body, Response):
+            return body
+        invite = store.invite_for_token(str(body.get("token", "")))
+        if invite is None:
+            return err("This invite link is invalid, expired or already used.", 403)
+        existing = store.q("SELECT credential_id FROM credentials WHERE invite_id=?", invite["id"])
+        opts = generate_registration_options(
+            rp_id=cfg.rp_id, rp_name=cfg.rp_name, user_id=invite["user_handle"],
+            user_name=invite["name"], user_display_name=invite["name"],
+            authenticator_selection=AuthenticatorSelectionCriteria(
+                resident_key=ResidentKeyRequirement.REQUIRED,
+                user_verification=UserVerificationRequirement.REQUIRED),
+            exclude_credentials=[PublicKeyCredentialDescriptor(id=r["credential_id"]) for r in existing])
+        key = challenges.put("enroll", opts.challenge, invite["id"])
+        return with_challenge(Response(options_to_json(opts), media_type="application/json"), key)
+
+    async def enroll_verify(request: Request) -> Response:
+        body = await guarded_json(request)
+        if isinstance(body, Response):
+            return body
+        state = challenges.pop(request.cookies.get(CHALLENGE_COOKIE), "enroll")
+        if state is None:
+            return err("Setup timed out. Reload the page and try again.")
+        challenge, invite_id = state
+        try:
+            result = verify_registration_response(
+                credential=body.get("credential") or {}, expected_challenge=challenge,
+                expected_rp_id=cfg.rp_id, expected_origin=cfg.auth_origin,
+                require_user_verification=True)
+        except Exception as e:
+            return err(f"Passkey check failed: {e}", 403)
+        invite = store.one("SELECT * FROM invites WHERE id=?", invite_id)
+        if invite is None or invite["revoked"] or invite["link_expires_at"] < time.time():
+            return err("This invite is no longer valid.", 403)
+        try:
+            code = store.add_credential(
+                invite_id, result.credential_id, result.credential_public_key, result.sign_count,
+                str(body.get("label") or "").strip(), result.aaguid, result.credential_backed_up)
+        except ValueError as e:
+            return err(str(e), 403)
+        except Exception:
+            return err("This passkey is already registered.", 409)
+        return JSONResponse({"pairing_code": code})
+
+    return Starlette(routes=[
+        Route("/verify", verify),
+        Route("/", index),
+        Route("/enroll", enroll),
+        Route("/logout", logout, methods=["POST"]),
+        Route("/healthz", health),
+        Route("/api/login/options", login_options, methods=["POST"]),
+        Route("/api/login/verify", login_verify, methods=["POST"]),
+        Route("/api/enroll/options", enroll_options, methods=["POST"]),
+        Route("/api/enroll/verify", enroll_verify, methods=["POST"]),
+    ])

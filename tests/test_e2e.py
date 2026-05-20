@@ -1,0 +1,168 @@
+"""End-to-end test against the dev stack (deploy/dev). Start it first:
+
+    docker compose -f deploy/dev/compose.yaml up -d --build
+    uv run pytest tests/test_e2e.py
+
+Chromium resolves *.pk.test to Traefik on 127.0.0.1:8443 and trusts the dev cert
+by SPKI pin; a CDP virtual authenticator stands in for each device.
+"""
+
+from __future__ import annotations
+
+import pathlib
+import re
+import socket
+
+import pytest
+from playwright.sync_api import Page, expect, sync_playwright
+
+ADMIN = "http://127.0.0.1:8081"
+CERTS = pathlib.Path(__file__).parent.parent / "deploy/dev/certs"
+
+
+def stack_up() -> bool:
+    try:
+        socket.create_connection(("127.0.0.1", 8443), timeout=1).close()
+        return True
+    except OSError:
+        return False
+
+
+pytestmark = pytest.mark.skipif(not stack_up(), reason="dev stack not running")
+
+
+@pytest.fixture(scope="module")
+def browser():
+    spki = (CERTS / "spki.txt").read_text().strip()
+    with sync_playwright() as p:
+        b = p.chromium.launch(args=[
+            "--host-resolver-rules=MAP *.pk.test 127.0.0.1:8443",
+            f"--ignore-certificate-errors-spki-list={spki}",
+        ])
+        yield b
+        b.close()
+
+
+def device(browser) -> Page:
+    """A fresh browser profile with its own platform authenticator."""
+    page = browser.new_context().new_page()
+    cdp = page.context.new_cdp_session(page)
+    cdp.send("WebAuthn.enable")
+    cdp.send("WebAuthn.addVirtualAuthenticator", {"options": {
+        "protocol": "ctap2", "transport": "internal", "hasResidentKey": True,
+        "hasUserVerification": True, "isUserVerified": True, "automaticPresenceSimulation": True}})
+    return page
+
+
+@pytest.fixture(scope="module")
+def admin(browser) -> Page:
+    page = browser.new_context().new_page()
+    page.goto(ADMIN)
+    page.fill("input[name=password]", "devpass")
+    page.click("button")
+    expect(page.get_by_role("heading", name="Gateway admin")).to_be_visible()
+    return page
+
+
+def invite(admin: Page, name: str, scopes: str, **fields) -> str:
+    admin.goto(ADMIN)
+    form = admin.locator("form[action='/invites']")
+    form.locator("input[name=name]").fill(name)
+    form.locator("input[name=scopes]").fill(scopes)
+    for k, v in fields.items():
+        field = form.locator(f"input[name={k}]")
+        field.evaluate("el => el.removeAttribute('min')")  # allow sub-minute test periods
+        field.fill(str(v))
+    form.locator("button").click()
+    return admin.locator("#newlink").inner_text()
+
+
+def enroll(page: Page, link: str, label: str) -> str:
+    page.goto(link)
+    page.fill("#label", label)
+    page.click("#go")
+    expect(page.locator("#pcode")).to_be_visible()
+    return page.locator("#pcode").inner_text()
+
+
+def approve(admin: Page, code: str) -> None:
+    admin.goto(ADMIN)
+    row = admin.locator("tr", has_text=code)
+    row.get_by_role("button", name="Approve").click()
+
+
+def sign_in(page: Page, url: str) -> None:
+    page.goto(url)
+    expect(page).to_have_url(re.compile(r"^https://auth\.pk\.test/\?rd="))
+    page.click("#go")
+
+
+def test_full_lifecycle(browser, admin):
+    name = f"Alice-{id(browser) % 10000}"
+    link = invite(admin, name, "grafana", max_devices=2)
+    phone = device(browser)
+    code = enroll(phone, link, "Alice phone")
+
+    # Pending passkeys don't log in, and the page shows the pairing code.
+    sign_in(phone, "https://grafana.pk.test/")
+    expect(phone.locator("#pcode")).to_have_text(code)
+    expect(phone.locator("#err")).to_contain_text("not been approved")
+
+    approve(admin, code)
+
+    # Login returns the user to where they started, with identity headers upstream.
+    sign_in(phone, "https://grafana.pk.test/dash?panel=3")
+    expect(phone).to_have_url("https://grafana.pk.test/dash?panel=3")
+    expect(phone.locator("body")).to_contain_text(f"X-Auth-User: {name}")
+    expect(phone.locator("body")).to_contain_text("X-Auth-Scopes: grafana")
+
+    # Out-of-scope and unmapped (admin-only) hosts are refused.
+    assert phone.goto("https://n8n.pk.test/").status == 403
+    assert phone.goto("https://secret.pk.test/").status == 403
+    # Public host passes without a session check.
+    assert phone.goto("https://www.pk.test/").status == 200
+
+    # Storage purge: one passkey tap restores access.
+    phone.context.clear_cookies()
+    sign_in(phone, "https://grafana.pk.test/")
+    expect(phone).to_have_url("https://grafana.pk.test/")
+
+    # Scope change applies to the live session.
+    admin.goto(ADMIN)
+    card = admin.locator(".card", has_text=name).last
+    card.locator("input[name=scopes]").fill("grafana n8n")
+    card.get_by_role("button", name="Set scopes").click()
+    assert phone.goto("https://n8n.pk.test/").status == 200
+
+    # Revocation is immediate: the session dies and login is refused.
+    admin.goto(ADMIN)
+    admin.locator(".card", has_text=name).last.get_by_role("button", name="Revoke").first.click()
+    sign_in(phone, "https://grafana.pk.test/")
+    expect(phone.locator("#err")).to_contain_text("no longer has access")
+
+
+def test_open_redirect_blocked(browser, admin):
+    link = invite(admin, "Bob", "grafana")
+    page = device(browser)
+    approve(admin, enroll(page, link, "Bob laptop"))
+    page.goto("https://auth.pk.test/?rd=https://evil.example/")
+    page.click("#go")
+    expect(page).to_have_url("https://auth.pk.test/")
+
+
+def test_access_period_expires(browser, admin):
+    link = invite(admin, "Carol", "grafana", access_days=0.00002)  # ~2 seconds
+    page = device(browser)
+    approve(admin, enroll(page, link, "Carol tablet"))
+    page.wait_for_timeout(2500)
+    sign_in(page, "https://grafana.pk.test/")
+    expect(page.locator("#err")).to_contain_text("no longer has access")
+
+
+def test_device_cap(browser, admin):
+    link = invite(admin, "Dave", "grafana", max_devices=1)
+    enroll(device(browser), link, "Dave one")
+    second = device(browser)
+    second.goto(link)
+    second.click("#go")
+    expect(second.locator("#err")).to_contain_text("invalid, expired or already used")

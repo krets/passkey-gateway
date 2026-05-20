@@ -1,0 +1,64 @@
+# Production stack for the home lab (underlord). Copy .env.example to .env first.
+name: edge
+
+services:
+  traefik:
+    image: traefik:v3
+    restart: unless-stopped
+    command:
+      - --providers.docker=true
+      - --providers.docker.exposedbydefault=false
+      - --providers.docker.network=edge
+      - --providers.file.filename=/etc/traefik/dynamic.yml
+      - --entrypoints.web.address=:80
+      - --entrypoints.web.http.redirections.entrypoint.to=websecure
+      - --entrypoints.web.http.redirections.entrypoint.scheme=https
+      - --entrypoints.websecure.address=:443
+      # Default-closed: every router on :443 goes through the gateway.
+      - --entrypoints.websecure.http.middlewares=passkey-auth@docker
+      - --entrypoints.websecure.http.tls.certresolver=le
+      - --entrypoints.websecure.http.tls.domains[0].main=${DOMAIN}
+      - --entrypoints.websecure.http.tls.domains[0].sans=*.${DOMAIN}
+      - --certificatesresolvers.le.acme.email=${ACME_EMAIL}
+      - --certificatesresolvers.le.acme.storage=/letsencrypt/acme.json
+      - --certificatesresolvers.le.acme.dnschallenge.provider=${DNS_PROVIDER}
+    env_file: .env          # DNS provider API credentials, e.g. CF_DNS_API_TOKEN
+    environment:
+      DOMAIN: ${DOMAIN}
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      - ./traefik/dynamic.yml:/etc/traefik/dynamic.yml:ro
+      - letsencrypt:/letsencrypt
+    networks: [edge]
+
+  gateway:
+    build: ..
+    restart: unless-stopped
+    environment:
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:?set ADMIN_PASSWORD in .env}
+    volumes:
+      - ./config.toml:/config/config.toml:ro
+      - gateway-data:/data
+    # Admin UI on the LAN only. Docker-published ports bypass ufw/firewalld INPUT
+    # rules, so bind to the LAN address rather than relying on the host firewall.
+    ports:
+      - "${ADMIN_BIND_IP:?set ADMIN_BIND_IP}:8081:8081"
+    labels:
+      - traefik.enable=true
+      - traefik.http.routers.auth.rule=Host(`auth.${DOMAIN}`) && !PathPrefix(`/verify`)
+      - traefik.http.routers.auth.entrypoints=websecure
+      - traefik.http.services.auth.loadbalancer.server.port=8080
+      - traefik.http.middlewares.passkey-auth.forwardauth.address=http://gateway:8080/verify
+      - traefik.http.middlewares.passkey-auth.forwardauth.authResponseHeaders=X-Auth-User,X-Auth-Credential,X-Auth-Scopes
+    networks: [edge]
+
+volumes:
+  letsencrypt:
+  gateway-data:
+
+networks:
+  edge:
+    name: edge

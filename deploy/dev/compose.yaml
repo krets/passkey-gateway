@@ -1,0 +1,58 @@
+# Dev stack on *.pk.test with a local CA. Browser maps *.pk.test -> 127.0.0.1:8443.
+name: pkdev
+
+services:
+  traefik:
+    image: traefik:v3
+    command:
+      - --providers.docker=true
+      - --providers.docker.exposedbydefault=false
+      - --providers.docker.network=pkdev
+      - --providers.docker.constraints=Label(`com.docker.compose.project`,`pkdev`)
+      - --providers.file.filename=/etc/traefik/dynamic.yml
+      - --entrypoints.websecure.address=:443
+      - --entrypoints.websecure.http.middlewares=passkey-auth@docker
+      - --entrypoints.websecure.http.tls=true
+    ports: ["127.0.0.1:8443:443"]
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      - ./dynamic.yml:/etc/traefik/dynamic.yml:ro
+      - ./certs:/certs:ro
+    networks: [pkdev]
+
+  gateway:
+    build: ../..
+    environment:
+      ADMIN_PASSWORD: devpass
+    volumes:
+      - ./config.toml:/config/config.toml:ro
+    ports: ["127.0.0.1:8081:8081"]
+    labels:
+      - traefik.enable=true
+      - traefik.http.routers.auth.rule=Host(`auth.pk.test`) && !PathPrefix(`/verify`)
+      - traefik.http.routers.auth.entrypoints=websecure
+      - traefik.http.services.auth.loadbalancer.server.port=8080
+      - traefik.http.middlewares.passkey-auth.forwardauth.address=http://gateway:8080/verify
+      - traefik.http.middlewares.passkey-auth.forwardauth.authResponseHeaders=X-Auth-User,X-Auth-Credential,X-Auth-Scopes
+    networks: [pkdev]
+
+  grafana:
+    image: traefik/whoami
+    labels: [traefik.enable=true, "traefik.http.routers.grafana.rule=Host(`grafana.pk.test`)"]
+    networks: [pkdev]
+  n8n:
+    image: traefik/whoami
+    labels: [traefik.enable=true, "traefik.http.routers.n8n.rule=Host(`n8n.pk.test`)"]
+    networks: [pkdev]
+  www:
+    image: traefik/whoami
+    labels: [traefik.enable=true, "traefik.http.routers.www.rule=Host(`www.pk.test`)"]
+    networks: [pkdev]
+  secret:
+    image: traefik/whoami
+    labels: [traefik.enable=true, "traefik.http.routers.secret.rule=Host(`secret.pk.test`)"]
+    networks: [pkdev]
+
+networks:
+  pkdev:
+    name: pkdev
