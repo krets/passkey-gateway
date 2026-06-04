@@ -22,7 +22,7 @@ ALLOWED = re.compile(r"""^(
     (.+\.)?example\.(com|net|org)
   | localhost
   | (.+\.)?letsencrypt\.org
-  | ghcr\.io | docker\.io
+  | ghcr\.io | docker\.io | (.+\.)?traefik\.io
   | (.+\.)?pythonhosted\.org | pypi\.org
   | claude\.ai
 )$""", re.X | re.I)

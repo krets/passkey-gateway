@@ -1,28 +1,249 @@
 # passkey-gateway
 
-Passkey-only forwardAuth gateway for Traefik. Design: [spec.md](spec.md).
+A passkey-only [forwardAuth](https://doc.traefik.io/traefik/middlewares/http/forwardauth/)
+gateway for Traefik v3. No passwords, no user directory, no SSO provider: an invite
+becomes a person, each device enrolls its own passkey, and an admin approves it by
+pairing code. Design and rationale: [spec.md](spec.md).
 
-## Production
+## Architecture
 
-```sh
-cp .env.example .env                                          # identity, ACME, admin password
-cp docker-compose.override.example.yml docker-compose.override.yml   # your services
-cp config.example.toml config.toml                            # optional first-start seed
-docker compose up -d --build
+```
+            ┌──────────── Traefik (:443, websecure) ────────────┐
+ browser ──▶│ every router carries the passkey-auth middleware  │──▶ backends
+            └──────┬───────────────────────────────▲────────────┘     (gateway cookies stripped,
+                   │ forwardAuth /verify           │ API poll          X-Gateway-User/Scopes set)
+                   ▼                               │ (internal :8080)
+            ┌──────────────────────── gateway ─────┴───────────────┐
+            │ :8080  /verify + passkey pages on GATEWAY_AUTH_HOST  │
+            │ :8082  admin UI on GATEWAY_ADMIN_HOST (via Traefik)  │
+            │ :8081  break-glass LAN admin (optional, password)    │
+            │ SQLite: invites, passkeys, sessions, admin sessions, │
+            │ scopes, public list, discovered routers, audit log   │
+            └──────────────────────────────────────────────────────┘
 ```
 
-Services join by putting a router on the `edge` network (see `docker-compose.override.example.yml`).
-Every router on :443 is gated; give its host a scope, or it stays admin-only (`*`).
-Admin UI: `http://<ADMIN_LAN_BIND>:8081`. Issue an invite for yourself with scope `*` first.
+- **Default-closed.** The middleware sits on the `websecure` entrypoint, so every router
+  is gated. Hosts on the public list pass unchecked; hosts that match no scope pattern
+  are admin-only (`*`).
+- **Backends never see gateway cookies.** On every allow, the gateway returns the request's
+  `Cookie` header minus `GATEWAY_COOKIE_NAME`/`GATEWAY_ADMIN_COOKIE_NAME`, and Traefik
+  swaps it in because `Cookie` is listed in `authResponseHeaders` (verified against
+  Traefik 3.7). `X-Gateway-User` and `X-Gateway-Scopes` are listed too, so client-supplied
+  copies are always replaced or removed.
+- **Discovery is advisory.** The gateway polls the Traefik API to list routers and lint
+  them. Authorization never consults it; if the API is down, nothing changes except a
+  warning in the admin UI.
+
+## Deploy
+
+```sh
+cp .env.example .env                                               # identity, ACME, admin
+cp docker-compose.override.example.yml docker-compose.override.yml # your services
+cp config.example.toml config.toml                                 # optional first-start seed
+docker compose up -d --build
+docker compose exec gateway gatewayctl issue-invite --scope '*' --label me --preapprove
+```
+
+Open the printed link on your device, create the passkey, then sign in at
+`https://$GATEWAY_ADMIN_HOST/`. Everything site-specific lives in `.env` and
+`docker-compose.override.yml`, both gitignored; the tracked files contain no domain.
+
+A service joins by putting a router on the `edge` network with
+`entrypoints=websecure` (see the override example). It is admin-only until its host is
+given a scope (admin UI → Scopes, or `gatewayctl scopes add`), or put on the public list.
+
+### Certificates: Cloudflare DNS challenge, staging first
+
+Traefik requests one wildcard certificate, `TRAEFIK_CERT_DOMAIN` + `*.TRAEFIK_CERT_DOMAIN`,
+through the ACME DNS challenge (wildcards keep service names out of certificate
+transparency logs). For Cloudflare:
+
+```sh
+TRAEFIK_DNS_PROVIDER=cloudflare
+CF_DNS_API_TOKEN=...       # API token with Zone:DNS:Edit on the zone
+TRAEFIK_ACME_EMAIL=admin@example.com
+TRAEFIK_CERT_DOMAIN=example.com
+TRAEFIK_ACME_CA_SERVER=https://acme-staging-v02.api.letsencrypt.org/directory
+```
+
+Start on the **staging CA** (as `.env.example` does): Let's Encrypt's production rate
+limits are easy to hit while DNS or tokens are wrong. Once staging issues a certificate,
+remove `TRAEFIK_ACME_CA_SERVER` (production is the default), delete the staging
+`acme.json` (`docker compose down && docker volume rm edge_letsencrypt`) and start again.
+Other lego DNS providers work the same way; add their credential variables to the
+`traefik` service in your override.
+
+`acme.json` holds the account key and certificates. It lives in the `letsencrypt` named
+volume so it survives container rebuilds; Traefik creates it with mode `600` and refuses
+to use it otherwise. If you switch to a bind mount, create it first: `touch acme.json &&
+chmod 600 acme.json`.
+
+### Traefik API for discovery
+
+The base compose enables the API on Traefik's internal `traefik` entrypoint (`:8080`),
+which is **not published** and has no router on `websecure`:
+
+```
+--api=true --api.insecure=true --api.dashboard=false --entrypoints.traefik.address=:8080
+```
+
+The gateway reaches it on the Docker network as `http://traefik:8080`. Never add a
+router for `api@internal` on a public entrypoint. Any container on the `edge` network can
+read the API (router names, rules, middleware config); if that matters, put Traefik and
+the gateway on a separate internal network for it.
+
+### Client IPs behind a CDN or tunnel
+
+Rate limits use the client IP. The gateway believes `X-Forwarded-For`/`X-Real-IP` only
+when the immediate peer is in `TRUSTED_PROXIES`, and then walks `X-Forwarded-For` from the
+right, skipping trusted hops. Set it to the `edge` network's subnet
+(`docker network inspect edge -f '{{(index .IPAM.Config 0).Subnet}}'`; the default
+`172.16.0.0/12` covers Docker's usual pools).
+
+If a CDN or tunnel sits in front of Traefik, tell Traefik to keep its forwarding headers
+and list the same ranges in `TRUSTED_PROXIES`:
+
+```
+--entrypoints.websecure.forwardedHeaders.trustedIPs=<CDN ranges>
+TRUSTED_PROXIES=172.16.0.0/12,<CDN ranges>
+```
+
+Without `trustedIPs`, Traefik overwrites the headers with the CDN's address and every
+user shares one rate-limit bucket.
+
+## Admin
+
+- **Admin UI over 443** at `GATEWAY_ADMIN_HOST`. Requires a normal session whose invite
+  holds `*`, then a fresh user-verifying passkey assertion from that same passkey. That
+  issues a separate admin session: host-only `Secure; HttpOnly; SameSite=Strict` cookie,
+  stored hashed, bound to the parent session and passkey, 15 min idle / 1 h absolute.
+  Issuing a `*` invite, changing scopes or patterns, revoking anything, or changing the
+  public list needs another assertion if the last one is older than 5 minutes. The app
+  enforces all of this itself, so it stays closed even if the middleware is missing.
+- **Break-glass LAN admin** on `:8081` (`ADMIN_LAN_ENABLED`, default on), password
+  `ADMIN_PASSWORD`, published on `ADMIN_LAN_BIND` (default `127.0.0.1`). Docker-published
+  ports bypass ufw/firewalld INPUT rules, so bind to a LAN address. Its actions are
+  audited as actor `lan`. Disable it once 443 admin works if you do not want a password
+  path at all.
+- **CLI**, `docker compose exec gateway gatewayctl ...`: talks to the DB directly, opens
+  no listener, audits as actor `cli`.
+
+```
+gatewayctl issue-invite --scope SCOPE [--scope ...] --label TEXT [--max-devices N]
+                        [--expires 1d] [--access 30d] [--preapprove]
+gatewayctl list-invites | show-invite ID | revoke-invite ID
+gatewayctl revoke-sessions (--invite ID | --all)
+gatewayctl scopes list | scopes add SCOPE PATTERN | scopes remove SCOPE [PATTERN]
+gatewayctl public list | public add PATTERN | public remove PATTERN
+gatewayctl lint            # exit 1 on findings
+gatewayctl audit [--since 24h] [--json]
+```
+
+### Lockout recovery
+
+If no working passkey holds `*` (lost device, revoked by mistake):
+
+```sh
+docker compose exec gateway gatewayctl issue-invite --scope '*' --label recovery --preapprove
+```
+
+Open the link on a device and create a passkey: a pre-approved invite approves it on
+enrollment, without the pairing-code step. Then revoke whatever was lost. Keep at least
+two approved `*` passkeys (for example a synced passkey and a hardware key).
+
+### Scope patterns
+
+| Pattern | Matches |
+| --- | --- |
+| `grafana.example.com` | exactly that host |
+| `*.media.example.com` | exactly one label: `tv.media.example.com`, not `a.tv.media.example.com` or `media.example.com` |
+| `**.media.example.com` | one or more labels |
+| `^(tv\|radio)\.example\.com$` | anchored regex on the whole host, case-insensitive |
+
+A host may match several scopes; access is granted if the person holds any of them.
+`*` is all-access and needs no patterns. Scope patterns must lie inside
+`GATEWAY_COOKIE_DOMAIN`. The admin UI previews which discovered hosts a pattern matches
+before you save it.
+
+**Precedence:** the database is authoritative. `config.toml` (mounted at
+`/config/config.toml`) is a bootstrap seed applied **once**, on the first start with an
+empty database; afterwards it is ignored, and editing it changes nothing. Change scopes
+in the admin UI or with `gatewayctl`.
+
+## Environment reference
+
+| Variable | Default | |
+| --- | --- | --- |
+| `GATEWAY_RP_ID` | required | WebAuthn relying party ID; must equal or be a parent of the auth and admin hosts |
+| `GATEWAY_RP_NAME` | RP ID | name shown in passkey prompts |
+| `GATEWAY_AUTH_HOST` | required | login and enrollment host |
+| `GATEWAY_ADMIN_HOST` | required in compose | admin UI host over 443 (inside the RP ID and cookie domain) |
+| `GATEWAY_COOKIE_DOMAIN` | required | session cookie domain; must cover the auth host, admin host and all gated services |
+| `GATEWAY_COOKIE_NAME` | `pkg_session` | session cookie |
+| `GATEWAY_ADMIN_COOKIE_NAME` | `pkg_admin` | admin session cookie (host-only) |
+| `GATEWAY_FORWARDAUTH_MIDDLEWARE` | `passkey-auth@docker` | middleware name discovery/lint look for |
+| `GATEWAY_REDIRECT_DOMAINS` | cookie domain | where `?rd=` may send users after login |
+| `GATEWAY_SESSION_IDLE_DAYS` / `_MAX_DAYS` | `7` / `30` | normal session lifetime |
+| `GATEWAY_RATE_LIMIT_PER_MINUTE` | `20` | passkey login/enrollment, per client IP |
+| `GATEWAY_ADMIN_RATE_LIMIT_PER_MINUTE` | `10` | admin actions, step-up, LAN password; must be lower |
+| `ADMIN_IDLE_MINUTES` / `ADMIN_MAX_MINUTES` | `15` / `60` | admin session lifetime |
+| `ADMIN_STEPUP_SECONDS` | `300` | freshness window for destructive actions |
+| `ADMIN_LAN_ENABLED` | `true` | break-glass LAN listener on :8081 |
+| `ADMIN_LAN_BIND` | `127.0.0.1` | host address the LAN port is published on (compose) |
+| `ADMIN_PASSWORD` | — | LAN admin password; required while the LAN listener is on |
+| `TRUSTED_PROXIES` | none (compose: `172.16.0.0/12`) | CIDRs whose forwarding headers are believed |
+| `TRAEFIK_API_URL` | off (compose: `http://traefik:8080`) | discovery source |
+| `TRAEFIK_POLL_SECONDS` | `60` | discovery interval |
+| `TRAEFIK_PUBLIC_ENTRYPOINTS` | `websecure` | entrypoints lint treats as internet-facing |
+| `GATEWAY_DB` | `/data/gateway.db` | SQLite file |
+| `GATEWAY_SEED_CONFIG` | `/config/config.toml` | optional first-start seed |
+| `TRAEFIK_ACME_EMAIL`, `TRAEFIK_CERT_DOMAIN`, `TRAEFIK_DNS_PROVIDER`, `TRAEFIK_ACME_CA_SERVER`, `CF_DNS_API_TOKEN` | | Traefik static config (compose) |
+
+The gateway validates identity settings at startup and refuses to start on any mismatch
+(RP ID vs hosts, cookie domain coverage, stored scope patterns outside the cookie domain,
+equal cookie names, missing LAN password).
+
+## More than one gateway under one parent domain
+
+Each gateway needs its own RP ID, cookie domain and cookie names, nested under a label of
+its own. For a home lab and a VPS under `example.com`:
+
+| | home lab | VPS |
+| --- | --- | --- |
+| `GATEWAY_RP_ID`, `GATEWAY_COOKIE_DOMAIN` | `h.example.com` | `v.example.com` |
+| `GATEWAY_AUTH_HOST` | `auth.h.example.com` | `auth.v.example.com` |
+| `GATEWAY_ADMIN_HOST` | `admin.h.example.com` | `admin.v.example.com` |
+| cookie names | `pkg_session_h`, `pkg_admin_h` | `pkg_session_v`, `pkg_admin_v` |
+| services | `grafana.h.example.com` | `n8n.v.example.com` |
+| `TRAEFIK_CERT_DOMAIN` | `h.example.com` | `v.example.com` |
+
+Do not share `example.com` as cookie domain: each gateway's session cookie would then be
+sent to (and readable by) the other's backends. A wildcard certificate covers one label
+only, so `*.example.com` does not cover `grafana.h.example.com`; each gateway requests its
+own `*.h.example.com` / `*.v.example.com`. DNS records serving two-level wildcards must
+not be CDN-proxied (for Cloudflare: grey cloud), because the CDN's edge certificate does
+not cover them either. Passkeys are per RP ID, so people enroll once per gateway.
+
+## Non-browser clients
+
+Passkey sessions need a browser. API clients, CLIs and remote MCP connectors (for
+example a Claude.ai custom connector) cannot sign in. Until the OAuth phase in the spec
+exists, put such hosts on the public list (and protect them some other way) or route them
+around the gateway.
 
 ## Dev and tests
 
 ```sh
 uv sync
 deploy/dev/make-certs.sh
-docker compose -f deploy/dev/compose.yaml up -d --build   # *.pk.test on 127.0.0.1:8443, admin on :8081 (devpass)
+docker compose -f deploy/dev/compose.yaml up -d --build
 uv run playwright install chromium
 uv run pytest
 ```
 
-Dev certs are generated by `make-certs.sh` and git-ignored.
+The dev stack serves `*.pk.test` on `127.0.0.1:8443` (Chromium is pointed at it with
+host-resolver rules and an SPKI pin; dev certs are git-ignored), the 443 admin at
+`admin.pk.test`, and the LAN admin on `127.0.0.1:8081` (password `devpass`). It includes
+deliberately misconfigured routers so lint has something to find. Unit tests run without
+it (a software authenticator drives real WebAuthn verification); `tests/test_e2e.py`
+needs it and is skipped otherwise.

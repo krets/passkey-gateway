@@ -38,7 +38,7 @@ class Config:
     listen: tuple[str, int] = ("0.0.0.0", 8080)
     admin_listen: tuple[str, int] = ("0.0.0.0", 8082)
     rate_limit_per_minute: int = 20
-    admin_rate_limit_per_minute: int = 6
+    admin_rate_limit_per_minute: int = 10
     admin_idle: int = 15 * 60
     admin_max: int = 3600
     stepup_window: int = 300
@@ -180,7 +180,7 @@ def from_env(env: dict[str, str] | None = None) -> Config:
         listen=_listen(g("GATEWAY_LISTEN"), ("0.0.0.0", 8080)),
         admin_listen=_listen(g("GATEWAY_ADMIN_LISTEN"), ("0.0.0.0", 8082)),
         rate_limit_per_minute=int(g("GATEWAY_RATE_LIMIT_PER_MINUTE", "20")),
-        admin_rate_limit_per_minute=int(g("GATEWAY_ADMIN_RATE_LIMIT_PER_MINUTE", "6")),
+        admin_rate_limit_per_minute=int(g("GATEWAY_ADMIN_RATE_LIMIT_PER_MINUTE", "10")),
         admin_idle=int(float(g("ADMIN_IDLE_MINUTES", "15")) * 60),
         admin_max=int(float(g("ADMIN_MAX_MINUTES", "60")) * 60),
         stepup_window=int(g("ADMIN_STEPUP_SECONDS", "300")),

@@ -1,137 +1,223 @@
 # Passkey Auth Gateway: Design Spec
 
-Nov 20, 2026 · @Jesse Kretschmer
+Nov 20, 2026 · @Jesse Kretschmer · revised Dec 4, 2026 (production hardening)
 
 ## Purpose
 
-A single passkey-based gate in front of a Traefik Docker host. Private services require a valid session obtained with an approved passkey. Public services pass through untouched. Each container declares which it is through its own Compose labels.
+A single passkey-based gate in front of a Traefik Docker host. Private services require a valid session obtained with an approved passkey. Public services pass through without a session check. The gateway is deployment-agnostic: every domain and identity value comes from the environment, and site-specific services live in a gitignored Compose override.
 
 **Goals**
 
-- No SSO provider, no passwords, no user directory. A passkey credential is the identity.
+- No SSO provider, no passwords for users, no user directory. A passkey credential is the identity.
 - Access survives browser storage purges: a lost session costs one passkey prompt, not a new invite.
-- Every passkey is approved by the admin before it grants anything.
-- Per-service opt-in or opt-out through Compose overrides, no central proxy config to edit.
-- Unknown hosts reveal nothing.
+- Every passkey is approved by an admin before it grants anything (or pre-approved explicitly, for lockout recovery).
+- Adding a service is a Compose override plus a scope assignment; no proxy config to edit.
+- Unknown hosts reveal nothing. Backends never see gateway cookies.
 
 **Non-goals**
 
 - Multi-tenant user management, self-service account recovery, OIDC/OAuth for downstream apps.
-- Authenticating non-browser clients in v1. Claude.ai MCP connectors are the exception planned next; see *MCP clients (phase 2)*.
+- Authenticating non-browser clients in v1. API clients and MCP connectors cannot use passkey sessions; until phase 2 they go on the public list or bypass the gateway. See *MCP clients (phase 2)*.
 
 ## Architecture
 
-&#91;embedded content: components · Traefik, auth worker, store\]
+Traefik routes every request. The `passkey-auth` forwardAuth middleware sits on the `websecure` entrypoint, so every router on :443 sends its requests to the gateway's `/verify`. The gateway process runs three listeners:
 
-Traefik routes every request. forwardAuth sends gated requests to the auth worker, which also serves the passkey login page on the auth host and is the only writer to the store.
+| Port | Served on | What |
+| --- | --- | --- |
+| 8080 | `GATEWAY_AUTH_HOST` via Traefik, `/verify` on the Docker network | forwardAuth endpoint, passkey login and enrollment pages |
+| 8082 | `GATEWAY_ADMIN_HOST` via Traefik | admin UI over 443 (passkey step-up) |
+| 8081 | LAN address, published directly | optional break-glass admin UI (password) |
+
+A background task polls the Traefik API (internal entrypoint only) to discover routers for the admin UI and lint. `gatewayctl`, run with `docker compose exec`, administers the same SQLite database from a shell. The gateway process is the only long-running writer; the CLI writes through its own short-lived connection.
+
+## Configuration
+
+Identity and routing come from the environment: `GATEWAY_RP_ID`, `GATEWAY_RP_NAME`, `GATEWAY_AUTH_HOST`, `GATEWAY_ADMIN_HOST`, `GATEWAY_COOKIE_DOMAIN`, `GATEWAY_COOKIE_NAME` (default `pkg_session`), `GATEWAY_ADMIN_COOKIE_NAME` (default `pkg_admin`), `GATEWAY_FORWARDAUTH_MIDDLEWARE`. The gateway refuses to start when:
+
+- the RP ID does not equal, or is not a parent of, the auth and admin hosts;
+- the cookie domain does not cover the auth host and the admin host (admin entry needs the normal session);
+- any stored scope pattern (exact host or wildcard suffix) lies outside the cookie domain, since the session could never reach it;
+- redirect domains lie outside the cookie domain, the two cookie names are equal or invalid, or the LAN admin is enabled without a password.
+
+The tracked repository contains no real domain; a test greps every tracked file and fails on any domain outside `example.com/.net/.org`, `localhost` and named third-party infrastructure.
 
 ## Public vs private services
 
-Each service's Compose override decides its exposure with Traefik labels. Two patterns:
+**Default-closed with a public list.** Every router on :443 passes through the gateway. Public services are listed on the gateway's public list, so `/verify` returns 200 without a session check; gated services need a session whose invite holds a matching scope.
 
-| Pattern | How | Failure if a label is forgotten |
-| --- | --- | --- |
-| Opt-in | Private routers attach the `passkey-auth` forwardAuth middleware by label. Public routers attach nothing. | Private service exposed |
-| Default-closed (preferred) | The forwardAuth middleware sits on the HTTPS entrypoint for every router. Public services either use a second entrypoint without it, or are listed on the worker's public allowlist so it returns 200 unchecked. | Public service gated (safe) |
+Scopes and the public list live in the database:
 
-**Chosen: default-closed with a public allowlist.** Port 443 has a single entrypoint, so public hosts are listed in the worker's `config.toml` rather than on a second entrypoint.
+| Pattern | Matches |
+| --- | --- |
+| `app.example.com` | that host |
+| `*.media.example.com` | exactly one label below the suffix |
+| `**.media.example.com` | one or more labels below the suffix |
+| `^…$` | anchored regex on the whole host, case-insensitive; unanchored or invalid regex is rejected on save |
 
-Scope per service: the worker maps the forwarded host to a scope name in `config.toml` (exact names or `*.suffix` patterns). A gated host that is not in the map requires the `*` scope, so a new container is admin-only until it is given a scope. The host map cannot be spoofed by a misconfigured container, unlike a per-service scope header.
+A host can match several scopes; a person is allowed if their invite holds any of them, or `*` (all-access, no patterns). A gated host matching no pattern is default-deny for everyone but `*`, so a new container is admin-only until it is given a scope. The host map cannot be spoofed by a misconfigured container, unlike a per-service scope header.
 
-A lint step (script or CI) lists every router and flags any that is neither gated nor on the public list.
+Patterns are compiled into an in-memory policy (exact-host dict, wildcard suffix dicts, regex list) and cached. The cache is invalidated by local writes immediately and by writes from other processes (the CLI) through SQLite's `data_version` plus a `policy_rev` counter that every policy write bumps; the hot path costs one `PRAGMA data_version` per request.
+
+`config.toml` is an optional bootstrap seed (`[hosts]` host = scope, `[scopes]` scope = [patterns], `[public] hosts`), validated as a whole and applied once on the first start of an empty database. After that the database is authoritative and the file is ignored.
 
 ## Request flow on a protected host
 
-&#91;embedded content: request flow · 4 checks, 4 outcomes\]
+Traefik answers unknown hosts itself (404, wildcard certificate as the default certificate). Everything else goes through forwardAuth:
 
-Traefik answers unknown hosts itself (404, wildcard certificate as the default certificate). Everything else goes through forwardAuth: the worker passes public hosts, checks the session cookie (and that its credential is still approved), then the scope for the forwarded host. When there is no valid session, a top-level page load (`GET` with `Sec-Fetch-Mode: navigate` or `Accept: text/html`) gets a 302 to `auth.<domain>/?rd=<url>`, and any other request gets a plain 401. A wrong scope returns a 403 page. After the passkey tap the user lands back where they started.
+1. The gateway's own hosts (auth, admin) pass with their cookies intact; they authorize in-app.
+2. Public hosts pass without a session check.
+3. Otherwise the session cookie is validated (re-checking credential and invite status every time). With no valid session, a top-level page load (`GET` with `Sec-Fetch-Mode: navigate` or `Accept: text/html`) gets a 302 to `<auth host>/?rd=<url>`; any other request gets a plain 401.
+4. The scope check against the forwarded host. A wrong scope returns a 403 page.
+
+Every allow response (public or gated) carries:
+
+- `Cookie`: the original request's cookies minus `GATEWAY_COOKIE_NAME` and `GATEWAY_ADMIN_COOKIE_NAME`, other pairs byte-for-byte. Omitted entirely when nothing is left.
+- `X-Gateway-User` (invite name) and `X-Gateway-Scopes` on gated allows; never on public ones.
+
+The middleware lists `Cookie,X-Gateway-User,X-Gateway-Scopes` in `authResponseHeaders`. Traefik deletes every listed header from the upstream request and copies in the auth response's values, so the backend gets the filtered cookies and client-supplied identity headers are always replaced or removed. Behaviour verified against Traefik 3.7.19: an absent header is removed; an empty `Cookie:` value would be forwarded as an empty header, which is why the gateway omits it instead. A headers middleware cannot do this; it can only remove the whole `Cookie` header. The gateway reads all `Cookie` headers on a request, not only the first.
 
 ## Enrollment
 
-The existing named, scoped invite token becomes the enrollment ticket. Approval is the security boundary; the invite only limits who can create pending entries.
+The named, scoped invite token is the enrollment ticket. Approval is the security boundary; the invite only limits who can create pending entries.
 
-1. Admin issues an invite from the admin UI: name, scopes, max devices, link lifetime, and access period (days after first approval, or indefinite). The UI shows the link `https://auth.<domain>/enroll#<token>` once. The token is in the fragment, so it never reaches access logs. **New link** rotates the token if it is lost.
-2. User opens the link on a device. The auth host validates the invite and runs WebAuthn registration (`navigator.credentials.create`) with a discoverable credential (resident key) and user verification required.
-3. The worker verifies the attestation response and stores the credential ID, public key and sign counter, linked to the invite, status `pending`. The page shows a short pairing code.
-4. Admin compares the pairing code and approves the credential in the admin UI. The first approval on an invite starts its access period.
+1. An admin issues an invite (admin UI or `gatewayctl issue-invite`): name, scopes, max devices, link lifetime, access period (days after first approval, or indefinite). The link `https://<auth host>/enroll#<token>` is shown once. The token is in the fragment, so it never reaches access logs. **New link** rotates the token.
+2. The user opens the link. The auth host validates the invite and runs WebAuthn registration with a discoverable credential and user verification required.
+3. The gateway verifies the attestation and stores the credential, status `pending`, and shows a pairing code.
+4. The admin compares the pairing code and approves. The first approval on an invite starts its access period.
 5. The device's next passkey login issues a session.
 
-The invite acts as the *person*: scopes and the access period live on the invite and apply to all of its credentials, so changing scopes or extending access takes effect on every device and on live sessions. Rejecting a pending credential returns its device slot. Each device enrolls its own passkey under the same invite until the device cap is hit. Synced passkeys (iCloud Keychain, Google Password Manager, 1Password) count as one credential across the provider's devices.
+**Pre-approved invites** (`gatewayctl issue-invite --preapprove`) approve each passkey on enrollment and skip the pairing step. This is the lockout recovery path: `gatewayctl issue-invite --scope '*' --label recovery --preapprove`.
+
+The invite acts as the *person*: scopes and the access period live on the invite and apply to all of its credentials and live sessions. Rejecting a pending credential returns its device slot. Synced passkeys count as one credential across the provider's devices.
 
 ## Login and sessions
 
-Sessions are cheap and disposable; the passkey is the durable part.
+- **Login:** `navigator.credentials.get` with an empty allow list and user verification required. The gateway verifies the assertion, checks the credential is `approved`, checks the sign counter and issues a session.
+- **WebAuthn challenges** are stored in the database (hashed key, purpose, optional binding, 5 minute TTL), so a gateway restart mid-ceremony does not break it. They are single-use: consumed (deleted) on first use whether or not they match.
+- **Session cookie:** random opaque ID, stored hashed. `HttpOnly`, `Secure`, `SameSite=Lax`, `Domain=GATEWAY_COOKIE_DOMAIN` so one login covers every service. Browsers send it to every host under the cookie domain, including hosts not behind this gateway, so keep the cookie domain as narrow as possible (see *Multiple gateways*).
+- **Expiry:** sliding idle timeout (7 days) plus an absolute cap (30 days). Revocation is immediate.
+- **Return URL:** after login the gateway redirects to `rd` only if its host is the auth host, the admin host or inside the redirect domains (default: the cookie domain).
+- **No refresh tokens, no JWTs, nothing in localStorage.** Sessions, admin sessions and challenges all survive restarts.
+- **Cleanup:** an hourly task deletes expired and idle sessions, expired and idle admin sessions (with their step-up state) and abandoned challenges.
 
-- **Login:** the auth host page calls `navigator.credentials.get` with an empty allow list, so the browser shows its passkey picker with no username field. The worker verifies the assertion against the stored public key, checks the credential is `approved`, checks the sign counter, and issues a session.
-- **Session cookie:** random opaque session ID, server-side record. `HttpOnly`, `Secure`, `SameSite=Lax`, `Domain` set to the parent domain so one login covers all subdomains.
-- **Expiry:** sliding idle timeout (for example 7 days) plus an absolute cap (for example 30 days). The worker re-checks credential status on each validation, so revocation is immediate.
-- **Return URL:** the 401 page links to the auth host with `?rd=<original URL>`. After login the worker redirects there, only if the host is in your own domain list.
-- **No refresh tokens, no JWTs, nothing in localStorage.** When Safari ITP or a privacy setting clears the cookie, the user hits the 401 page and taps the passkey again.
+## Admin
+
+### Over 443, with passkey step-up
+
+The admin UI is served on `GATEWAY_ADMIN_HOST`. There is no separate admin account: one passkey per person.
+
+- Admin routes authorize inside the app and fail closed even if the Traefik middleware is missing from the admin router. Requests for any other `Host` get 404.
+- Entering admin requires a valid normal session whose invite holds `*`, then a fresh WebAuthn assertion with `userVerification: "required"` from **that session's credential** (the assertion is restricted to it by `allowCredentials` and checked server-side), with the admin host as expected origin. The step-up challenge is bound to the parent session.
+- Success issues an **admin session**: cookie `GATEWAY_ADMIN_COOKIE_NAME`, host-only (no `Domain`), `Secure; HttpOnly; SameSite=Strict; Path=/`; stored hashed; bound to the parent session and credential and deleted with either (foreign keys and explicit revocation); 15 min idle, 1 h absolute (`ADMIN_IDLE_MINUTES`, `ADMIN_MAX_MINUTES`). The normal session cookie alone never grants admin, and the admin cookie is never accepted on another host.
+- **Step-up:** issuing a `*` invite (or a new link for one), approving a passkey on a `*` invite, changing invite scopes, adding or removing scope patterns, changing the public list, rejecting or revoking passkeys, revoking invites and revoking sessions require an assertion within `ADMIN_STEPUP_SECONDS` (default 300). The browser runs the step-up automatically when the window has lapsed; the server enforces it regardless.
+- **CSRF and Origin:** every state-changing request carries a per-admin-session CSRF token (form field or `X-CSRF-Token`) and must come from the admin origin. Because admin pages send `Referrer-Policy: no-referrer`, browsers send `Origin: null` even on same-origin POSTs (observed in Chromium); `null` is accepted only together with the browser-set `Sec-Fetch-Site: same-origin`. Any other or missing Origin is refused.
+- **Rate limits:** admin actions, step-up and the LAN password share a per-IP limit (`GATEWAY_ADMIN_RATE_LIMIT_PER_MINUTE`, default 10) that must be lower than the login limit (default 20).
+- **Headers:** strict CSP (`default-src 'none'; script-src 'self'; style-src 'self'; frame-ancestors 'none'; form-action 'self'; base-uri 'none'`), `X-Frame-Options: DENY`, `Cache-Control: no-store`, `Referrer-Policy: no-referrer`, `X-Content-Type-Options: nosniff`. No inline script or style anywhere; the auth host pages use the same policy.
+
+Pages: dashboard (pending approvals, discovery status, lint findings), services (discovered routers, gated/public/unparsed/stale, matching scopes per host), scopes and the public list (with a preview of which discovered hosts a pattern matches before saving), invites (create, link, device cap, access period, approve/reject, new link, passkeys and sessions with revoke), audit log (filter by actor, action, time).
+
+### Break-glass LAN admin
+
+`ADMIN_LAN_ENABLED` (default true) keeps the password-protected admin UI on :8081, published on `ADMIN_LAN_BIND`. Docker-published ports bypass ufw/firewalld INPUT rules, so bind it to a LAN address. It shares the pages, CSRF and Origin checks and audit log (actor `lan`), skips passkey step-up, and its sessions are stored server-side (12 h).
+
+### CLI
+
+`gatewayctl` (`docker compose exec gateway gatewayctl ...`) talks to the database directly, opens no listener and audits as actor `cli`: `issue-invite`, `list-invites`, `show-invite`, `revoke-invite`, `revoke-sessions`, `scopes list|add|remove`, `public list|add|remove`, `lint` (exit 1 on findings), `audit [--since] [--json]`.
+
+### Audit log
+
+Every admin, LAN and CLI change records timestamp, actor (invite name/passkey label, `lan` or `cli`), action, target, before/after values where relevant, client IP and user agent. Admin entry, step-ups and LAN sign-in attempts are recorded too.
+
+## Traefik discovery and lint
+
+The gateway polls `TRAEFIK_API_URL` (`/api/http/routers`, `/api/http/middlewares`, following pagination) every `TRAEFIK_POLL_SECONDS`. The API is served on Traefik's internal `traefik` entrypoint, which is not published and never routed on `websecure`.
+
+Router rules are parsed into hosts: `Host(...)` (including multi-argument v2 style), `HostRegexp(...)`, `||`, `&&` with non-host matchers, parentheses and negated non-host matchers. A rule whose hosts cannot be determined (no host matcher, a negated host, `Host || PathPrefix`, v2 `HostRegexp` syntax, …) is stored as `unparsed` and treated as admin-only. Each router is stored with name, hosts, provider, entrypoints, middlewares, Traefik status, whether the gateway middleware is attached, `first_seen` and `last_seen`; routers that disappear are marked stale, never deleted. Note that the API reports entrypoint-level middlewares on each router, and a router without explicit entrypoints appears once per entrypoint (`<entrypoint>-<name>`).
+
+Lint findings:
+
+- **ungated** (error): a router on a public entrypoint (`TRAEFIK_PUBLIC_ENTRYPOINTS`) without the gateway middleware whose hosts are not all public.
+- **admin-only** (warning): a gated router host that matches no scope pattern; a `HostRegexp` counts as covered only by an identical regex pattern.
+- **unparsed** (warning): a gated router whose hosts cannot be determined.
+- **middleware-missing / middleware-headers** (error): the forwardAuth middleware does not exist, or its `authResponseHeaders` lack `Cookie`, `X-Gateway-User` or `X-Gateway-Scopes`.
+
+Discovery failures are logged and shown in the admin UI. They never affect authorization: the forwardAuth path does not read discovered data or call the Traefik API.
 
 ## Data model
 
-Three tables in a small store (SQLite is enough).
+SQLite. Secrets (invite tokens, session and admin session IDs, challenge keys) are stored as SHA-256 hashes.
 
 | Table | Key fields | Notes |
 | --- | --- | --- |
-| invites | id, name, token\_hash, user\_handle, scopes, max\_devices, used\_count, link\_expires\_at, access\_days, access\_expires\_at, revoked | The person. Token stored hashed. `access_days` NULL = indefinite; `access_expires_at` set on first approval. |
+| invites | id, name, token\_hash, user\_handle, scopes, max\_devices, used\_count, link\_expires\_at, access\_days, access\_expires\_at, revoked, preapproved | The person. |
 | credentials | credential\_id, public\_key, sign\_count, invite\_id, label, pairing\_code, status (pending / approved / revoked), aaguid, backed\_up, created\_at, approved\_at, last\_used\_at | One per device or passkey provider. |
-| sessions | session\_id hash, credential\_id, created\_at, last\_seen\_at, expires\_at | Deleted on logout, expiry or credential revocation. |
-
-Relying party ID and cookie domain come from the environment (`GATEWAY_RP_ID`, `GATEWAY_COOKIE_DOMAIN`). With both set to `example.com`, one passkey and one login cover `grafana.example.com`, `n8n.example.com` and the rest. Side effect: browsers send the session cookie to every host under the cookie domain, including ones not behind this gateway, so keep the cookie domain as narrow as the protected hosts allow.
+| sessions | id\_hash, credential\_id, created\_at, last\_seen\_at, expires\_at | Deleted on logout, expiry or revocation. |
+| admin\_sessions | id\_hash, kind (web / lan), parent\_hash → sessions, credential\_id → credentials, csrf, created\_at, last\_seen\_at, expires\_at, stepup\_at | Cascade-deleted with the parent session or credential. |
+| challenges | id\_hash, purpose, challenge, invite\_id, binding, expires\_at | Single-use WebAuthn challenges. |
+| scope\_patterns | scope, pattern, kind | Unique per (scope, pattern). |
+| public\_patterns | pattern, kind | |
+| services | name, provider, rule, hosts, entrypoints, middlewares, status, gated, stale, first\_seen, last\_seen | Discovered routers. Never read by forwardAuth. |
+| audit | at, actor, action, target, before, after, ip, user\_agent | |
+| meta | key, value | Discovery status, seed marker, policy revision. |
 
 ## Revocation, recovery and failure modes
 
 | Event | Result | Fix |
 | --- | --- | --- |
-| Cookie purged (ITP, privacy settings, cleared site data) | 401 page on next request | One passkey tap |
-| Session expired | 401 page | One passkey tap |
-| Credential revoked by admin | Sessions deleted, next request 401, login refused | New invite if access should return |
-| Passkey provider lost, or device-bound key (YubiKey) lost | Cannot log in | New invite, enroll, approve; revoke the old credential |
-| Auth worker down or unhealthy | Traefik drops the `passkey-auth` middleware, so every router on :443 returns 404; nothing passes | Restart. The container health check (1s start interval) brings it back within seconds |
+| Cookie purged (ITP, privacy settings, cleared site data) | 401 / login redirect on next request | One passkey tap |
+| Session expired | Login redirect | One passkey tap |
+| Credential revoked by admin | Sessions and admin sessions deleted, login refused | New invite if access should return |
+| Passkey provider or hardware key lost | Cannot log in | New invite, enroll, approve; revoke the old credential |
+| Every `*` passkey lost | Admin UI unreachable over 443 | `gatewayctl issue-invite --scope '*' --preapprove`, or the LAN admin |
+| Gateway restarted mid-login | Ceremony completes (challenges are in the DB) | — |
+| Traefik API unreachable | Discovery shows "failing"; authorization unaffected | Fix the API endpoint |
+| Gateway down or unhealthy | Traefik drops the `passkey-auth` middleware, so every router on :443 returns 404; nothing passes | Restart. The health check (1 s start interval) brings it back within seconds |
 
-Keep at least two approved credentials for the admin (for example a synced passkey and a hardware key) so the backend stays reachable.
+Keep at least two approved `*` passkeys (for example a synced passkey and a hardware key).
+
+## Multiple gateways
+
+Each gateway under one parent domain gets its own label: RP ID and cookie domain `h.example.com` vs `v.example.com`, distinct cookie names, services at `svc.h.example.com`. Sharing the parent as cookie domain would send each gateway's session cookie to the other's backends. Wildcard certificates cover one label, so each gateway requests its own `*.h.example.com` / `*.v.example.com`; DNS records serving two-level wildcards must not be CDN-proxied because the CDN's edge certificate does not cover them.
 
 ## Security notes
 
-- HTTPS everywhere; WebAuthn refuses to run without it. The origin and RP ID checks in assertion verification are what make passkeys phishing-resistant, so do not loosen them.
-- Rate-limit the registration and login endpoints, and cap pending credentials per invite.
-- Store invite tokens and session IDs hashed.
-- Validate `rd` return URLs against an allowlist of your own hosts (no open redirect).
-- Strip the session cookie before forwarding to backends if they do not need it (Traefik `headers` middleware or the worker's response headers).
-- Admin UI is a separate listener (port 8081) published only on a LAN address of the Docker host, behind a password (`ADMIN_PASSWORD`). Docker-published ports bypass ufw/firewalld INPUT rules, so bind the published port to the LAN IP; do not rely on the host firewall alone. The auth router also excludes `/verify` so the forwardAuth endpoint is never reachable from outside.
-- A wildcard certificate via ACME DNS challenge keeps subdomain names out of certificate transparency logs.
-- forwardAuth must fail closed. Do not set `trustForwardHeader` on a public entrypoint unless a trusted proxy sits in front.
+- HTTPS everywhere; WebAuthn refuses to run without it. Origin and RP ID checks in assertion verification make passkeys phishing-resistant; the login and enrollment ceremonies expect the auth origin, step-up expects the admin origin.
+- Rate-limit registration, login, admin and step-up endpoints per client IP. The client IP comes from `X-Forwarded-For`/`X-Real-IP` only when the immediate peer is in `TRUSTED_PROXIES`, walking `X-Forwarded-For` from the right past trusted hops. Behind a CDN or tunnel, set Traefik's `forwardedHeaders.trustedIPs` to the CDN ranges and add them to `TRUSTED_PROXIES`.
+- Validate `rd` return URLs (no open redirect).
+- The auth router excludes `/verify`, so the forwardAuth endpoint is never reachable from outside. The admin listener (8082) serves no `/verify`.
+- A wildcard certificate via ACME DNS challenge keeps subdomain names out of certificate transparency logs. Start on the Let's Encrypt staging CA (`TRAEFIK_ACME_CA_SERVER`).
+- forwardAuth fails closed. Do not set `trustForwardHeader` on a public entrypoint unless a trusted proxy sits in front.
 
 ## MCP clients (phase 2)
 
-Claude.ai custom connectors cannot use a passkey cookie. They speak the MCP authorization spec, which is OAuth 2.1 with PKCE, discovery and client registration. The plan is for the worker to also act as the authorization server:
+Claude.ai custom connectors cannot use a passkey cookie. They speak the MCP authorization spec, which is OAuth 2.1 with PKCE, discovery and client registration. The plan is for the gateway to also act as the authorization server:
 
-- MCP hosts are listed in a separate `[mcp]` map. For those hosts, `/verify` accepts `Authorization: Bearer <token>` instead of the cookie. On failure it returns 401 with `WWW-Authenticate: Bearer resource_metadata=...`, which forwardAuth passes back to the client unchanged.
-- The worker serves the protected-resource and authorization-server metadata, client registration, `/authorize` and `/token` on the auth host. `/authorize` *is* the passkey login: Claude.ai opens it, the user taps a passkey, and the worker issues a code tied to that credential's scopes.
+- MCP hosts are listed separately. For those hosts, `/verify` accepts `Authorization: Bearer <token>` instead of the cookie. On failure it returns 401 with `WWW-Authenticate: Bearer resource_metadata=...`, which forwardAuth passes back to the client unchanged.
+- The gateway serves the protected-resource and authorization-server metadata, client registration, `/authorize` and `/token` on the auth host. `/authorize` *is* the passkey login: the user taps a passkey and the gateway issues a code tied to that invite's scopes.
 - Access tokens are opaque and stored hashed like sessions, with refresh tokens bound to the credential. Revoking a credential kills its MCP tokens too.
 
-## Implementation (v1)
+Until then, such hosts go on the public list (protected some other way) or bypass the gateway.
 
-Python (Starlette, uvicorn, py_webauthn, SQLite) in `gateway/`. One process runs the public app (port 8080: `/verify` and the auth host pages) and the admin app (port 8081). `deploy/compose.yaml` is the production stack. `deploy/dev/` is a local `*.pk.test` stack with its own CA, used by `tests/test_e2e.py`, which drives Chromium with a virtual authenticator.
+## Implementation
+
+Python (Starlette, uvicorn, py\_webauthn, SQLite) in `gateway/`: `config.py` (env and validation), `public.py` (forwardAuth and auth host), `admin.py` (both admin transports), `policy.py` (patterns and cache), `discovery.py` (Traefik API, rule parsing, lint), `store.py`, `cli.py` (`gatewayctl`), `pages.py` and `static/` (HTML, CSS, JS). `docker-compose.yml` is the generic production stack; `docker-compose.override.example.yml` and `.env.example` show site configuration. `deploy/dev/` is a local `*.pk.test` stack with its own CA. Unit tests use a software authenticator so real WebAuthn verification runs in-process; `tests/test_e2e.py` drives Chromium with a virtual authenticator against the dev stack.
 
 ## Keywords and building blocks
 
 | Term | Where | What it is |
 | --- | --- | --- |
 | forwardAuth | Traefik middleware | Sends each request's metadata to an auth URL; 2xx passes, anything else is returned to the client as-is |
-| authResponseHeaders | forwardAuth option | Headers from the worker copied onto the upstream request (for example `X-Auth-Credential`, `X-Auth-Scopes`) |
-| X-Forwarded-Host / -Uri / -Method | forwardAuth request | How the worker learns which host and path is being accessed |
+| authResponseHeaders | forwardAuth option | Headers deleted from the upstream request and replaced by the auth response's values (`Cookie`, `X-Gateway-User`, `X-Gateway-Scopes`) |
+| X-Forwarded-Host / -Uri / -Method | forwardAuth request | How the gateway learns which host and path is being accessed |
 | Entrypoint middleware | Traefik static config | Applies a middleware to every router on that entrypoint (default-closed) |
-| Router labels | Docker provider | `traefik.http.routers.<name>.middlewares=...` per container |
-| WebAuthn | Browser API | `navigator.credentials.create` (register), `navigator.credentials.get` (login) |
+| Router labels | Docker provider | `traefik.http.routers.<name>.*` per container |
+| WebAuthn | Browser API | `navigator.credentials.create` (register), `navigator.credentials.get` (login, step-up) |
 | Relying Party (RP) ID | WebAuthn | Domain the credential is bound to |
 | Discoverable credential / resident key | WebAuthn | Passkey the browser can list without a username |
 | User verification | WebAuthn | Biometric or PIN required on the authenticator |
-| Attestation / assertion | WebAuthn | Registration response / login response the server verifies |
+| Step-up | Admin | A fresh user-verifying assertion before sensitive actions |
 | Sign counter | WebAuthn | Per-credential counter, helps detect cloned keys (synced passkeys often report 0) |
-| SimpleWebAuthn, py\_webauthn, go-webauthn, webauthn-rs | Libraries | Server-side verification so you never hand-roll CBOR/COSE parsing |
 | ACME DNS challenge | Traefik certresolver | Wildcard certificate issuance |
 
-Off-the-shelf alternatives if you skip building the worker: Pocket ID (passkey-only OIDC) with Tinyauth or oauth2-proxy as the forwardAuth target, or Authelia with passkey login.
-
+Off-the-shelf alternatives if you skip building the gateway: Pocket ID (passkey-only OIDC) with Tinyauth or oauth2-proxy as the forwardAuth target, or Authelia with passkey login.
