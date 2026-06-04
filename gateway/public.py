@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ipaddress
 import time
 from collections import defaultdict, deque
 from urllib.parse import quote, urlsplit
@@ -41,10 +42,33 @@ class RateLimit:
         return True
 
 
-def client_ip(request: Request) -> str:
-    return (request.headers.get("x-real-ip")
-            or request.headers.get("x-forwarded-for", "").split(",")[-1].strip()
-            or (request.client.host if request.client else "?"))
+def _ip(value: str):
+    try:
+        return ipaddress.ip_address(value.strip())
+    except ValueError:
+        return None
+
+
+def client_ip(request: Request, trusted: list) -> str:
+    """The real client address. Forwarding headers are believed only when the
+    immediate peer is a trusted proxy; X-Forwarded-For is then walked from the
+    right, skipping further trusted hops (e.g. a CDN in front of Traefik)."""
+    peer = request.client.host if request.client else ""
+    peer_ip = _ip(peer)
+    is_trusted = lambda ip: ip is not None and any(ip in net for net in trusted)  # noqa: E731
+    if not is_trusted(peer_ip):
+        return peer or "?"
+    hops = [h for h in request.headers.get("x-forwarded-for", "").split(",") if h.strip()]
+    for hop in reversed(hops):
+        ip = _ip(hop)
+        if ip is None:
+            break
+        if not is_trusted(ip):
+            return str(ip)
+    if hops and _ip(hops[0]) is not None:
+        return str(_ip(hops[0]))       # every hop is trusted: the leftmost is the origin
+    real = _ip(request.headers.get("x-real-ip", ""))
+    return str(real) if real is not None else peer
 
 
 def header_safe(value: str) -> str:
@@ -171,7 +195,7 @@ def create_app(cfg: Config, store: Store) -> Starlette:
     # ---- WebAuthn API --------------------------------------------------
 
     async def guarded_json(request: Request) -> dict | Response:
-        if not limiter.allow(client_ip(request)):
+        if not limiter.allow(client_ip(request, cfg.trusted_proxies)):
             return err("Too many attempts. Wait a minute and try again.", 429)
         try:
             return await request.json()

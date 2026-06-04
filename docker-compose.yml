@@ -64,6 +64,9 @@ services:
       GATEWAY_COOKIE_NAME: ${GATEWAY_COOKIE_NAME:-pkg_session}
       GATEWAY_ADMIN_COOKIE_NAME: ${GATEWAY_ADMIN_COOKIE_NAME:-pkg_admin}
       GATEWAY_FORWARDAUTH_MIDDLEWARE: ${GATEWAY_FORWARDAUTH_MIDDLEWARE:-passkey-auth@docker}
+      # Peers whose X-Forwarded-For is believed: Traefik's network (the edge
+      # network's subnet; see README), plus any CDN/tunnel ranges in front of it.
+      TRUSTED_PROXIES: ${TRUSTED_PROXIES:-172.16.0.0/12}
       TRAEFIK_API_URL: ${TRAEFIK_API_URL:-http://traefik:8080}
       TRAEFIK_POLL_SECONDS: ${TRAEFIK_POLL_SECONDS:-60}
       ADMIN_LAN_ENABLED: ${ADMIN_LAN_ENABLED:-true}

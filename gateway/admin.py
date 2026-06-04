@@ -211,7 +211,7 @@ Gated hosts that match no pattern need the <code>*</code> scope.</p>
         return dashboard() if authed(request) else login_form()
 
     async def login(request: Request) -> Response:
-        if not limiter.allow(client_ip(request)):
+        if not limiter.allow(client_ip(request, cfg.trusted_proxies)):
             return login_form("Too many attempts. Wait a minute.")
         form = await request.form()
         if not hmac.compare_digest(str(form.get("password", "")).encode(), cfg.admin_password.encode()):
