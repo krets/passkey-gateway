@@ -1,0 +1,170 @@
+"""The people table on the admin dashboard: status, staleness, sorting, deletion."""
+
+from __future__ import annotations
+
+import re
+import time
+
+import pytest
+
+from gateway import admin
+from gateway.admin import STALE_FACES, ago, sort_people, stale_badge, stale_face
+
+from .conftest import approved_session
+from .test_admin import Clock, csrf_of, entered, boss, app  # noqa: F401  (fixtures)
+
+DAY = 86400
+
+
+@pytest.mark.parametrize("days, face", [
+    (0, ""), (29, ""), (30, "😑"), (59, "😑"), (60, "😶"), (90, "😐"), (150, "😕"),
+    (329, "😫"), (330, "😵"), (359, "😵"), (360, "💀"), (2000, "💀"),
+])
+def test_stale_faces_by_month(days, face):
+    assert stale_face(int(time.time()) - days * DAY - 60) == face
+
+
+def test_stale_sequence_is_twelve_months_to_dead():
+    assert len(STALE_FACES) == 12 and STALE_FACES[0] == "😑" and STALE_FACES[-1] == "💀"
+    assert stale_face(None) == ""
+
+
+def test_stale_badge_tooltip():
+    badge = stale_badge(int(time.time()) - 45 * DAY - 60)
+    assert "title='No login for 45 days'" in badge and "😑" in badge
+    assert stale_badge(int(time.time()) - 3 * DAY) == ""
+
+
+def test_ago():
+    t = int(time.time())
+    assert ago(None) == "never" and ago(t) == "today" and ago(t - DAY - 5) == "yesterday"
+    assert ago(t - 12 * DAY - 5) == "12 days ago" and ago(t - 95 * DAY) == "3 months ago"
+    assert ago(t - 800 * DAY) == "2 years ago"
+
+
+def person(name, status="active", last=None, sessions=0, stale_days=0):
+    return {"name": name, "status": status, "last_login": last, "sessions": sessions,
+            "stale_days": stale_days}
+
+
+def names(rows):
+    return [r["name"] for r in rows]
+
+
+def test_sorting():
+    rows = [person("carol", "revoked", 300, 0), person("Bob", "active", 500, 4),
+            person("alice", "pending", None, 1), person("dave", "active", 100, 2, stale_days=40),
+            person("erin", "invited")]
+    assert names(sort_people(rows, "status", "asc")) == ["alice", "erin", "Bob", "dave", "carol"]
+    assert names(sort_people(rows, "status", "desc"))[0] == "carol"
+    assert names(sort_people(rows, "name", "asc")) == ["alice", "Bob", "carol", "dave", "erin"]
+    assert names(sort_people(rows, "name", "desc"))[0] == "erin"
+    # Never-logged-in people stay at the bottom both ways.
+    assert names(sort_people(rows, "login", "desc")) == ["Bob", "carol", "dave", "alice", "erin"]
+    assert names(sort_people(rows, "login", "asc")) == ["dave", "carol", "Bob", "alice", "erin"]
+    assert names(sort_people(rows, "sessions", "desc"))[:2] == ["Bob", "dave"]
+
+
+def row_of(html: str, name: str) -> str:
+    within_row = r"(?:(?!</tr>).)*?"
+    m = re.search(r"<tr class=person id=invite-\d+[^>]*>" + within_row + "<strong>"
+                  + re.escape(name) + "</strong>" + within_row + "</tr>", html, re.S)
+    assert m, name
+    return m.group(0)
+
+
+def test_status_flags_on_dashboard(entered, store, cfg, monkeypatch):
+    approved_session(store, cfg, "Normal")
+    stale_token, stale_cred = approved_session(store, cfg, "Sleepy")
+    store.q("UPDATE credentials SET last_used_at=? WHERE credential_id=?",
+            int(time.time()) - 75 * DAY, stale_cred)
+    _, revoked_cred = approved_session(store, cfg, "Gone")
+    store.revoke_invite(store.q("SELECT id FROM invites WHERE name='Gone'")[0]["id"])
+    store.create_invite("Newbie", "grafana", 1, 7, None)
+    _, lost_cred = approved_session(store, cfg, "Keyless")
+    store.revoke(lost_cred)                                           # invite itself still active
+
+    page = entered.get("/").text
+    normal = row_of(page, "Normal")
+    assert "pill" not in normal and "staleface" not in normal       # approved: no flag
+    sleepy = row_of(page, "Sleepy")
+    assert "😶" in sleepy and "No login for 75 days" in sleepy and "class=staleface" in sleepy
+    assert "pill revoked" in row_of(page, "Gone")
+    assert "pill invited" in row_of(page, "Newbie")
+    assert "passkeys revoked" in row_of(page, "Keyless") and "invited" not in row_of(page, "Keyless")
+    assert page.index("<strong>Newbie</strong>") < page.index("<strong>Normal</strong>") \
+        < page.index("<strong>Gone</strong>")                       # default: status order
+    assert "Delete person" in page                                  # revoked rows can be deleted
+    for key in ("name", "status", "login", "sessions"):
+        assert entered.get(f"/?sort={key}&dir=desc").status_code == 200
+    assert entered.get("/?sort=bogus&dir=sideways").status_code == 200
+
+
+def test_pending_shows_flag_and_banner(entered, store, cfg):
+    import secrets
+    invite_id, _ = store.create_invite("Waiter", "grafana", 2, 7, None)
+    store.add_credential(invite_id, secrets.token_bytes(16), b"pk", 0, "Waiter phone", "", False)
+    page = entered.get("/").text
+    assert "pill pending" in row_of(page, "Waiter")
+    assert "Waiting for approval" in page and "Waiter phone" in page
+
+
+def test_delete_revoked_only(entered, store, cfg):
+    csrf = csrf_of(entered)
+    _, cred = approved_session(store, cfg, "Temp")
+    inv = store.q("SELECT id FROM invites WHERE name='Temp'")[0]["id"]
+
+    r = entered.post(f"/credentials/{cred.hex()}/delete", data={"csrf": csrf, "back": "/"})
+    assert r.status_code == 400 and "Only revoked passkeys" in r.text
+    r = entered.post(f"/invites/{inv}/delete", data={"csrf": csrf, "back": "/"})
+    assert r.status_code == 400 and "revoke them first" in r.text
+
+    store.revoke(cred)
+    assert store.invite(inv)["used_count"] == 1
+    r = entered.post(f"/credentials/{cred.hex()}/delete",
+                     data={"csrf": csrf, "back": f"/#invite-{inv}"})
+    assert r.status_code == 303 and r.headers["location"] == f"/#invite-{inv}"
+    assert store.credential(cred) is None and store.invite(inv)["used_count"] == 0
+
+    approved_session(store, cfg, "Temp2")
+    inv2 = store.q("SELECT id FROM invites WHERE name='Temp2'")[0]["id"]
+    store.revoke_invite(inv2)
+    assert entered.post(f"/invites/{inv2}/delete", data={"csrf": csrf, "back": "/"}).status_code == 303
+    assert store.invite(inv2) is None
+    assert store.q("SELECT COUNT(*) AS n FROM credentials WHERE invite_id=?", inv2)[0]["n"] == 0
+    actions = {a["action"] for a in store.audit_log()}
+    assert {"credential.delete", "invite.delete"} <= actions
+
+
+def test_delete_needs_fresh_step_up(entered, store, cfg, monkeypatch):
+    _, cred = approved_session(store, cfg, "Old")
+    inv = store.q("SELECT id FROM invites WHERE name='Old'")[0]["id"]
+    store.revoke_invite(inv)
+    Clock(monkeypatch).advance(301)
+    csrf = csrf_of(entered)
+    r = entered.post(f"/invites/{inv}/delete", data={"csrf": csrf, "back": "/"})
+    assert r.status_code == 403 and store.invite(inv) is not None
+
+
+def test_back_target_is_validated(entered, store):
+    csrf = csrf_of(entered)
+    inv = store.q("SELECT id FROM invites WHERE name='Boss'")[0]["id"]
+    for back, expected in (("/#invite-3", "/#invite-3"),
+                           ("/?sort=name&dir=desc#invite-3", "/?sort=name&dir=desc#invite-3"),
+                           ("/audit", "/audit"), ("https://evil.example.org/", "/"),
+                           ("//evil.example.org/", "/"), ("/#<script>", "/"), ("/invites", "/")):
+        r = entered.post(f"/invites/{inv}/devices",
+                         data={"csrf": csrf, "back": back, "max_devices": "3"})
+        assert r.status_code == 303 and r.headers["location"] == expected, back
+
+
+def test_old_invites_page_redirects(entered):
+    r = entered.get("/invites")
+    assert r.status_code == 301 and r.headers["location"] == "/"
+
+
+def test_admin_module_has_no_inline_style_in_people_table(entered, store, cfg):
+    approved_session(store, cfg, "Styled")
+    page = entered.get("/").text
+    assert " style=" not in page and "<script>" not in page and "onclick" not in page
+    assert admin.STALE_AFTER_DAYS == 30

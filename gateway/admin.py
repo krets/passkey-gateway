@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import hmac
 import json
+import re
 import time
 from dataclasses import dataclass
 from html import escape
@@ -37,7 +38,20 @@ from .store import Identity, Store, normalize_scopes, now, sha256
 
 LAN_TTL = 12 * 3600
 STEPUP_COOKIE = "pkg_stepup"
-PAGES = ("/", "/services", "/scopes", "/invites", "/public", "/audit")
+PAGES = ("/", "/services", "/scopes", "/public", "/audit")
+DAY = 86400
+
+# One face per 30 days without a login, from a month to "dead" at 12 months.
+# Purely an indicator: staleness changes nothing about access.
+STALE_FACES = "😑 😶 😐 😒 😕 😬 😟 😧 😩 😫 😵 💀".split()
+STALE_AFTER_DAYS = 30
+
+# Person status, in "needs attention first" order. "active" shows no flag.
+STATUS_RANK = {"pending": 0, "invited": 1, "active": 2, "expired": 3, "nokey": 4, "revoked": 5}
+STATUS_LABEL = {"pending": "pending", "invited": "invited", "expired": "access expired",
+                "nokey": "passkeys revoked", "revoked": "revoked"}
+SORT_KEYS = ("status", "name", "login", "sessions")
+BACK_RE = re.compile(r"^/(\?sort=(status|name|login|sessions)&dir=(asc|desc))?(#invite-\d+)?$")
 
 
 def fmt_time(ts: int | None) -> str:
@@ -56,6 +70,69 @@ def fmt_access(inv) -> str:
     if inv["access_expires_at"] <= now():
         return f"<span class='pill expired'>expired {fmt_time(inv['access_expires_at'])}</span>"
     return f"until {fmt_time(inv['access_expires_at'])}"
+
+
+def days_since(ts: int | None) -> int | None:
+    return None if not ts else max(0, (now() - ts) // DAY)
+
+
+def stale_face(ts: int | None) -> str:
+    """The emoji for a login `ts` long ago, or "" while it is under 30 days."""
+    days = days_since(ts)
+    if days is None or days < STALE_AFTER_DAYS:
+        return ""
+    return STALE_FACES[min(days // STALE_AFTER_DAYS, len(STALE_FACES)) - 1]
+
+
+def stale_badge(ts: int | None) -> str:
+    face = stale_face(ts)
+    if not face:
+        return ""
+    return f"<span class=staleface title='No login for {days_since(ts)} days'>{face}</span>"
+
+
+def ago(ts: int | None) -> str:
+    days = days_since(ts)
+    if days is None:
+        return "never"
+    if days == 0:
+        return "today"
+    if days == 1:
+        return "yesterday"
+    if days < 60:
+        return f"{days} days ago"
+    if days < 730:
+        return f"{days // 30} months ago"
+    return f"{days // 365} years ago"
+
+
+def person_status(inv, creds) -> str:
+    if inv["revoked"]:
+        return "revoked"
+    if any(c["status"] == "pending" for c in creds):
+        return "pending"
+    if inv["access_expires_at"] is not None and inv["access_expires_at"] <= now():
+        return "expired"
+    if any(c["status"] == "approved" for c in creds):
+        return "active"
+    # Enrolled before, but every passkey has since been revoked; the invite itself was not.
+    return "nokey" if creds else "invited"
+
+
+def sort_people(people: list[dict], key: str, direction: str) -> list[dict]:
+    """Sort rows; people who never logged in stay last when sorting by login."""
+    name = lambda p: p["name"].lower()  # noqa: E731
+    if key == "login":
+        seen = [p for p in people if p["last_login"]]
+        never = sorted((p for p in people if not p["last_login"]), key=name)
+        return sorted(seen, key=lambda p: p["last_login"], reverse=direction == "desc") + never
+    if key == "name":
+        keyfn = name
+    elif key == "sessions":
+        keyfn = lambda p: (p["sessions"], name(p))  # noqa: E731
+    else:
+        keyfn = lambda p: (STATUS_RANK[p["status"]], p["stale_days"], name(p))  # noqa: E731
+    return sorted(people, key=keyfn, reverse=direction == "desc")
 
 
 def parse_days(value) -> float | None:
@@ -191,8 +268,8 @@ def create_app(cfg: Config, store: Store, mode: str = "web") -> Starlette:
                     stepup="1" if stepup else None, confirm=confirm)
 
     def chrome(ctx: Ctx, current: str, body: str, flash: str = "", status: int = 200) -> HTMLResponse:
-        links = [("/", "Dashboard"), ("/services", "Services"), ("/scopes", "Scopes"),
-                 ("/invites", "Invites"), ("/public", "Public list"), ("/audit", "Audit log")]
+        links = [("/", "People"), ("/services", "Services"), ("/scopes", "Scopes"),
+                 ("/public", "Public list"), ("/audit", "Audit log")]
         nav = "".join(f"<a href='{href}' class='{'on' if href == current else ''}'>{label}</a>"
                       for href, label in links)
         who = "LAN break-glass" if ctx.mode == "lan" else escape(ctx.actor)
@@ -226,40 +303,155 @@ Confirm with your passkey to open the admin panel.</p>
         return (f"<table><tr><th></th><th>Kind</th><th>Router</th><th>Finding</th></tr>{rows}</table>"
                 if rows else "<p class=muted>No lint findings.</p>")
 
-    def discovery_card() -> str:
+    def discovery_section() -> str:
         disc = store.get_meta("discovery")
         if not cfg.traefik_api_url:
-            return "<p class=muted>Discovery is off (TRAEFIK_API_URL is not set).</p>"
+            return "<p class=muted>Traefik discovery is off (TRAEFIK_API_URL is not set).</p>"
         if disc is None:
             return "<p class=muted>Waiting for the first poll of the Traefik API.</p>"
         state = ("<span class='pill ok'>ok</span>" if disc["ok"] else
                  f"<span class='pill error'>failing</span> <code>{escape(disc.get('error') or '')}</code>")
         findings = lint(store.routers(), policies.get(), cfg, store.get_meta("forwardauth_middlewares"))
+        errors = sum(f.severity == "error" for f in findings)
+        summary = (f"{len(findings)} lint finding{'s' if len(findings) != 1 else ''}"
+                   + (f", <span class=error>{errors} error{'s' if errors != 1 else ''}</span>" if errors else ""))
         return (f"<p>Traefik API {state} · last success {fmt_time(disc.get('ok_at'))} · "
-                f"{disc.get('routers', 0)} routers. Discovery never affects authorization.</p>"
-                + findings_table(findings))
+                f"{disc.get('routers', 0)} routers · <a href=/services>services</a></p>"
+                + (f"<details><summary>{summary}</summary>{findings_table(findings)}</details>"
+                   if findings else "<p class=muted>No lint findings.</p>"))
+
+    def load_people() -> list[dict]:
+        creds = store.q(
+            "SELECT c.*, (SELECT COUNT(*) FROM sessions s WHERE s.credential_id=c.credential_id"
+            " AND s.expires_at > ?) AS sessions FROM credentials c ORDER BY created_at", now())
+        by_invite: dict[int, list] = {}
+        for c in creds:
+            by_invite.setdefault(c["invite_id"], []).append(c)
+        people = []
+        for inv in store.q("SELECT * FROM invites"):
+            cs = by_invite.get(inv["id"], [])
+            approved = [c for c in cs if c["status"] == "approved"]
+            last_login = max((c["last_used_at"] or 0 for c in cs), default=0) or None
+            # Never logged in since approval counts from the approval.
+            stale_ref = last_login or max((c["approved_at"] or 0 for c in approved), default=0) or None
+            status = person_status(inv, cs)
+            people.append({
+                "invite": inv, "creds": cs, "id": inv["id"], "name": inv["name"], "status": status,
+                "last_login": last_login, "sessions": sum(c["sessions"] for c in cs),
+                "stale_ref": stale_ref if status == "active" else None,
+                "stale_days": (days_since(stale_ref) or 0) if status == "active" else 0})
+        return people
+
+    def device_rows(ctx: Ctx, p: dict) -> str:
+        back = f"/#invite-{p['id']}"
+        star = has_star(p["invite"]["scopes"])
+        rows = []
+        for c in p["creds"]:
+            cid = f"/credentials/{c['credential_id'].hex()}"
+            if c["status"] == "pending":
+                flag = (f"<span class='pill pending'>pending</span> "
+                        f"<span class=pcode>{escape(c['pairing_code'])}</span>")
+                acts = (button(ctx, f"{cid}/approve", "Approve", back=back, stepup=star)
+                        + button(ctx, f"{cid}/reject", "Reject", back=back, danger=True, stepup=True))
+            elif c["status"] == "approved":
+                flag = stale_badge(c["last_used_at"] or c["approved_at"])
+                acts = (button(ctx, f"{cid}/sessions/revoke", "Revoke sessions", back=back, stepup=True)
+                        + button(ctx, f"{cid}/revoke", "Revoke passkey", back=back, danger=True,
+                                 stepup=True, confirm="Revoke this passkey? It cannot be re-enabled."))
+            else:
+                flag = "<span class='pill revoked'>revoked</span>"
+                acts = button(ctx, f"{cid}/delete", "Delete", back=back, danger=True, stepup=True,
+                              confirm="Delete this revoked passkey record?")
+            rows.append(f"""<tr><td>{escape(c['label'] or '—')}</td><td>{flag}</td>
+<td>{'synced' if c['backed_up'] else 'device-bound'}</td>
+<td title='{fmt_time(c['last_used_at'])}'>{ago(c['last_used_at'])}</td><td>{c['sessions']}</td>
+<td class=row>{acts}</td></tr>""")
+        if not rows:
+            return "<p class=muted>No passkeys enrolled yet.</p>"
+        return ("<table class=devices><tr><th>Device</th><th>Status</th><th>Type</th><th>Last login</th>"
+                f"<th>Sessions</th><th></th></tr>{''.join(rows)}</table>")
+
+    def person_detail(ctx: Ctx, p: dict) -> str:
+        inv, back = p["invite"], f"/#invite-{p['id']}"
+        base = f"/invites/{inv['id']}"
+        star = has_star(inv["scopes"])
+        link_state = ("expired" if inv["link_expires_at"] < now()
+                      else f"open until {fmt_time(inv['link_expires_at'])}")
+        meta = (f"<p class=muted>scopes <code>{escape(inv['scopes'])}</code> · access {fmt_access(inv)} · "
+                f"devices {inv['used_count']}/{inv['max_devices']} · enrollment link {link_state}"
+                f"{' · pre-approved' if inv['preapproved'] else ''} · invited {fmt_time(inv['created_at'])}</p>")
+        if inv["revoked"]:
+            controls = button(ctx, f"{base}/delete", "Delete person", back="/", danger=True,
+                              stepup=True, confirm=f"Delete {inv['name']} and all their passkey records?")
+        else:
+            controls = f"""
+{form(ctx, f"{base}/scopes", f"<input name=scopes value='{escape(inv['scopes'])}' size=22>"
+      "<button class=small>Set scopes</button>", back=back, stepup="1")}
+{form(ctx, f"{base}/access", "<input name=days placeholder='days (blank = forever)' size=16>"
+      "<button class=small>Set access</button>", back=back)}
+{form(ctx, f"{base}/devices", f"<input name=max_devices type=number min=1 value={inv['max_devices']}>"
+      "<button class=small>Set device cap</button>", back=back)}
+{button(ctx, f"{base}/relink", "New link", back=back, stepup=star)}
+{button(ctx, f"{base}/sessions/revoke", "Revoke sessions", back=back, stepup=True)}
+{button(ctx, f"{base}/revoke", "Revoke all", back=back, danger=True, stepup=True,
+        confirm=f"Revoke {inv['name']} and all their passkeys?")}"""
+        return f"{meta}{device_rows(ctx, p)}<div class='row mt'>{controls}</div>"
 
     def dashboard(ctx: Ctx, request: Request) -> str:
-        pending = store.q("SELECT c.*, i.name, i.scopes FROM credentials c JOIN invites i"
-                          " ON i.id=c.invite_id WHERE c.status='pending' ORDER BY c.created_at")
-        rows = "".join(f"""
-<tr><td>{escape(c['name'])}</td><td>{escape(c['label'] or '—')}</td>
-<td><span class=pcode>{escape(c['pairing_code'])}</span></td><td>{fmt_time(c['created_at'])}</td>
+        qp = request.query_params
+        key = qp.get("sort") if qp.get("sort") in SORT_KEYS else "status"
+        direction = qp.get("dir") if qp.get("dir") in ("asc", "desc") else "asc"
+        people = sort_people(load_people(), key, direction)
+
+        def th(k: str, label: str) -> str:
+            first = "desc" if k in ("login", "sessions") else "asc"
+            nxt = ("desc" if direction == "asc" else "asc") if k == key else first
+            arrow = (" ▲" if direction == "asc" else " ▼") if k == key else ""
+            return f"<th><a href='/?sort={k}&dir={nxt}'>{label}{arrow}</a></th>"
+
+        rows = []
+        for p in people:
+            inv = p["invite"]
+            flag = (f"<span class='pill {p['status']}'>{STATUS_LABEL[p['status']]}</span>"
+                    if p["status"] != "active" else stale_badge(p["stale_ref"]))
+            rows.append(f"""<tr class=person id=invite-{p['id']} data-expand=detail-{p['id']}>
+<td class=twisty><span>▸</span></td><td><strong>{escape(p['name'])}</strong></td><td>{flag}</td>
+<td class=muted>{escape(inv['scopes'])}</td><td>{inv['used_count']}/{inv['max_devices']}</td>
+<td title='{fmt_time(p['last_login'])}'>{ago(p['last_login'])}</td><td>{p['sessions']}</td></tr>
+<tr class=detail id=detail-{p['id']} hidden><td colspan=7>{person_detail(ctx, p)}</td></tr>""")
+
+        pending = [(p, c) for p in people for c in p["creds"] if c["status"] == "pending"]
+        waiting = ""
+        if pending:
+            items = "".join(f"""<tr><td><a href='#invite-{p['id']}'>{escape(p['name'])}</a></td>
+<td>{escape(c['label'] or '—')}</td><td><span class=pcode>{escape(c['pairing_code'])}</span></td>
 <td class=row>{button(ctx, f"/credentials/{c['credential_id'].hex()}/approve", "Approve", back="/",
-                      stepup=has_star(c['scopes']))}
+                      stepup=has_star(p['invite']['scopes']))}
 {button(ctx, f"/credentials/{c['credential_id'].hex()}/reject", "Reject", back="/", danger=True,
-        stepup=True)}</td></tr>""" for c in pending) or "<tr><td colspan=5 class=muted>Nothing waiting.</td></tr>"
-        counts = store.one(
-            "SELECT (SELECT COUNT(*) FROM invites WHERE revoked=0) AS invites,"
-            " (SELECT COUNT(*) FROM credentials WHERE status='approved') AS creds,"
-            " (SELECT COUNT(*) FROM sessions WHERE expires_at > ?) AS sessions", now())
-        return f"""<h1>Dashboard</h1>
-<p class=muted>{counts['invites']} active invites · {counts['creds']} approved passkeys ·
-{counts['sessions']} live sessions</p>
-<h2>Waiting for approval</h2>
-<div class=card><table><tr><th>Person</th><th>Device</th><th>Pairing code</th><th>Created</th><th></th></tr>{rows}</table></div>
-<h2>Traefik discovery and lint</h2>
-<div class=card>{discovery_card()}</div>"""
+        stepup=True)}</td></tr>""" for p, c in pending)
+            waiting = (f"<div class='card mb attention'><strong>Waiting for approval</strong>"
+                       f"<table>{items}</table></div>")
+
+        hint = ", ".join(policies.get().scope_names + ["* (everything)"])
+        new = form(ctx, "/invites", f"""<div class=grid>
+  <div><label>Name</label><input name=name required placeholder="Alice"></div>
+  <div><label>Scopes</label><input name=scopes required placeholder="grafana n8n"></div>
+  <div><label>Max devices</label><input name=max_devices type=number min=1 value=3></div>
+  <div><label>Link valid (days)</label><input name=link_days type=number min=0.01 step=any value=7></div>
+  <div><label>Access after approval (days)</label><input name=access_days type=number min=0.01 step=any placeholder="blank = indefinite"></div>
+</div><p class=muted>Scopes: {escape(hint)}</p><button>Create invite</button>""",
+                   back="/", cls="", stepup="star")
+        revoke_all = button(ctx, "/sessions/revoke", "Revoke every session", back="/",
+                            danger=True, stepup=True, confirm="Sign every device out, including this one?")
+        table = (f"""<table class=people><tr><th></th>{th('name', 'Name')}{th('status', 'Status')}
+<th>Scopes</th><th>Devices</th>{th('login', 'Last login')}{th('sessions', 'Sessions')}</tr>{''.join(rows)}</table>"""
+                 if rows else "<p class=muted>No invites yet.</p>")
+        return f"""<div class='row between'><h1>People</h1>{revoke_all}</div>
+{waiting}
+<details class='card mb newinvite'><summary>New invite</summary>{new}</details>
+<div class=card>{table}</div>
+<h2>Traefik</h2>
+<div class=card>{discovery_section()}</div>"""
 
     def services(ctx: Ctx, request: Request) -> str:
         show_stale = request.query_params.get("stale") == "1"
@@ -339,77 +531,6 @@ are still stripped before the backend.</p>
 {rows or "<tr><td colspan=3 class=muted>Nothing is public.</td></tr>"}</table></div>
 <h2>Add to the public list</h2>{pattern_form(ctx, '/public', '/public', fields or {}, False, matches)}"""
 
-    def invites(ctx: Ctx, request: Request) -> str:
-        all_invites = store.q("SELECT * FROM invites ORDER BY revoked, created_at DESC")
-        creds = store.q(
-            "SELECT c.*, (SELECT COUNT(*) FROM sessions s WHERE s.credential_id=c.credential_id"
-            " AND s.expires_at > ?) AS sessions, (SELECT MAX(last_seen_at) FROM sessions s"
-            " WHERE s.credential_id=c.credential_id) AS seen FROM credentials c ORDER BY created_at",
-            now())
-        by_invite: dict[int, list] = {}
-        for c in creds:
-            by_invite.setdefault(c["invite_id"], []).append(c)
-        people = []
-        for inv in all_invites:
-            star = has_star(inv["scopes"])
-            base = f"/invites/{inv['id']}"
-            devices = []
-            for c in by_invite.get(inv["id"], []):
-                cid = f"/credentials/{c['credential_id'].hex()}"
-                if c["status"] == "pending":
-                    acts = (button(ctx, f"{cid}/approve", "Approve", back="/invites", stepup=star)
-                            + button(ctx, f"{cid}/reject", "Reject", back="/invites", danger=True,
-                                     stepup=True))
-                elif c["status"] == "approved":
-                    acts = (button(ctx, f"{cid}/sessions/revoke", "Revoke sessions", back="/invites",
-                                   stepup=True)
-                            + button(ctx, f"{cid}/revoke", "Revoke passkey", back="/invites",
-                                     danger=True, stepup=True,
-                                     confirm="Revoke this passkey? It cannot be re-enabled."))
-                else:
-                    acts = ""
-                code = (f" <span class=pcode>{escape(c['pairing_code'])}</span>"
-                        if c["status"] == "pending" else "")
-                devices.append(f"""<tr><td>{escape(c['label'] or '—')}{code}</td>
-<td><span class='pill {c['status']}'>{c['status']}</span></td>
-<td>{'synced' if c['backed_up'] else 'device-bound'}</td><td>{fmt_time(c['last_used_at'])}</td>
-<td>{c['sessions']} · {fmt_time(c['seen'])}</td><td class=row>{acts}</td></tr>""")
-            link_state = ("expired" if inv["link_expires_at"] < now()
-                          else f"open until {fmt_time(inv['link_expires_at'])}")
-            controls = "" if inv["revoked"] else f"""<div class='row mt'>
-{form(ctx, f"{base}/scopes", f"<input name=scopes value='{escape(inv['scopes'])}' size=22>"
-      "<button class=small>Set scopes</button>", back="/invites", stepup="1")}
-{form(ctx, f"{base}/access", "<input name=days placeholder='days (blank = forever)' size=16>"
-      "<button class=small>Set access</button>", back="/invites")}
-{form(ctx, f"{base}/devices", f"<input name=max_devices type=number min=1 value={inv['max_devices']}>"
-      "<button class=small>Set device cap</button>", back="/invites")}
-{button(ctx, f"{base}/relink", "New link", back="/invites", stepup=star)}
-{button(ctx, f"{base}/sessions/revoke", "Revoke sessions", back="/invites", stepup=True)}
-{button(ctx, f"{base}/revoke", "Revoke all", back="/invites", danger=True, stepup=True,
-        confirm=f"Revoke {inv['name']} and all their passkeys?")}</div>"""
-            table = (f"<table class=mt><tr><th>Device</th><th>Status</th><th>Type</th><th>Last login</th>"
-                     f"<th>Sessions · last seen</th><th></th></tr>{''.join(devices)}</table>" if devices else "")
-            people.append(f"""<div class='card mb'>
-<div class='row between'><strong>{escape(inv['name'])}</strong>
-<span class=muted>scopes: {escape(inv['scopes'])} · access: {fmt_access(inv)} ·
-devices {inv['used_count']}/{inv['max_devices']} · link {link_state}
-{'· pre-approved' if inv['preapproved'] else ''}</span></div>{table}{controls}</div>""")
-        hint = ", ".join(policies.get().scope_names + ["* (everything)"])
-        new = form(ctx, "/invites", f"""<div class=grid>
-  <div><label>Name</label><input name=name required placeholder="Alice"></div>
-  <div><label>Scopes</label><input name=scopes required placeholder="grafana n8n"></div>
-  <div><label>Max devices</label><input name=max_devices type=number min=1 value=3></div>
-  <div><label>Link valid (days)</label><input name=link_days type=number min=0.01 step=any value=7></div>
-  <div><label>Access after approval (days)</label><input name=access_days type=number min=0.01 step=any placeholder="blank = indefinite"></div>
-</div><p class=muted>Scopes: {escape(hint)}</p><button>Create invite</button>""",
-                   back="/invites", cls="card", stepup="star")
-        revoke_all = button(ctx, "/sessions/revoke", "Revoke every session", back="/invites",
-                            danger=True, stepup=True,
-                            confirm="Sign every device out, including this one?")
-        return f"""<div class='row between'><h1>Invites</h1>{revoke_all}</div>
-<h2>New invite</h2>{new}
-<h2>People</h2>{''.join(people) or "<p class=muted>No invites yet.</p>"}"""
-
     def audit_page(ctx: Ctx, request: Request) -> str:
         qp = request.query_params
         hours = qp.get("hours", "")
@@ -429,7 +550,7 @@ devices {inv['used_count']}/{inv['max_devices']} · link {link_state}
 <div class=card><table><tr><th>When</th><th>Actor</th><th>Action</th><th>Target</th><th>Change</th>
 <th>IP</th><th>Agent</th></tr>{rows or "<tr><td colspan=7 class=muted>No entries.</td></tr>"}</table></div>"""
 
-    RENDER = {"/": dashboard, "/services": services, "/scopes": scopes, "/invites": invites,
+    RENDER = {"/": dashboard, "/services": services, "/scopes": scopes,
               "/public": public_list, "/audit": audit_page}
 
     def view(path: str):
@@ -460,20 +581,21 @@ devices {inv['used_count']}/{inv['max_devices']} · link {link_state}
             if not hmac.compare_digest(str(form_data.get("csrf", "")), ctx.csrf):
                 return deny(403, "Invalid CSRF token")
             back = str(form_data.get("back", "/"))
-            back = back if back in PAGES else "/"
+            back = back if back in PAGES or BACK_RE.match(back) else "/"
+            page_path = back.split("#")[0].split("?")[0]
             need = stepup(request.path_params, form_data) if callable(stepup) else stepup
             if need and not ctx.fresh:
-                return chrome(ctx, back, RENDER[back](ctx, request), flash(
+                return chrome(ctx, page_path, RENDER[page_path](ctx, request), flash(
                     "This action needs a fresh passkey confirmation. Submit it again and confirm "
                     "when your browser asks.", error=True), 403)
             try:
                 result = fn(ctx, request.path_params, form_data, request)
             except (ValueError, TypeError) as e:
-                return chrome(ctx, back, RENDER[back](ctx, request), flash(str(e), error=True), 400)
+                return chrome(ctx, page_path, RENDER[page_path](ctx, request), flash(str(e), error=True), 400)
             if isinstance(result, Response):
                 return result
             if isinstance(result, str):
-                return chrome(ctx, back, RENDER[back](ctx, request), result)
+                return chrome(ctx, page_path, RENDER[page_path](ctx, request), result)
             return RedirectResponse(back, 303, headers=headers)
         return handler
 
@@ -582,6 +704,17 @@ devices {inv['used_count']}/{inv['max_devices']} · link {link_state}
         store.revoke(cid)
         audit(ctx, "credential.revoke", cred_target(cred), {"status": cred["status"]},
               {"status": "revoked"})
+
+    def delete_invite(ctx, params, f, request):
+        inv = invite_or_fail(params["id"])
+        n = store.delete_revoked_invite(inv["id"])
+        audit(ctx, "invite.delete", f"invite {inv['id']} ({inv['name']})",
+              before={"name": inv["name"], "scopes": inv["scopes"], "passkeys": n})
+
+    def delete_credential(ctx, params, f, request):
+        cid, cred = credential_or_fail(params)
+        store.delete_revoked_credential(cid)
+        audit(ctx, "credential.delete", cred_target(cred), before={"status": cred["status"]})
 
     def revoke_credential_sessions(ctx, params, f, request):
         cid, cred = credential_or_fail(params)
@@ -755,7 +888,11 @@ devices {inv['used_count']}/{inv['max_devices']} · link {link_state}
     async def static(request: Request) -> Response:
         return pages.static(request)
 
+    async def old_invites(request: Request) -> Response:
+        return RedirectResponse("/", 301, headers=headers)  # the people table moved to the dashboard
+
     routes = [Route(path, view(path)) for path in PAGES] + [
+        Route("/invites", old_invites),
         Route("/static/{name}", static),
         Route("/logout", logout, methods=["POST"]),
         Route("/invites", action(create_invite, stepup=lambda p, f: has_star(str(f.get("scopes", "")))),
@@ -765,6 +902,8 @@ devices {inv['used_count']}/{inv['max_devices']} · link {link_state}
         Route("/invites/{id:int}/access", action(set_access), methods=["POST"]),
         Route("/invites/{id:int}/devices", action(set_devices), methods=["POST"]),
         Route("/invites/{id:int}/revoke", action(revoke_invite, stepup=True), methods=["POST"]),
+        Route("/invites/{id:int}/delete", action(delete_invite, stepup=True), methods=["POST"]),
+        Route("/credentials/{cid}/delete", action(delete_credential, stepup=True), methods=["POST"]),
         Route("/invites/{id:int}/sessions/revoke", action(revoke_invite_sessions, stepup=True),
               methods=["POST"]),
         Route("/sessions/revoke", action(revoke_all_sessions, stepup=True), methods=["POST"]),

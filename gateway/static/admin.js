@@ -58,3 +58,23 @@ if (enter) enter.addEventListener('click', async () => {
   setErr('');
   try { await stepUp(); location.reload(); } catch (err) { setErr(explain(err)); }
 });
+
+// People table: click a row to show its details; #invite-N opens that row.
+function toggleRow(row, open) {
+  const detail = document.getElementById(row.dataset.expand);
+  if (!detail) return;
+  const show = open === undefined ? detail.hidden : open;
+  detail.hidden = !show;
+  row.classList.toggle('open', show);
+}
+document.addEventListener('click', e => {
+  const row = e.target.closest('tr[data-expand]');
+  if (row && !e.target.closest('a, button, input, form')) toggleRow(row);
+  const jump = e.target.closest('a[href^="#invite-"]');
+  if (jump) { const r = document.querySelector(jump.getAttribute('href')); if (r) toggleRow(r, true); }
+});
+function openFromHash() {
+  const row = location.hash.startsWith('#invite-') && document.querySelector(location.hash);
+  if (row && row.dataset.expand) toggleRow(row, true);
+}
+openFromHash();

@@ -46,3 +46,21 @@ form.inline { display:inline; }
 .filters div { min-width:140px; }
 pre.diff { margin:0; white-space:pre-wrap; font-size:12px; }
 
+/* People table */
+table.people tr.person { cursor: pointer; }
+table.people tr.person:hover td { background: color-mix(in srgb, var(--accent) 6%, transparent); }
+table.people tr.person.open td { border-bottom-color: transparent; }
+table.people tr.detail > td { background: var(--bg); padding: 12px 14px 16px; }
+table.people th a { color: inherit; text-decoration: none; }
+.twisty { width: 1.2em; color: var(--muted); }
+.twisty span { display: inline-block; transition: transform .15s; }
+tr.open .twisty span { transform: rotate(90deg); }
+.staleface { font-size: 18px; line-height: 1; cursor: help; }
+.pill.invited { color: var(--muted); } .pill.nokey { color: var(--bad); }
+table.people td, .attention td { vertical-align: middle; }
+.row.between { align-items: center; margin-bottom: 16px; } .row.between h1 { margin: 0; }
+table.devices { margin-top: 6px; }
+.attention { border-color: var(--warn); }
+.attention table { margin-top: 8px; }
+details > summary { cursor: pointer; font-weight: 600; }
+details.newinvite[open] > summary { margin-bottom: 8px; }

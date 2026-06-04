@@ -66,12 +66,13 @@ def admin(browser) -> Page:
     page.goto(ADMIN)
     page.fill("input[name=password]", "devpass")
     page.click("button")
-    expect(page.get_by_role("heading", name="Dashboard")).to_be_visible()
+    expect(page.get_by_role("heading", name="People")).to_be_visible()
     return page
 
 
 def invite(admin: Page, name: str, scopes: str, **fields) -> str:
-    admin.goto(ADMIN + "/invites")
+    admin.goto(ADMIN)
+    admin.get_by_text("New invite", exact=True).click()
     form = admin.locator("form[action='/invites']")
     form.locator("input[name=name]").fill(name)
     form.locator("input[name=scopes]").fill(scopes)
@@ -93,8 +94,19 @@ def enroll(page: Page, link: str, label: str) -> str:
 
 def approve(admin: Page, code: str) -> None:
     admin.goto(ADMIN)
-    row = admin.locator("tr", has_text=code)
+    row = admin.locator(".attention tr", has_text=code)
     row.get_by_role("button", name="Approve").click()
+
+
+def person_detail(admin: Page, name: str):
+    """Open a person's row in the people table and return its detail row."""
+    admin.goto(ADMIN)
+    row = admin.locator("tr.person").filter(
+        has=admin.locator("strong", has_text=re.compile(f"^{re.escape(name)}$")))
+    row.click()
+    detail = row.locator("xpath=following-sibling::tr[1]")
+    expect(detail).to_be_visible()
+    return detail
 
 
 def sign_in(page: Page, url: str) -> None:
@@ -134,15 +146,17 @@ def test_full_lifecycle(browser, admin):
     expect(phone).to_have_url("https://grafana.pk.test/")
 
     # Scope change applies to the live session.
-    admin.goto(ADMIN + "/invites")
-    card = admin.locator(".card", has_text=name).last
-    card.locator("input[name=scopes]").fill("grafana n8n")
-    card.get_by_role("button", name="Set scopes").click()
+    detail = person_detail(admin, name)
+    detail.locator("input[name=scopes]").fill("grafana n8n")
+    detail.get_by_role("button", name="Set scopes").click()
+    # Back on the dashboard, the same person's row is reopened (#invite-N).
+    expect(admin).to_have_url(re.compile(r"/#invite-\d+$"))
+    expect(detail).to_be_visible()
+    expect(detail).to_contain_text("scopes grafana n8n")
     assert phone.goto("https://n8n.pk.test/").status == 200
 
     # Revocation is immediate: the session dies and login is refused.
-    admin.goto(ADMIN + "/invites")
-    admin.locator(".card", has_text=name).last.get_by_role("button", name="Revoke passkey").click()
+    person_detail(admin, name).get_by_role("button", name="Revoke passkey").click()
     sign_in(phone, "https://grafana.pk.test/")
     expect(phone.locator("#err")).to_contain_text("no longer has access")
 
@@ -240,15 +254,15 @@ def test_admin_over_443_with_passkey_step_up(browser, admin):
     approve(admin, enroll(page, link, "Root laptop"))
 
     # No session: the admin host sends you to the passkey login and back.
-    page.goto("https://admin.pk.test/invites")
+    page.goto("https://admin.pk.test/audit")
     expect(page).to_have_url(re.compile(r"^https://auth\.pk\.test/\?rd="))
     page.click("#go")
-    expect(page).to_have_url("https://admin.pk.test/invites")
+    expect(page).to_have_url("https://admin.pk.test/audit")
 
     # A normal session alone is not admin: a fresh UV assertion is required.
     expect(page.locator("#enter")).to_be_visible()
     page.click("#enter")
-    expect(page.get_by_role("heading", name="Invites")).to_be_visible()
+    expect(page.get_by_role("heading", name="Audit log")).to_be_visible()
 
     cookie = next(c for c in page.context.cookies() if c["name"] == "pkg_admin")
     assert cookie["domain"] == "admin.pk.test"          # host-only, no Domain attribute
@@ -304,7 +318,7 @@ def test_cli_preapproved_recovery_invite(browser):
     sign_in(page, "https://admin.pk.test/")
     expect(page).to_have_url("https://admin.pk.test/")
     page.click("#enter")
-    expect(page.get_by_role("heading", name="Dashboard")).to_be_visible()
+    expect(page.get_by_role("heading", name="People")).to_be_visible()
 
     audit = gatewayctl("audit", "--since", "10m", "--json")
     entries = [json.loads(line) for line in audit.stdout.splitlines()]

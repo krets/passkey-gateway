@@ -91,17 +91,17 @@ class Clock:
 # ---- entry --------------------------------------------------------------
 
 def test_no_session_redirects_to_login(app):
-    r = TestClient(app, base_url=ADMIN, follow_redirects=False).get("/invites")
+    r = TestClient(app, base_url=ADMIN, follow_redirects=False).get("/audit")
     assert r.status_code == 302
-    assert r.headers["location"] == f"{AUTH}/?rd=https%3A%2F%2Fadmin.example.com%2Finvites"
+    assert r.headers["location"] == f"{AUTH}/?rd=https%3A%2F%2Fadmin.example.com%2Faudit"
 
 
 def test_normal_session_alone_never_grants_admin(boss, app):
     c = boss.client(app)
     page = c.get("/")
     assert page.status_code == 200 and "id=enter" in page.text
-    assert "Waiting for approval" not in page.text and "name=csrf" not in page.text
-    for path in ("/invites", "/audit", "/scopes"):
+    assert "<h1>People</h1>" not in page.text and "name=csrf" not in page.text
+    for path in ("/", "/audit", "/scopes"):
         assert "id=enter" in c.get(path).text
     r = c.post("/sessions/revoke", data={"csrf": "x", "back": "/"})
     assert r.status_code == 401
@@ -127,7 +127,7 @@ def test_step_up_issues_strict_host_only_admin_cookie(boss, app):
     assert "domain" not in attrs
     assert "samesite=strict" in cookie.lower() and "path=/" in cookie.lower()
     page = c.get("/")
-    assert "Waiting for approval" in page.text
+    assert "<h1>People</h1>" in page.text
     entry = boss.store.audit_log(action="admin.enter")[0]
     assert entry["actor"].startswith("Boss/") and entry["ip"]
 
@@ -193,9 +193,9 @@ def test_admin_cookie_alone_is_not_enough(entered, app):
 def test_admin_session_idle_expiry(entered, monkeypatch):
     clock = Clock(monkeypatch)
     clock.advance(14 * 60)
-    assert "Waiting for approval" in entered.get("/").text     # activity slides the idle window
+    assert "<h1>People</h1>" in entered.get("/").text     # activity slides the idle window
     clock.advance(14 * 60)
-    assert "Waiting for approval" in entered.get("/").text
+    assert "<h1>People</h1>" in entered.get("/").text
     clock.advance(16 * 60)
     assert "id=enter" in entered.get("/").text
 
@@ -204,9 +204,9 @@ def test_admin_session_absolute_expiry(entered, monkeypatch):
     clock = Clock(monkeypatch)
     for _ in range(5):
         clock.advance(10 * 60)
-        assert "Waiting for approval" in entered.get("/").text
+        assert "<h1>People</h1>" in entered.get("/").text
     clock.advance(9 * 60)                    # 59 minutes, active all along
-    assert "Waiting for approval" in entered.get("/").text
+    assert "<h1>People</h1>" in entered.get("/").text
     clock.advance(2 * 60)                    # past the 1 hour cap despite activity
     assert "id=enter" in entered.get("/").text
 
@@ -218,7 +218,7 @@ def test_admin_session_dies_with_parent_or_credential(entered, boss, app):
     boss.session = boss.login(boss.dev)
     c = boss.client(app)
     assert step_up(c, boss.dev).status_code == 200
-    assert "Waiting for approval" in c.get("/").text
+    assert "<h1>People</h1>" in c.get("/").text
     boss.store.revoke(boss.dev.cred_id)
     assert boss.store.q("SELECT COUNT(*) AS n FROM admin_sessions WHERE kind='web'")[0]["n"] == 0
 
@@ -254,7 +254,7 @@ def test_destructive_actions_require_fresh_step_up(entered, boss, monkeypatch):
     r = entered.post("/scopes", data={"csrf": csrf, "back": "/scopes", "op": "preview",
                                       "scope": "x", "pattern": "*.example.com"})
     assert r.status_code == 200 and "matches these discovered hosts" in r.text
-    r = entered.post("/invites", data={"csrf": csrf, "back": "/invites", "name": "Kid",
+    r = entered.post("/invites", data={"csrf": csrf, "back": "/", "name": "Kid",
                                        "scopes": "grafana", "max_devices": "1", "link_days": "1"})
     assert r.status_code == 200 and "/enroll#" in r.text
 
@@ -319,7 +319,7 @@ def test_security_headers(entered, boss, app):
 def test_actions_are_audited_with_before_and_after(entered, store):
     csrf = csrf_of(entered)
     inv = store.q("SELECT id FROM invites WHERE name='Boss'")[0]["id"]
-    entered.post(f"/invites/{inv}/devices", data={"csrf": csrf, "back": "/invites",
+    entered.post(f"/invites/{inv}/devices", data={"csrf": csrf, "back": f"/#invite-{inv}",
                                                   "max_devices": "5"})
     entry = store.audit_log(action="invite.devices")[0]
     assert entry["before"] == '{"max_devices": 3}' and entry["after"] == '{"max_devices": 5}'
@@ -337,25 +337,25 @@ def test_pages_render(entered, store, cfg):
     fixture = pathlib.Path(__file__).parent / "fixtures" / "traefik_routers.json"
     store.sync_services(parse_routers(json.loads(fixture.read_text()), cfg.forwardauth_middleware), [])
     for path, text in (("/", "Traefik"), ("/services", "websecure-grafana@docker"),
-                       ("/scopes", "grafana.example.com"), ("/invites", "Boss"),
+                       ("/scopes", "grafana.example.com"), ("/", "Boss"),
                        ("/public", "www.example.com"), ("/audit", "admin.enter")):
         r = entered.get(path)
         assert r.status_code == 200 and text in r.text, path
 
 
 def test_invite_lifecycle_through_admin(entered, store, boss):
-    csrf = csrf_of(entered, "/invites")
-    r = entered.post("/invites", data={"csrf": csrf, "back": "/invites", "name": "Ann",
+    csrf = csrf_of(entered, "/")
+    r = entered.post("/invites", data={"csrf": csrf, "back": "/", "name": "Ann",
                                        "scopes": "grafana", "max_devices": "2", "link_days": "1"})
     assert "/enroll#" in r.text
     inv = store.q("SELECT * FROM invites WHERE name='Ann'")[0]
     assert entered.post(f"/invites/{inv['id']}/relink",
-                        data={"csrf": csrf, "back": "/invites"}).status_code == 200
+                        data={"csrf": csrf, "back": "/"}).status_code == 200
     assert entered.post(f"/invites/{inv['id']}/access",
-                        data={"csrf": csrf, "back": "/invites", "days": "30"}).status_code == 303
+                        data={"csrf": csrf, "back": "/", "days": "30"}).status_code == 303
     assert store.invite(inv["id"])["access_days"] == 30
     assert entered.post(f"/invites/{inv['id']}/revoke",
-                        data={"csrf": csrf, "back": "/invites"}).status_code == 303
+                        data={"csrf": csrf, "back": "/"}).status_code == 303
     assert store.invite(inv["id"])["revoked"] == 1
 
 
@@ -383,7 +383,7 @@ def test_lan_admin(cfg, store):
     # LAN sessions survive a restart (they are in the DB, not signed with a process key).
     again = TestClient(admin.create_app(cfg, store, "lan"), base_url="http://192.0.2.10:8081")
     again.cookies = lan.cookies
-    assert "Dashboard" in again.get("/").text
+    assert "<h1>People</h1>" in again.get("/").text
 
 
 def test_hourly_purge_covers_every_kind_of_record(entered, store, cfg, monkeypatch):

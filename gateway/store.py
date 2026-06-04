@@ -278,6 +278,35 @@ class Store:
             self.db.execute("UPDATE invites SET used_count=MAX(used_count-1, 0) WHERE id=?",
                             (row["invite_id"],))
 
+    def delete_revoked_credential(self, credential_id: bytes) -> None:
+        """Remove a revoked passkey's record and give its device slot back."""
+        with self.lock:
+            row = self.db.execute("SELECT invite_id, status FROM credentials WHERE credential_id=?",
+                                  (credential_id,)).fetchone()
+            if row is None or row["status"] != "revoked":
+                raise ValueError("Only revoked passkeys can be deleted.")
+            self.db.execute("DELETE FROM credentials WHERE credential_id=?", (credential_id,))
+            self.db.execute("UPDATE invites SET used_count=MAX(used_count-1, 0) WHERE id=?",
+                            (row["invite_id"],))
+
+    def delete_revoked_invite(self, invite_id: int) -> int:
+        """Remove a revoked person and all their passkey records. Returns passkeys deleted."""
+        with self.lock:
+            self.db.execute("BEGIN IMMEDIATE")
+            try:
+                row = self.db.execute("SELECT revoked FROM invites WHERE id=?", (invite_id,)).fetchone()
+                if row is None or not row["revoked"]:
+                    raise ValueError("Only revoked people can be deleted; revoke them first.")
+                # Sessions and admin sessions go with their credentials (ON DELETE CASCADE).
+                n = self.db.execute("DELETE FROM credentials WHERE invite_id=?", (invite_id,)).rowcount
+                self.db.execute("DELETE FROM challenges WHERE invite_id=?", (invite_id,))
+                self.db.execute("DELETE FROM invites WHERE id=?", (invite_id,))
+                self.db.execute("COMMIT")
+            except Exception:
+                self.db.execute("ROLLBACK")
+                raise
+        return n
+
     def record_login(self, credential_id: bytes, sign_count: int) -> None:
         self.q("UPDATE credentials SET sign_count=?, last_used_at=? WHERE credential_id=?",
                sign_count, now(), credential_id)
