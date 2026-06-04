@@ -298,6 +298,14 @@ def create_app(cfg: Config, store: Store) -> Starlette:
             return err(str(e), 403)
         except Exception:
             return err("This passkey is already registered.", 409)
+        if invite["preapproved"]:
+            # Issued with gatewayctl --preapprove: the lockout recovery path.
+            store.approve(result.credential_id)
+            store.audit("cli", "credential.approve", f"credential {result.credential_id.hex()[:12]}"
+                        f" of {invite['name']} (pre-approved invite {invite_id})",
+                        ip=client_ip(request, cfg.trusted_proxies),
+                        user_agent=request.headers.get("user-agent", ""))
+            return JSONResponse({"approved": True})
         return JSONResponse({"pairing_code": code})
 
     return Starlette(routes=[

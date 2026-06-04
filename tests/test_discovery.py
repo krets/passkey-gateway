@@ -177,7 +177,6 @@ def test_poll_persists_and_marks_stale(cfg, store):
         assert store.get_meta("forwardauth_middlewares")[0]["name"] == "passkey-auth@docker"
 
         fake.routers = [r for r in ROUTERS if r["name"] != "leaky@docker"]
-        store.q("UPDATE services SET last_seen=last_seen-10")   # next poll is "later"
         assert disc.poll_once()
         row = store.one("SELECT * FROM services WHERE name='leaky@docker'")
         assert row["stale"] == 1 and row["first_seen"] == first

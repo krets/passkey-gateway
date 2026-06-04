@@ -4,6 +4,8 @@ WORKDIR /app
 COPY pyproject.toml uv.lock ./
 RUN uv sync --frozen --no-dev --no-install-project
 COPY gateway ./gateway
+RUN printf '#!/bin/sh\nexec python -m gateway.cli "$@"\n' > /usr/local/bin/gatewayctl \
+ && chmod +x /usr/local/bin/gatewayctl
 ENV PATH=/app/.venv/bin:$PATH PYTHONUNBUFFERED=1
 VOLUME /data
 EXPOSE 8080 8081 8082

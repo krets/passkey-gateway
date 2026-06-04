@@ -3,9 +3,11 @@ domain. Site-specific values belong in .env and docker-compose.override.yml."""
 
 from __future__ import annotations
 
+import io
 import pathlib
 import re
 import subprocess
+import tokenize
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 
@@ -39,6 +41,21 @@ def find_domains(text: str) -> set[str]:
             if not ALLOWED.match(m.group(1))}
 
 
+def scannable_text(name: str, text: str) -> str:
+    """For Python, only strings and comments: `boss.dev` is attribute access, not a host."""
+    if not name.endswith(".py"):
+        return text
+    keep = (tokenize.STRING, tokenize.COMMENT) + ((tokenize.FSTRING_MIDDLE,)
+                                                   if hasattr(tokenize, "FSTRING_MIDDLE") else ())
+    return "\n".join(t.string for t in tokenize.generate_tokens(io.StringIO(text).readline)
+                     if t.type in keep)
+
+
+def test_python_scan_ignores_attributes_but_not_strings():
+    code = 'x = boss.dev + entered.app\nhost = "grafana.mysite.dev"  # see docs.mysite.app\n'
+    assert find_domains(scannable_text("a.py", code)) == {"grafana.mysite.dev", "docs.mysite.app"}
+
+
 def test_detector_catches_real_domains():
     assert find_domains("rule=Host(`grafana.mysite.com`)") == {"grafana.mysite.com"}
     assert find_domains("rp_id = 'corp.io'; auth.home.lan") == {"corp.io", "auth.home.lan"}
@@ -57,7 +74,7 @@ def test_no_real_domains_in_tracked_files():
             text = path.read_text(encoding="utf-8")
         except UnicodeDecodeError:
             continue
-        hits = find_domains(text)
+        hits = find_domains(scannable_text(name, text))
         if hits:
             found[name] = hits
     assert not found, f"real domain names in tracked files: {found}"

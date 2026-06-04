@@ -166,15 +166,15 @@ class Store:
 
     # ---- invites -------------------------------------------------------
 
-    def create_invite(self, name: str, scopes: str, max_devices: int,
-                      link_days: float, access_days: float | None) -> tuple[int, str]:
+    def create_invite(self, name: str, scopes: str, max_devices: int, link_days: float,
+                      access_days: float | None, preapproved: bool = False) -> tuple[int, str]:
         token = secrets.token_urlsafe(24)
         with self.lock:
             cur = self.db.execute(
                 "INSERT INTO invites (name, token_hash, user_handle, scopes, max_devices,"
-                " link_expires_at, access_days, created_at) VALUES (?,?,?,?,?,?,?,?)",
+                " link_expires_at, access_days, preapproved, created_at) VALUES (?,?,?,?,?,?,?,?,?)",
                 (name, sha256(token), secrets.token_bytes(16), normalize_scopes(scopes),
-                 max_devices, now() + int(link_days * 86400), access_days, now()))
+                 max_devices, now() + int(link_days * 86400), access_days, int(preapproved), now()))
         return cur.lastrowid, token
 
     def relink_invite(self, invite_id: int, link_days: float) -> str:
@@ -565,7 +565,10 @@ class Store:
                         (r.name, r.provider, r.rule, None if r.hosts is None else json.dumps(r.hosts),
                          json.dumps(r.entrypoints), json.dumps(r.middlewares), r.status,
                          int(r.gated), t, t))
-                self.db.execute("UPDATE services SET stale=1 WHERE last_seen < ?", (t,))
+                seen = [r.name for r in routers]
+                self.db.execute("UPDATE services SET stale=1 WHERE name NOT IN"
+                                f" ({','.join('?' * len(seen))})" if seen else
+                                "UPDATE services SET stale=1", seen)
                 self.db.execute("COMMIT")
             except Exception:
                 self.db.execute("ROLLBACK")

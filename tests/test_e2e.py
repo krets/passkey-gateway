@@ -9,6 +9,7 @@ by SPKI pin; a CDP virtual authenticator stands in for each device.
 
 from __future__ import annotations
 
+import json
 import pathlib
 import re
 import socket
@@ -280,3 +281,38 @@ def test_admin_host_refuses_non_admin_sessions(browser, admin):
     sign_in(page, "https://admin.pk.test/")
     expect(page).to_have_url("https://admin.pk.test/")
     expect(page.get_by_role("heading", name="No admin access")).to_be_visible()
+
+
+def gatewayctl(*args: str) -> subprocess.CompletedProcess:
+    return subprocess.run([*COMPOSE, "exec", "-T", "gateway", "gatewayctl", *args],
+                          capture_output=True, text=True)
+
+
+def test_cli_preapproved_recovery_invite(browser):
+    """Lockout recovery: no admin UI needed, the passkey works straight after enrollment."""
+    label = f"recovery-{int(time.time())}"
+    r = gatewayctl("issue-invite", "--scope", "*", "--label", label, "--preapprove")
+    assert r.returncode == 0, r.stderr
+    link = r.stdout.strip()
+    assert link.startswith("https://auth.pk.test/enroll#")
+
+    page = device(browser)
+    page.goto(link)
+    page.click("#go")
+    expect(page.locator("#ready")).to_be_visible()
+
+    sign_in(page, "https://admin.pk.test/")
+    expect(page).to_have_url("https://admin.pk.test/")
+    page.click("#enter")
+    expect(page.get_by_role("heading", name="Dashboard")).to_be_visible()
+
+    audit = gatewayctl("audit", "--since", "10m", "--json")
+    entries = [json.loads(line) for line in audit.stdout.splitlines()]
+    assert any(e["actor"] == "cli" and e["action"] == "invite.create" for e in entries)
+    assert any(e["action"] == "admin.enter" and e["actor"].startswith(label) for e in entries)
+
+
+def test_cli_lint_flags_dev_stack():
+    r = gatewayctl("lint")
+    assert r.returncode == 1
+    assert "leaky@docker" in r.stdout and "ungated" in r.stdout
