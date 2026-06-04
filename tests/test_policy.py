@@ -13,14 +13,14 @@ from gateway.store import Store
 
 @pytest.mark.parametrize("text, kind, yes, no", [
     ("grafana.example.com", "exact", ["grafana.example.com"],
-     ["x.grafana.example.com", "grafana.example.co"]),
+     ["x.grafana.example.com", "grafana.example.net"]),
     ("Grafana.Example.com.", "exact", ["grafana.example.com"], []),
     ("*.media.example.com", "wildcard", ["tv.media.example.com"],
      ["media.example.com", "a.tv.media.example.com", "tvmedia.example.com"]),
     ("**.media.example.com", "wildcard", ["tv.media.example.com", "a.tv.media.example.com"],
      ["media.example.com", "xmedia.example.com"]),
     (r"^(tv|radio)\.example\.com$", "regex", ["tv.example.com", "RADIO.example.com"],
-     ["tv.example.com.evil.org", "xtv.example.com"]),
+     ["tv.example.com.example.org", "xtv.example.com"]),
 ])
 def test_pattern_matching(text, kind, yes, no):
     p = compile_pattern(text)

@@ -12,12 +12,16 @@ from __future__ import annotations
 import pathlib
 import re
 import socket
+import subprocess
+import time
 
 import pytest
 from playwright.sync_api import Page, expect, sync_playwright
 
 ADMIN = "http://127.0.0.1:8081"
-CERTS = pathlib.Path(__file__).parent.parent / "deploy/dev/certs"
+ROOT = pathlib.Path(__file__).parent.parent
+CERTS = ROOT / "deploy/dev/certs"
+COMPOSE = ["docker", "compose", "-f", str(ROOT / "deploy/dev/compose.yaml")]
 
 
 def stack_up() -> bool:
@@ -196,3 +200,32 @@ def test_backends_never_see_gateway_cookies_or_spoofed_identity(browser, admin):
     assert "keep=1" in body
     assert "pkg_session" not in body and "pkg_admin" not in body
     assert "X-Gateway-" not in body
+
+
+def restart_gateway(page: Page) -> None:
+    subprocess.run([*COMPOSE, "restart", "gateway"], check=True, capture_output=True)
+    deadline = time.time() + 30
+    while time.time() < deadline:
+        # In-page fetch: page.request would bypass Chromium's host-resolver rules.
+        if page.evaluate("() => fetch('/healthz').then(r => r.ok, () => false)"):
+            return
+        time.sleep(0.5)
+    raise AssertionError("gateway did not come back")
+
+
+def test_login_survives_gateway_restart(browser, admin):
+    link = invite(admin, "Gina", "grafana")
+    page = device(browser)
+    approve(admin, enroll(page, link, "Gina phone"))
+    page.goto("https://auth.pk.test/")
+    page.evaluate("async () => { window.pendingOpts = await post('/api/login/options'); }")
+
+    restart_gateway(page)
+
+    result = page.evaluate("""async () => {
+        const o = window.pendingOpts;
+        o.challenge = b64u.dec(o.challenge);
+        const cred = await navigator.credentials.get({ publicKey: o });
+        return await post('/api/login/verify', { credential: credJSON(cred), rd: 'https://grafana.pk.test/' });
+    }""")
+    assert result.get("redirect") == "https://grafana.pk.test/", result

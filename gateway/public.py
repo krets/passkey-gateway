@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import secrets
 import time
 from collections import defaultdict, deque
 from urllib.parse import quote, urlsplit
@@ -24,26 +23,6 @@ from .store import Store
 
 CHALLENGE_COOKIE = "pkg_chal"
 CHALLENGE_TTL = 300
-
-
-class Challenges:
-    """In-flight WebAuthn challenges, keyed by a short-lived cookie. Lost on restart, which is fine."""
-
-    def __init__(self):
-        self.items: dict[str, tuple[float, str, bytes, int | None]] = {}
-
-    def put(self, purpose: str, challenge: bytes, invite_id: int | None = None) -> str:
-        t = time.time()
-        self.items = {k: v for k, v in self.items.items() if v[0] > t}
-        key = secrets.token_urlsafe(18)
-        self.items[key] = (t + CHALLENGE_TTL, purpose, challenge, invite_id)
-        return key
-
-    def pop(self, key: str | None, purpose: str) -> tuple[bytes, int | None] | None:
-        item = self.items.pop(key or "", None)
-        if item is None or item[0] < time.time() or item[1] != purpose:
-            return None
-        return item[2], item[3]
 
 
 class RateLimit:
@@ -104,7 +83,6 @@ def upstream_headers(raw_cookie: str, identity_headers: dict[str, str] | None = 
 
 
 def create_app(cfg: Config, store: Store) -> Starlette:
-    challenges = Challenges()
     limiter = RateLimit(per_minute=cfg.rate_limit_per_minute)
     policies = PolicyCache(store, cfg)
     site = cfg.rp_name
@@ -206,14 +184,14 @@ def create_app(cfg: Config, store: Store) -> Starlette:
             return body
         opts = generate_authentication_options(
             rp_id=cfg.rp_id, user_verification=UserVerificationRequirement.REQUIRED)
-        key = challenges.put("login", opts.challenge)
+        key = store.put_challenge("login", opts.challenge, CHALLENGE_TTL)
         return with_challenge(Response(options_to_json(opts), media_type="application/json"), key)
 
     async def login_verify(request: Request) -> Response:
         body = await guarded_json(request)
         if isinstance(body, Response):
             return body
-        state = challenges.pop(request.cookies.get(CHALLENGE_COOKIE), "login")
+        state = store.pop_challenge(request.cookies.get(CHALLENGE_COOKIE), "login")
         if state is None:
             return err("Login timed out. Try again.")
         cred_json = body.get("credential") or {}
@@ -260,14 +238,14 @@ def create_app(cfg: Config, store: Store) -> Starlette:
                 resident_key=ResidentKeyRequirement.REQUIRED,
                 user_verification=UserVerificationRequirement.REQUIRED),
             exclude_credentials=[PublicKeyCredentialDescriptor(id=r["credential_id"]) for r in existing])
-        key = challenges.put("enroll", opts.challenge, invite["id"])
+        key = store.put_challenge("enroll", opts.challenge, CHALLENGE_TTL, invite["id"])
         return with_challenge(Response(options_to_json(opts), media_type="application/json"), key)
 
     async def enroll_verify(request: Request) -> Response:
         body = await guarded_json(request)
         if isinstance(body, Response):
             return body
-        state = challenges.pop(request.cookies.get(CHALLENGE_COOKIE), "enroll")
+        state = store.pop_challenge(request.cookies.get(CHALLENGE_COOKIE), "enroll")
         if state is None:
             return err("Setup timed out. Reload the page and try again.")
         challenge, invite_id = state

@@ -48,6 +48,15 @@ CREATE TABLE IF NOT EXISTS sessions (
     expires_at    INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS sessions_cred ON sessions(credential_id);
+-- In-flight WebAuthn ceremonies. Single use: deleted when consumed.
+CREATE TABLE IF NOT EXISTS challenges (
+    id_hash    TEXT PRIMARY KEY,
+    purpose    TEXT NOT NULL,
+    challenge  BLOB NOT NULL,
+    invite_id  INTEGER,
+    binding    TEXT,                 -- e.g. the session a step-up belongs to
+    expires_at INTEGER NOT NULL
+);
 -- Host -> scope mapping and the public list. The DB is authoritative; the
 -- optional config.toml seed is applied once, on first start.
 CREATE TABLE IF NOT EXISTS scope_patterns (
@@ -257,6 +266,28 @@ class Store:
         return Identity(row["name"], row["label"], row["credential_id"],
                         set(row["scopes"].split()))
 
+    # ---- WebAuthn challenges ---------------------------------------------
+
+    def put_challenge(self, purpose: str, challenge: bytes, ttl: int,
+                      invite_id: int | None = None, binding: str | None = None) -> str:
+        key = secrets.token_urlsafe(18)
+        self.q("INSERT INTO challenges VALUES (?,?,?,?,?,?)",
+               sha256(key), purpose, challenge, invite_id, binding, now() + ttl)
+        return key
+
+    def pop_challenge(self, key: str | None, purpose: str,
+                      binding: str | None = None) -> tuple[bytes, int | None] | None:
+        """Consume a challenge. It is deleted whether or not it matches."""
+        if not key:
+            return None
+        rows = self.q("DELETE FROM challenges WHERE id_hash=? RETURNING *", sha256(key))
+        if not rows:
+            return None
+        row = rows[0]
+        if row["purpose"] != purpose or row["expires_at"] <= now() or row["binding"] != binding:
+            return None
+        return row["challenge"], row["invite_id"]
+
     # ---- host policy -----------------------------------------------------
 
     def data_version(self) -> int:
@@ -430,7 +461,9 @@ class Store:
                        gated=bool(r["gated"])) for r in rows]
 
     def purge_expired(self) -> None:
-        self.q("DELETE FROM sessions WHERE expires_at <= ?", now())
+        t = now()
+        self.q("DELETE FROM sessions WHERE expires_at <= ?", t)
+        self.q("DELETE FROM challenges WHERE expires_at <= ?", t)
 
 
 def normalize_scopes(scopes: str) -> str:
