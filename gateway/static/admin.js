@@ -59,7 +59,7 @@ if (enter) enter.addEventListener('click', async () => {
   try { await stepUp(); location.reload(); } catch (err) { setErr(explain(err)); }
 });
 
-// People table: click a row to show its details; #invite-N opens that row.
+// People table: click a row to show its details; #account-N opens that row.
 function toggleRow(row, open) {
   const detail = document.getElementById(row.dataset.expand);
   if (!detail) return;
@@ -70,11 +70,11 @@ function toggleRow(row, open) {
 document.addEventListener('click', e => {
   const row = e.target.closest('tr[data-expand]');
   if (row && !e.target.closest('a, button, input, form')) toggleRow(row);
-  const jump = e.target.closest('a[href^="#invite-"]');
+  const jump = e.target.closest('a[href^="#account-"]');
   if (jump) { const r = document.querySelector(jump.getAttribute('href')); if (r) toggleRow(r, true); }
 });
 function openFromHash() {
-  const row = location.hash.startsWith('#invite-') && document.querySelector(location.hash);
+  const row = location.hash.startsWith('#account-') && document.querySelector(location.hash);
   if (row && row.dataset.expand) toggleRow(row, true);
 }
 openFromHash();

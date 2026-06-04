@@ -22,11 +22,12 @@ ADMIN = "https://admin.example.com"
 
 class Person:
     def __init__(self, cfg, store, name: str, scopes: str, devices: int = 1):
-        _, token = store.create_invite(name, scopes, 3, 1, None)
+        self.account_id = store.create_account(name, scopes, 3, None)
         self.cfg, self.store = cfg, store
         self.devices = [SoftAuthenticator(cfg.rp_id) for _ in range(devices)]
         auth = TestClient(public.create_app(cfg, store), base_url=AUTH)
         for dev in self.devices:
+            _, token = store.create_invite(self.account_id, 3600, "admin")
             opts = auth.post("/api/enroll/options", json={"token": token}).json()
             r = auth.post("/api/enroll/verify", json={"credential": dev.register(opts, AUTH)})
             assert r.status_code == 200, r.text
@@ -239,10 +240,10 @@ def test_destructive_actions_require_fresh_step_up(entered, boss, monkeypatch):
         ("/scopes/remove", {"scope": "n8n", "pattern": "n8n.example.com"}),
         ("/public", {"op": "save", "pattern": "blog.example.com"}),
         ("/public/remove", {"pattern": "www.example.com"}),
-        ("/invites", {"name": "Root2", "scopes": "*", "max_devices": "1", "link_days": "1"}),
+        ("/accounts", {"name": "Root2", "scopes": "*", "max_passkeys": "1", "link_hours": "1"}),
         ("/sessions/revoke", {}),
         (f"/credentials/{boss.devices[1].cred_id.hex()}/revoke", {}),
-        (f"/invites/{boss.store.q('SELECT id FROM invites')[0]['id']}/scopes", {"scopes": "x"}),
+        (f"/accounts/{boss.account_id}/scopes", {"scopes": "x"}),
     ]
     for path, data in stale:
         r = entered.post(path, data={"csrf": csrf, "back": "/", **data})
@@ -254,8 +255,8 @@ def test_destructive_actions_require_fresh_step_up(entered, boss, monkeypatch):
     r = entered.post("/scopes", data={"csrf": csrf, "back": "/scopes", "op": "preview",
                                       "scope": "x", "pattern": "*.example.com"})
     assert r.status_code == 200 and "matches these discovered hosts" in r.text
-    r = entered.post("/invites", data={"csrf": csrf, "back": "/", "name": "Kid",
-                                       "scopes": "grafana", "max_devices": "1", "link_days": "1"})
+    r = entered.post("/accounts", data={"csrf": csrf, "back": "/", "name": "Kid",
+                                        "scopes": "grafana", "max_passkeys": "1", "link_hours": "1"})
     assert r.status_code == 200 and "/enroll#" in r.text
 
     assert step_up(entered, boss.dev, csrf).status_code == 200
@@ -316,16 +317,16 @@ def test_security_headers(entered, boss, app):
 
 # ---- audit and pages -------------------------------------------------------
 
-def test_actions_are_audited_with_before_and_after(entered, store):
+def test_actions_are_audited_with_before_and_after(entered, store, boss):
     csrf = csrf_of(entered)
-    inv = store.q("SELECT id FROM invites WHERE name='Boss'")[0]["id"]
-    entered.post(f"/invites/{inv}/devices", data={"csrf": csrf, "back": f"/#invite-{inv}",
-                                                  "max_devices": "5"})
-    entry = store.audit_log(action="invite.devices")[0]
-    assert entry["before"] == '{"max_devices": 3}' and entry["after"] == '{"max_devices": 5}'
-    assert entry["actor"].startswith("Boss/") and entry["target"] == f"invite {inv}"
-    page = entered.get("/audit?action=invite.devices")
-    assert "invite.devices" in page.text and "admin.enter" not in page.text
+    acct = boss.account_id
+    entered.post(f"/accounts/{acct}/passkeys", data={"csrf": csrf, "back": f"/#account-{acct}",
+                                                     "max_passkeys": "5"})
+    entry = store.audit_log(action="account.passkeys")[0]
+    assert entry["before"] == '{"max_passkeys": 3}' and entry["after"] == '{"max_passkeys": 5}'
+    assert entry["actor"].startswith("Boss/") and entry["target"] == f"account {acct} (Boss)"
+    page = entered.get("/audit?action=account.passkeys")
+    assert "account.passkeys" in page.text and "admin.enter" not in page.text
     assert "admin.enter" in entered.get("/audit?actor=Boss").text
 
 
@@ -343,20 +344,29 @@ def test_pages_render(entered, store, cfg):
         assert r.status_code == 200 and text in r.text, path
 
 
-def test_invite_lifecycle_through_admin(entered, store, boss):
+def test_account_lifecycle_through_admin(entered, store, boss):
     csrf = csrf_of(entered, "/")
-    r = entered.post("/invites", data={"csrf": csrf, "back": "/", "name": "Ann",
-                                       "scopes": "grafana", "max_devices": "2", "link_days": "1"})
-    assert "/enroll#" in r.text
-    inv = store.q("SELECT * FROM invites WHERE name='Ann'")[0]
-    assert entered.post(f"/invites/{inv['id']}/relink",
-                        data={"csrf": csrf, "back": "/"}).status_code == 200
-    assert entered.post(f"/invites/{inv['id']}/access",
-                        data={"csrf": csrf, "back": "/", "days": "30"}).status_code == 303
-    assert store.invite(inv["id"])["access_days"] == 30
-    assert entered.post(f"/invites/{inv['id']}/revoke",
+    r = entered.post("/accounts", data={"csrf": csrf, "back": "/", "name": "Ann",
+                                        "scopes": "grafana", "max_passkeys": "2", "link_hours": "1"})
+    assert "/enroll#" in r.text and "enrolls one passkey" in r.text
+    acct = store.q("SELECT * FROM accounts WHERE name='Ann'")[0]
+    assert acct["max_passkeys"] == 2 and len(store.open_invites(acct["id"])) == 1
+    # A second link fills the limit of 2; a third is refused.
+    assert "/enroll#" in entered.post(f"/accounts/{acct['id']}/invite",
+                                      data={"csrf": csrf, "back": "/"}).text
+    r = entered.post(f"/accounts/{acct['id']}/invite", data={"csrf": csrf, "back": "/"})
+    assert r.status_code == 400 and "at the limit of 2" in r.text
+    first = store.open_invites(acct["id"])[0]["id"]
+    assert entered.post(f"/invites/{first}/cancel",
                         data={"csrf": csrf, "back": "/"}).status_code == 303
-    assert store.invite(inv["id"])["revoked"] == 1
+    assert len(store.open_invites(acct["id"])) == 1
+    assert entered.post(f"/accounts/{acct['id']}/access",
+                        data={"csrf": csrf, "back": "/", "days": "30"}).status_code == 303
+    assert store.account(acct["id"])["access_days"] == 30
+    assert entered.post(f"/accounts/{acct['id']}/revoke",
+                        data={"csrf": csrf, "back": "/"}).status_code == 303
+    assert store.account(acct["id"])["revoked"] == 1
+    assert store.open_invites(acct["id"]) == []                  # revoking cancels open links
 
 
 # ---- LAN break-glass ---------------------------------------------------------

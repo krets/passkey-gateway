@@ -1,9 +1,10 @@
 # passkey-gateway
 
 A passkey-only [forwardAuth](https://doc.traefik.io/traefik/middlewares/http/forwardauth/)
-gateway for Traefik v3. No passwords, no user directory, no SSO provider: an invite
-becomes a person, each device enrolls its own passkey, and an admin approves it by
-pairing code. Design and rationale: [spec.md](spec.md).
+gateway for Traefik v3. No passwords, no user directory, no SSO provider: an admin
+invites a person with a single-use link that enrolls one passkey, and the person can
+add more passkeys of their own, up to a limit, from their account page. Admin approval
+by pairing code is optional. Design and rationale: [spec.md](spec.md).
 
 ## Architecture
 
@@ -17,7 +18,7 @@ pairing code. Design and rationale: [spec.md](spec.md).
             │ :8080  /verify + passkey pages on GATEWAY_AUTH_HOST  │
             │ :8082  admin UI on GATEWAY_ADMIN_HOST (via Traefik)  │
             │ :8081  break-glass LAN admin (optional, password)    │
-            │ SQLite: invites, passkeys, sessions, admin sessions, │
+            │ SQLite: accounts, invites, passkeys, sessions, admin │
             │ scopes, public list, discovered routers, audit log   │
             └──────────────────────────────────────────────────────┘
 ```
@@ -41,7 +42,7 @@ cp .env.example .env                                               # identity, A
 cp docker-compose.override.example.yml docker-compose.override.yml # your services
 cp config.example.toml config.toml                                 # optional first-start seed
 docker compose up -d --build
-docker compose exec gateway gatewayctl issue-invite --scope '*' --label me --preapprove
+docker compose exec gateway gatewayctl issue-invite --scope '*' --label me
 ```
 
 Open the printed link on your device, create the passkey, then sign in at
@@ -113,7 +114,7 @@ user shares one rate-limit bucket.
 
 ## Admin
 
-- **Admin UI over 443** at `GATEWAY_ADMIN_HOST`. Requires a normal session whose invite
+- **Admin UI over 443** at `GATEWAY_ADMIN_HOST`. Requires a normal session whose account
   holds `*`, then a fresh user-verifying passkey assertion from that same passkey. That
   issues a separate admin session: host-only `Secure; HttpOnly; SameSite=Strict` cookie,
   stored hashed, bound to the parent session and passkey, 15 min idle / 1 h absolute.
@@ -129,10 +130,11 @@ user shares one rate-limit bucket.
   no listener, audits as actor `cli`.
 
 ```
-gatewayctl issue-invite --scope SCOPE [--scope ...] --label TEXT [--max-devices N]
-                        [--expires 1d] [--access 30d] [--preapprove]
-gatewayctl list-invites | show-invite ID | revoke-invite ID
-gatewayctl revoke-sessions (--invite ID | --all)
+gatewayctl issue-invite --label NAME --scope SCOPE [--scope ...] [--max-passkeys N]
+                        [--access 30d] [--expires 1d] [--preapprove]
+gatewayctl issue-invite --account ID [--expires 1d] [--preapprove]   # one more passkey
+gatewayctl list-accounts | show-account ID | revoke-account ID | cancel-invite ID
+gatewayctl revoke-sessions (--account ID | --all)
 gatewayctl scopes list | scopes add SCOPE PATTERN | scopes remove SCOPE [PATTERN]
 gatewayctl public list | public add PATTERN | public remove PATTERN
 gatewayctl lint            # exit 1 on findings
@@ -147,9 +149,27 @@ If no working passkey holds `*` (lost device, revoked by mistake):
 docker compose exec gateway gatewayctl issue-invite --scope '*' --label recovery --preapprove
 ```
 
-Open the link on a device and create a passkey: a pre-approved invite approves it on
-enrollment, without the pairing-code step. Then revoke whatever was lost. Keep at least
-two approved `*` passkeys (for example a synced passkey and a hardware key).
+Open the link on a device and create a passkey; it works straight away (`--preapprove`
+matters only with `GATEWAY_REQUIRE_APPROVAL` on, where it skips the pairing-code step).
+Then revoke whatever was lost. Keep at least two `*` passkeys (for example a synced
+passkey and a hardware key).
+
+### Accounts, invites and passkeys
+
+A person is an **account**: name, scopes, access period and a **passkey limit** (default
+`GATEWAY_DEFAULT_MAX_PASSKEYS`, 2). An **invite** is a single-use link that enrolls
+exactly one passkey on an account. Active passkeys and open invites both count against
+the limit; revoked passkeys do not. A synced passkey (iCloud Keychain, Google Password
+Manager, 1Password) is one passkey however many devices it syncs to.
+
+A signed-in person can open `https://$GATEWAY_AUTH_HOST/account`, confirm with their
+passkey, and get a one-time link (valid `GATEWAY_SELF_INVITE_MINUTES`, default 15) to
+enroll another passkey on their own account, with the same scopes and never beyond the
+limit. Revoking a passkey frees its slot, so a person who lost a device can be given a
+new invite on the same account. Set `GATEWAY_SELF_INVITES=false` to turn this off.
+
+New passkeys work as soon as they are enrolled. Set `GATEWAY_REQUIRE_APPROVAL=true` to
+hold each one as pending until an admin compares its pairing code and approves it.
 
 ### Scope patterns
 
@@ -188,6 +208,10 @@ in the admin UI or with `gatewayctl`.
 | `GATEWAY_ADMIN_RATE_LIMIT_PER_MINUTE` | `10` | admin actions, step-up, LAN password; must be lower |
 | `ADMIN_IDLE_MINUTES` / `ADMIN_MAX_MINUTES` | `15` / `60` | admin session lifetime |
 | `ADMIN_STEPUP_SECONDS` | `300` | freshness window for destructive actions |
+| `GATEWAY_REQUIRE_APPROVAL` | `false` | hold new passkeys until an admin approves them by pairing code |
+| `GATEWAY_SELF_INVITES` | `true` | signed-in people may invite another passkey of their own |
+| `GATEWAY_SELF_INVITE_MINUTES` | `15` | lifetime of a self-service invite link |
+| `GATEWAY_DEFAULT_MAX_PASSKEYS` | `2` | default passkey limit for new accounts |
 | `ADMIN_LAN_ENABLED` | `true` | break-glass LAN listener on :8081 |
 | `ADMIN_LAN_BIND` | `127.0.0.1` | host address the LAN port is published on (compose) |
 | `ADMIN_PASSWORD` | — | LAN admin password; required while the LAN listener is on |

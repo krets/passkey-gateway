@@ -10,7 +10,7 @@ A single passkey-based gate in front of a Traefik Docker host. Private services 
 
 - No SSO provider, no passwords for users, no user directory. A passkey credential is the identity.
 - Access survives browser storage purges: a lost session costs one passkey prompt, not a new invite.
-- Every passkey is approved by an admin before it grants anything (or pre-approved explicitly, for lockout recovery).
+- Every passkey comes from a single-use invite: issued by an admin, or by the person themselves after a fresh passkey confirmation, never beyond their passkey limit. Admin approval by pairing code is available as an option.
 - Adding a service is a Compose override plus a scope assignment; no proxy config to edit.
 - Unknown hosts reveal nothing. Backends never see gateway cookies.
 
@@ -44,7 +44,7 @@ The tracked repository contains no real domain; a test greps every tracked file 
 
 ## Public vs private services
 
-**Default-closed with a public list.** Every router on :443 passes through the gateway. Public services are listed on the gateway's public list, so `/verify` returns 200 without a session check; gated services need a session whose invite holds a matching scope.
+**Default-closed with a public list.** Every router on :443 passes through the gateway. Public services are listed on the gateway's public list, so `/verify` returns 200 without a session check; gated services need a session whose account holds a matching scope.
 
 Scopes and the public list live in the database:
 
@@ -55,7 +55,7 @@ Scopes and the public list live in the database:
 | `**.media.example.com` | one or more labels below the suffix |
 | `^…$` | anchored regex on the whole host, case-insensitive; unanchored or invalid regex is rejected on save |
 
-A host can match several scopes; a person is allowed if their invite holds any of them, or `*` (all-access, no patterns). A gated host matching no pattern is default-deny for everyone but `*`, so a new container is admin-only until it is given a scope. The host map cannot be spoofed by a misconfigured container, unlike a per-service scope header.
+A host can match several scopes; a person is allowed if their account holds any of them, or `*` (all-access, no patterns). A gated host matching no pattern is default-deny for everyone but `*`, so a new container is admin-only until it is given a scope. The host map cannot be spoofed by a misconfigured container, unlike a per-service scope header.
 
 Patterns are compiled into an in-memory policy (exact-host dict, wildcard suffix dicts, regex list) and cached. The cache is invalidated by local writes immediately and by writes from other processes (the CLI) through SQLite's `data_version` plus a `policy_rev` counter that every policy write bumps; the hot path costs one `PRAGMA data_version` per request.
 
@@ -67,29 +67,30 @@ Traefik answers unknown hosts itself (404, wildcard certificate as the default c
 
 1. The gateway's own hosts (auth, admin) pass with their cookies intact; they authorize in-app.
 2. Public hosts pass without a session check.
-3. Otherwise the session cookie is validated (re-checking credential and invite status every time). With no valid session, a top-level page load (`GET` with `Sec-Fetch-Mode: navigate` or `Accept: text/html`) gets a 302 to `<auth host>/?rd=<url>`; any other request gets a plain 401.
+3. Otherwise the session cookie is validated (re-checking credential and account status every time). With no valid session, a top-level page load (`GET` with `Sec-Fetch-Mode: navigate` or `Accept: text/html`) gets a 302 to `<auth host>/?rd=<url>`; any other request gets a plain 401.
 4. The scope check against the forwarded host. A wrong scope returns a 403 page.
 
 Every allow response (public or gated) carries:
 
 - `Cookie`: the original request's cookies minus `GATEWAY_COOKIE_NAME` and `GATEWAY_ADMIN_COOKIE_NAME`, other pairs byte-for-byte. Omitted entirely when nothing is left.
-- `X-Gateway-User` (invite name) and `X-Gateway-Scopes` on gated allows; never on public ones.
+- `X-Gateway-User` (account name) and `X-Gateway-Scopes` on gated allows; never on public ones.
 
 The middleware lists `Cookie,X-Gateway-User,X-Gateway-Scopes` in `authResponseHeaders`. Traefik deletes every listed header from the upstream request and copies in the auth response's values, so the backend gets the filtered cookies and client-supplied identity headers are always replaced or removed. Behaviour verified against Traefik 3.7.19: an absent header is removed; an empty `Cookie:` value would be forwarded as an empty header, which is why the gateway omits it instead. A headers middleware cannot do this; it can only remove the whole `Cookie` header. The gateway reads all `Cookie` headers on a request, not only the first.
 
-## Enrollment
+## Accounts and enrollment
 
-The named, scoped invite token is the enrollment ticket. Approval is the security boundary; the invite only limits who can create pending entries.
+A person is an **account**: name, scopes, access period (days after first approval, or indefinite) and a **passkey limit** (default 2). Scopes and access apply to all of the account's passkeys and live sessions. An **invite** is a single-use enrollment link on an account: redeeming it creates exactly one passkey, after which the link is spent. Active passkeys and open (unused, unexpired, uncancelled) invites both count against the limit; revoked passkeys do not, so revoking a lost device frees its slot. A synced passkey counts once across the provider's devices.
 
-1. An admin issues an invite (admin UI or `gatewayctl issue-invite`): name, scopes, max devices, link lifetime, access period (days after first approval, or indefinite). The link `https://<auth host>/enroll#<token>` is shown once. The token is in the fragment, so it never reaches access logs. **New link** rotates the token.
-2. The user opens the link. The auth host validates the invite and runs WebAuthn registration with a discoverable credential and user verification required.
-3. The gateway verifies the attestation and stores the credential, status `pending`, and shows a pairing code.
-4. The admin compares the pairing code and approves. The first approval on an invite starts its access period.
-5. The device's next passkey login issues a session.
+1. An invite is issued:
+   - by an admin (admin UI or `gatewayctl issue-invite`), either with a new account or as another link on an existing one; or
+   - by the person (`<auth host>/account`), after a fresh user-verifying assertion from the passkey behind their current session (restricted by `allowCredentials`, checked server-side, challenge bound to the session). Self-service links last `GATEWAY_SELF_INVITE_MINUTES` (default 15) and can be cancelled from the same page. `GATEWAY_SELF_INVITES=false` turns this off.
 
-**Pre-approved invites** (`gatewayctl issue-invite --preapprove`) approve each passkey on enrollment and skip the pairing step. This is the lockout recovery path: `gatewayctl issue-invite --scope '*' --label recovery --preapprove`.
+   The link `https://<auth host>/enroll#<token>` is shown once. The token is in the fragment, so it never reaches access logs; it is stored hashed.
+2. The new device opens the link. The auth host checks the invite is open and the account is under its limit, and runs WebAuthn registration with a discoverable credential and user verification required, excluding the account's existing credentials.
+3. The gateway verifies the attestation, re-checks the invite and limit in the same transaction, stores the credential and marks the invite used.
+4. By default the passkey is approved at once. With `GATEWAY_REQUIRE_APPROVAL=true` it is `pending` and shows a pairing code, which the admin compares before approving; invites issued with `gatewayctl issue-invite --preapprove` skip that step (lockout recovery). The first approval on an account starts its access period.
 
-The invite acts as the *person*: scopes and the access period live on the invite and apply to all of its credentials and live sessions. Rejecting a pending credential returns its device slot. Synced passkeys count as one credential across the provider's devices.
+The short, single-use link is what makes approval optional: a leaked link yields at most one passkey, only until it expires, only within the account's limit, and every enrollment is audited (`credential.enroll`, with who issued the invite).
 
 ## Login and sessions
 
@@ -108,14 +109,14 @@ The invite acts as the *person*: scopes and the access period live on the invite
 The admin UI is served on `GATEWAY_ADMIN_HOST`. There is no separate admin account: one passkey per person.
 
 - Admin routes authorize inside the app and fail closed even if the Traefik middleware is missing from the admin router. Requests for any other `Host` get 404.
-- Entering admin requires a valid normal session whose invite holds `*`, then a fresh WebAuthn assertion with `userVerification: "required"` from **that session's credential** (the assertion is restricted to it by `allowCredentials` and checked server-side), with the admin host as expected origin. The step-up challenge is bound to the parent session.
+- Entering admin requires a valid normal session whose account holds `*`, then a fresh WebAuthn assertion with `userVerification: "required"` from **that session's credential** (the assertion is restricted to it by `allowCredentials` and checked server-side), with the admin host as expected origin. The step-up challenge is bound to the parent session.
 - Success issues an **admin session**: cookie `GATEWAY_ADMIN_COOKIE_NAME`, host-only (no `Domain`), `Secure; HttpOnly; SameSite=Strict; Path=/`; stored hashed; bound to the parent session and credential and deleted with either (foreign keys and explicit revocation); 15 min idle, 1 h absolute (`ADMIN_IDLE_MINUTES`, `ADMIN_MAX_MINUTES`). The normal session cookie alone never grants admin, and the admin cookie is never accepted on another host.
-- **Step-up:** issuing a `*` invite (or a new link for one), approving a passkey on a `*` invite, changing invite scopes, adding or removing scope patterns, changing the public list, rejecting or revoking passkeys, revoking invites, revoking sessions and deleting revoked records require an assertion within `ADMIN_STEPUP_SECONDS` (default 300). The browser runs the step-up automatically when the window has lapsed; the server enforces it regardless.
+- **Step-up:** creating a `*` account (or a new invite for one), approving a passkey on a `*` account, changing an account's scopes, adding or removing scope patterns, changing the public list, rejecting or revoking passkeys, revoking people, revoking sessions and deleting revoked records require an assertion within `ADMIN_STEPUP_SECONDS` (default 300). The browser runs the step-up automatically when the window has lapsed; the server enforces it regardless.
 - **CSRF and Origin:** every state-changing request carries a per-admin-session CSRF token (form field or `X-CSRF-Token`) and must come from the admin origin. Because admin pages send `Referrer-Policy: no-referrer`, browsers send `Origin: null` even on same-origin POSTs (observed in Chromium); `null` is accepted only together with the browser-set `Sec-Fetch-Site: same-origin`. Any other or missing Origin is refused.
 - **Rate limits:** admin actions, step-up and the LAN password share a per-IP limit (`GATEWAY_ADMIN_RATE_LIMIT_PER_MINUTE`, default 10) that must be lower than the login limit (default 20).
 - **Headers:** strict CSP (`default-src 'none'; script-src 'self'; style-src 'self'; frame-ancestors 'none'; form-action 'self'; base-uri 'none'`), `X-Frame-Options: DENY`, `Cache-Control: no-store`, `Referrer-Policy: no-referrer`, `X-Content-Type-Options: nosniff`. No inline script or style anywhere; the auth host pages use the same policy.
 
-Pages: people (the dashboard: a sortable table of invites by status, name, last login and session count; approved people carry no flag, pending, invited, access-expired, passkeys-revoked and revoked do; a face per 30 days without a login, 😑 through 💀 at a year, purely as an indicator; rows expand to scopes, access, passkeys, pairing codes and actions; revoked people and passkeys can be deleted; discovery status and lint findings below), services (discovered routers, gated/public/unparsed/stale, matching scopes per host), scopes and the public list (with a preview of which discovered hosts a pattern matches before saving), audit log (filter by actor, action, time).
+Pages: people (the dashboard: a sortable table of accounts by status, name, last login and session count, with passkeys used against the limit; approved people carry no flag, pending, invited, access-expired, invite-expired, passkeys-revoked and revoked do; a face per 30 days without a login, 😑 through 💀 at a year, purely as an indicator; rows expand to scopes, access, passkeys, open invites (cancellable), pairing codes and actions; revoked people and passkeys can be deleted; discovery status and lint findings below), services (discovered routers, gated/public/unparsed/stale, matching scopes per host), scopes and the public list (with a preview of which discovered hosts a pattern matches before saving), audit log (filter by actor, action, time).
 
 ### Break-glass LAN admin
 
@@ -123,11 +124,11 @@ Pages: people (the dashboard: a sortable table of invites by status, name, last 
 
 ### CLI
 
-`gatewayctl` (`docker compose exec gateway gatewayctl ...`) talks to the database directly, opens no listener and audits as actor `cli`: `issue-invite`, `list-invites`, `show-invite`, `revoke-invite`, `revoke-sessions`, `scopes list|add|remove`, `public list|add|remove`, `lint` (exit 1 on findings), `audit [--since] [--json]`.
+`gatewayctl` (`docker compose exec gateway gatewayctl ...`) talks to the database directly, opens no listener and audits as actor `cli`: `issue-invite` (new person, or `--account ID` for one more passkey), `list-accounts`, `show-account`, `revoke-account`, `cancel-invite`, `revoke-sessions`, `scopes list|add|remove`, `public list|add|remove`, `lint` (exit 1 on findings), `audit [--since] [--json]`.
 
 ### Audit log
 
-Every admin, LAN and CLI change records timestamp, actor (invite name/passkey label, `lan` or `cli`), action, target, before/after values where relevant, client IP and user agent. Admin entry, step-ups and LAN sign-in attempts are recorded too.
+Every admin, LAN and CLI change records timestamp, actor (account name/passkey label, `lan` or `cli`), action, target, before/after values where relevant, client IP and user agent. Admin entry, step-ups and LAN sign-in attempts are recorded too.
 
 ## Traefik discovery and lint
 
@@ -146,12 +147,13 @@ Discovery failures are logged and shown in the admin UI. They never affect autho
 
 ## Data model
 
-SQLite. Secrets (invite tokens, session and admin session IDs, challenge keys) are stored as SHA-256 hashes.
+SQLite. Secrets (invite tokens, session and admin session IDs, challenge keys) are stored as SHA-256 hashes. A database from before accounts existed (one multi-use invite per person) is migrated in place on start: each invite becomes an account, and a link that still had time and slots left becomes one open invite.
 
 | Table | Key fields | Notes |
 | --- | --- | --- |
-| invites | id, name, token\_hash, user\_handle, scopes, max\_devices, used\_count, link\_expires\_at, access\_days, access\_expires\_at, revoked, preapproved | The person. |
-| credentials | credential\_id, public\_key, sign\_count, invite\_id, label, pairing\_code, status (pending / approved / revoked), aaguid, backed\_up, created\_at, approved\_at, last\_used\_at | One per device or passkey provider. |
+| accounts | id, name, user\_handle, scopes, max\_passkeys, access\_days, access\_expires\_at, revoked | The person. |
+| invites | id, account\_id, token\_hash, expires\_at, preapproved, created\_by (admin / cli / self), used\_at, cancelled | Single-use enrollment links. |
+| credentials | credential\_id, public\_key, sign\_count, account\_id, invite\_id, label, pairing\_code, status (pending / approved / revoked), aaguid, backed\_up, created\_at, approved\_at, last\_used\_at | One per device or passkey provider. |
 | sessions | id\_hash, credential\_id, created\_at, last\_seen\_at, expires\_at | Deleted on logout, expiry or revocation. |
 | admin\_sessions | id\_hash, kind (web / lan), parent\_hash → sessions, credential\_id → credentials, csrf, created\_at, last\_seen\_at, expires\_at, stepup\_at | Cascade-deleted with the parent session or credential. |
 | challenges | id\_hash, purpose, challenge, invite\_id, binding, expires\_at | Single-use WebAuthn challenges. |
@@ -167,14 +169,14 @@ SQLite. Secrets (invite tokens, session and admin session IDs, challenge keys) a
 | --- | --- | --- |
 | Cookie purged (ITP, privacy settings, cleared site data) | 401 / login redirect on next request | One passkey tap |
 | Session expired | Login redirect | One passkey tap |
-| Credential revoked by admin | Sessions and admin sessions deleted, login refused | New invite if access should return |
-| Passkey provider or hardware key lost | Cannot log in | New invite, enroll, approve; revoke the old credential |
+| Credential revoked by admin | Sessions and admin sessions deleted, login refused; its slot is freed | New invite on the same account if access should return |
+| Passkey provider or hardware key lost | Cannot log in on that device | Revoke it; the person invites a replacement from another passkey, or the admin issues one |
 | Every `*` passkey lost | Admin UI unreachable over 443 | `gatewayctl issue-invite --scope '*' --preapprove`, or the LAN admin |
 | Gateway restarted mid-login | Ceremony completes (challenges are in the DB) | — |
 | Traefik API unreachable | Discovery shows "failing"; authorization unaffected | Fix the API endpoint |
 | Gateway down or unhealthy | Traefik drops the `passkey-auth` middleware, so every router on :443 returns 404; nothing passes | Restart. The health check (1 s start interval) brings it back within seconds |
 
-Keep at least two approved `*` passkeys (for example a synced passkey and a hardware key).
+Keep at least two `*` passkeys (for example a synced passkey and a hardware key).
 
 ## Multiple gateways
 
@@ -194,7 +196,7 @@ Each gateway under one parent domain gets its own label: RP ID and cookie domain
 Claude.ai custom connectors cannot use a passkey cookie. They speak the MCP authorization spec, which is OAuth 2.1 with PKCE, discovery and client registration. The plan is for the gateway to also act as the authorization server:
 
 - MCP hosts are listed separately. For those hosts, `/verify` accepts `Authorization: Bearer <token>` instead of the cookie. On failure it returns 401 with `WWW-Authenticate: Bearer resource_metadata=...`, which forwardAuth passes back to the client unchanged.
-- The gateway serves the protected-resource and authorization-server metadata, client registration, `/authorize` and `/token` on the auth host. `/authorize` *is* the passkey login: the user taps a passkey and the gateway issues a code tied to that invite's scopes.
+- The gateway serves the protected-resource and authorization-server metadata, client registration, `/authorize` and `/token` on the auth host. `/authorize` *is* the passkey login: the user taps a passkey and the gateway issues a code tied to that account's scopes.
 - Access tokens are opaque and stored hashed like sessions, with refresh tokens bound to the credential. Revoking a credential kills its MCP tokens too.
 
 Until then, such hosts go on the public list (protected some other way) or bypass the gateway.

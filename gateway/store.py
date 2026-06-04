@@ -12,26 +12,37 @@ import time
 from dataclasses import dataclass
 
 SCHEMA = """
-CREATE TABLE IF NOT EXISTS invites (
+-- A person: what they may reach and how many passkeys they may hold.
+CREATE TABLE IF NOT EXISTS accounts (
     id                INTEGER PRIMARY KEY,
     name              TEXT NOT NULL,
-    token_hash        TEXT NOT NULL UNIQUE,
     user_handle       BLOB NOT NULL,
     scopes            TEXT NOT NULL,
-    max_devices       INTEGER NOT NULL,
-    used_count        INTEGER NOT NULL DEFAULT 0,
-    link_expires_at   INTEGER NOT NULL,
-    access_days       REAL,             -- NULL = indefinite
-    access_expires_at INTEGER,          -- set on first approval
+    max_passkeys      INTEGER NOT NULL,  -- active passkeys plus open invites
+    access_days       REAL,              -- NULL = indefinite
+    access_expires_at INTEGER,           -- set on first approval
     revoked           INTEGER NOT NULL DEFAULT 0,
-    preapproved       INTEGER NOT NULL DEFAULT 0,  -- enrolled passkeys skip pairing approval
     created_at        INTEGER NOT NULL
 );
+-- A single-use enrollment link: redeeming it creates exactly one passkey.
+CREATE TABLE IF NOT EXISTS invites (
+    id          INTEGER PRIMARY KEY,
+    account_id  INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+    token_hash  TEXT NOT NULL UNIQUE,
+    expires_at  INTEGER NOT NULL,
+    preapproved INTEGER NOT NULL DEFAULT 0,  -- skips pairing approval when it is required
+    created_by  TEXT NOT NULL,               -- admin, cli or self
+    used_at     INTEGER,
+    cancelled   INTEGER NOT NULL DEFAULT 0,
+    created_at  INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS invites_account ON invites(account_id);
 CREATE TABLE IF NOT EXISTS credentials (
     credential_id BLOB PRIMARY KEY,
     public_key    BLOB NOT NULL,
     sign_count    INTEGER NOT NULL,
-    invite_id     INTEGER NOT NULL REFERENCES invites(id),
+    account_id    INTEGER NOT NULL REFERENCES accounts(id),
+    invite_id     INTEGER REFERENCES invites(id) ON DELETE SET NULL,
     label         TEXT NOT NULL DEFAULT '',
     pairing_code  TEXT NOT NULL,
     status        TEXT NOT NULL CHECK (status IN ('pending', 'approved', 'revoked')),
@@ -41,6 +52,7 @@ CREATE TABLE IF NOT EXISTS credentials (
     approved_at   INTEGER,
     last_used_at  INTEGER
 );
+CREATE INDEX IF NOT EXISTS credentials_account ON credentials(account_id);
 CREATE TABLE IF NOT EXISTS sessions (
     id_hash       TEXT PRIMARY KEY,
     credential_id BLOB NOT NULL REFERENCES credentials(credential_id) ON DELETE CASCADE,
@@ -67,7 +79,7 @@ CREATE INDEX IF NOT EXISTS admin_sessions_parent ON admin_sessions(parent_hash);
 CREATE TABLE IF NOT EXISTS audit (
     id         INTEGER PRIMARY KEY,
     at         INTEGER NOT NULL,
-    actor      TEXT NOT NULL,         -- invite/credential, "lan" or "cli"
+    actor      TEXT NOT NULL,         -- account/credential, "lan" or "cli"
     action     TEXT NOT NULL,
     target     TEXT,
     before     TEXT,                  -- JSON
@@ -136,7 +148,32 @@ class Identity:
     label: str
     credential_id: bytes
     scopes: set[str]
-    invite_id: int = 0
+    account_id: int = 0
+
+
+# Schema v1 kept the person on the invite (one multi-use link per person).
+# v2 splits it into accounts and single-use invites; credentials move with it.
+MIGRATE_V1 = """
+BEGIN;
+ALTER TABLE invites RENAME TO v1_invites;
+ALTER TABLE credentials RENAME TO v1_credentials;
+""" + "{schema}" + """
+INSERT INTO accounts (id, name, user_handle, scopes, max_passkeys, access_days,
+                      access_expires_at, revoked, created_at)
+    SELECT id, name, user_handle, scopes, max_devices, access_days, access_expires_at,
+           revoked, created_at FROM v1_invites;
+INSERT INTO invites (account_id, token_hash, expires_at, preapproved, created_by, created_at)
+    SELECT id, token_hash, link_expires_at, preapproved, 'admin', created_at FROM v1_invites
+    WHERE revoked = 0 AND used_count < max_devices AND link_expires_at > {now};
+INSERT INTO credentials (credential_id, public_key, sign_count, account_id, label, pairing_code,
+                         status, aaguid, backed_up, created_at, approved_at, last_used_at)
+    SELECT credential_id, public_key, sign_count, invite_id, label, pairing_code, status, aaguid,
+           backed_up, created_at, approved_at, last_used_at FROM v1_credentials;
+DROP TABLE v1_credentials;
+DROP TABLE v1_invites;
+DELETE FROM challenges;
+COMMIT;
+"""
 
 
 class Store:
@@ -144,17 +181,30 @@ class Store:
         self.db = sqlite3.connect(path, check_same_thread=False, isolation_level=None)
         self.db.row_factory = sqlite3.Row
         self.db.execute("PRAGMA journal_mode=WAL")
+        self._migrate()
         self.db.execute("PRAGMA foreign_keys=ON")
         self.db.executescript(SCHEMA)
-        self._migrate()
         self.lock = threading.Lock()
         self.policy_local_rev = 0
 
     def _migrate(self) -> None:
-        """Columns added after v1 (CREATE TABLE IF NOT EXISTS leaves old tables as they were)."""
+        """Bring a v1 database (person = invite) to v2 (accounts + single-use invites)."""
         cols = {r[1] for r in self.db.execute("PRAGMA table_info(invites)")}
+        if "name" not in cols:
+            return
         if "preapproved" not in cols:
             self.db.execute("ALTER TABLE invites ADD COLUMN preapproved INTEGER NOT NULL DEFAULT 0")
+        # Foreign keys off and legacy renames on, so sessions keep pointing at
+        # "credentials" (the new table) rather than following the rename.
+        self.db.execute("PRAGMA foreign_keys=OFF")
+        self.db.execute("PRAGMA legacy_alter_table=ON")
+        try:
+            self.db.executescript(MIGRATE_V1.replace("{schema}", SCHEMA).replace("{now}", str(now())))
+        finally:
+            self.db.execute("PRAGMA legacy_alter_table=OFF")
+        bad = self.db.execute("PRAGMA foreign_key_check").fetchall()
+        if bad:
+            raise SystemExit(f"Database migration left dangling references: {bad[:5]}")
 
     def q(self, sql: str, *args) -> list[sqlite3.Row]:
         with self.lock:
@@ -164,79 +214,157 @@ class Store:
         rows = self.q(sql, *args)
         return rows[0] if rows else None
 
-    # ---- invites -------------------------------------------------------
+    # ---- accounts ------------------------------------------------------
 
-    def create_invite(self, name: str, scopes: str, max_devices: int, link_days: float,
-                      access_days: float | None, preapproved: bool = False) -> tuple[int, str]:
-        token = secrets.token_urlsafe(24)
+    def create_account(self, name: str, scopes: str, max_passkeys: int,
+                       access_days: float | None) -> int:
+        name, scopes = name.strip(), normalize_scopes(scopes)
+        if not name or not scopes:
+            raise ValueError("Name and scopes are required.")
+        if max_passkeys < 1:
+            raise ValueError("The passkey limit must be at least 1.")
         with self.lock:
             cur = self.db.execute(
-                "INSERT INTO invites (name, token_hash, user_handle, scopes, max_devices,"
-                " link_expires_at, access_days, preapproved, created_at) VALUES (?,?,?,?,?,?,?,?,?)",
-                (name, sha256(token), secrets.token_bytes(16), normalize_scopes(scopes),
-                 max_devices, now() + int(link_days * 86400), access_days, int(preapproved), now()))
-        return cur.lastrowid, token
+                "INSERT INTO accounts (name, user_handle, scopes, max_passkeys, access_days, created_at)"
+                " VALUES (?,?,?,?,?,?)",
+                (name, secrets.token_bytes(16), scopes, max_passkeys, access_days, now()))
+        return cur.lastrowid
 
-    def relink_invite(self, invite_id: int, link_days: float) -> str:
-        token = secrets.token_urlsafe(24)
-        self.q("UPDATE invites SET token_hash=?, link_expires_at=? WHERE id=?",
-               sha256(token), now() + int(link_days * 86400), invite_id)
-        return token
+    def account(self, account_id: int) -> sqlite3.Row | None:
+        return self.one("SELECT * FROM accounts WHERE id=?", account_id)
 
-    def invite_for_token(self, token: str) -> sqlite3.Row | None:
-        """An invite that can still enroll a device, or None."""
-        inv = self.one("SELECT * FROM invites WHERE token_hash=?", sha256(token))
-        if (inv is None or inv["revoked"] or inv["link_expires_at"] < now()
-                or inv["used_count"] >= inv["max_devices"]):
-            return None
-        return inv
+    def set_scopes(self, account_id: int, scopes: str) -> None:
+        self.q("UPDATE accounts SET scopes=? WHERE id=?", normalize_scopes(scopes), account_id)
 
-    def set_scopes(self, invite_id: int, scopes: str) -> None:
-        self.q("UPDATE invites SET scopes=? WHERE id=?", normalize_scopes(scopes), invite_id)
-
-    def set_max_devices(self, invite_id: int, n: int) -> None:
+    def set_max_passkeys(self, account_id: int, n: int) -> None:
         if n < 1:
-            raise ValueError("Max devices must be at least 1.")
-        self.q("UPDATE invites SET max_devices=? WHERE id=?", n, invite_id)
+            raise ValueError("The passkey limit must be at least 1.")
+        self.q("UPDATE accounts SET max_passkeys=? WHERE id=?", n, account_id)
 
-    def invite(self, invite_id: int) -> sqlite3.Row | None:
-        return self.one("SELECT * FROM invites WHERE id=?", invite_id)
-
-    def set_access(self, invite_id: int, days: float | None) -> None:
+    def set_access(self, account_id: int, days: float | None) -> None:
         """Reset access to `days` from now, or indefinite."""
         expires = None if days is None else now() + int(days * 86400)
-        self.q("UPDATE invites SET access_days=?, access_expires_at=? WHERE id=?",
-               days, expires, invite_id)
+        self.q("UPDATE accounts SET access_days=?, access_expires_at=? WHERE id=?",
+               days, expires, account_id)
 
-    def revoke_invite(self, invite_id: int) -> None:
+    def revoke_account(self, account_id: int) -> None:
         with self.lock:
-            self.db.execute("UPDATE invites SET revoked=1 WHERE id=?", (invite_id,))
-            self.db.execute("UPDATE credentials SET status='revoked' WHERE invite_id=?", (invite_id,))
+            self.db.execute("UPDATE accounts SET revoked=1 WHERE id=?", (account_id,))
+            self.db.execute("UPDATE invites SET cancelled=1 WHERE account_id=? AND used_at IS NULL",
+                            (account_id,))
+            self.db.execute("UPDATE credentials SET status='revoked' WHERE account_id=?", (account_id,))
             self.db.execute("DELETE FROM sessions WHERE credential_id IN"
-                            " (SELECT credential_id FROM credentials WHERE invite_id=?)", (invite_id,))
+                            " (SELECT credential_id FROM credentials WHERE account_id=?)", (account_id,))
             self.db.execute("DELETE FROM admin_sessions WHERE credential_id IN"
-                            " (SELECT credential_id FROM credentials WHERE invite_id=?)", (invite_id,))
+                            " (SELECT credential_id FROM credentials WHERE account_id=?)", (account_id,))
+
+    def delete_revoked_account(self, account_id: int) -> int:
+        """Remove a revoked person, their invites and passkey records. Returns passkeys deleted."""
+        with self.lock:
+            self.db.execute("BEGIN IMMEDIATE")
+            try:
+                row = self.db.execute("SELECT revoked FROM accounts WHERE id=?", (account_id,)).fetchone()
+                if row is None or not row["revoked"]:
+                    raise ValueError("Only revoked people can be deleted; revoke them first.")
+                # Sessions and admin sessions go with their credentials (ON DELETE CASCADE).
+                n = self.db.execute("DELETE FROM credentials WHERE account_id=?", (account_id,)).rowcount
+                self.db.execute("DELETE FROM challenges WHERE invite_id IN"
+                                " (SELECT id FROM invites WHERE account_id=?)", (account_id,))
+                self.db.execute("DELETE FROM invites WHERE account_id=?", (account_id,))
+                self.db.execute("DELETE FROM accounts WHERE id=?", (account_id,))
+                self.db.execute("COMMIT")
+            except Exception:
+                self.db.execute("ROLLBACK")
+                raise
+        return n
+
+    def _slots_used(self, account_id: int) -> int:
+        """Active passkeys plus open invites. Call with the lock held."""
+        return self.db.execute(
+            "SELECT (SELECT COUNT(*) FROM credentials WHERE account_id=:a AND status != 'revoked')"
+            " + (SELECT COUNT(*) FROM invites WHERE account_id=:a AND used_at IS NULL"
+            "    AND cancelled=0 AND expires_at > :t)", {"a": account_id, "t": now()}).fetchone()[0]
+
+    def slots(self, account_id: int) -> tuple[int, int]:
+        """(passkeys and open invites counted against the limit, the limit)."""
+        with self.lock:
+            used = self._slots_used(account_id)
+        acct = self.account(account_id)
+        return used, acct["max_passkeys"] if acct else 0
+
+    # ---- invites ---------------------------------------------------------
+
+    def create_invite(self, account_id: int, ttl: int, created_by: str,
+                      preapproved: bool = False) -> tuple[int, str]:
+        """A single-use link for one more passkey on `account_id`. Refused at the limit."""
+        token = secrets.token_urlsafe(24)
+        with self.lock:
+            self.db.execute("BEGIN IMMEDIATE")
+            try:
+                acct = self.db.execute("SELECT * FROM accounts WHERE id=?", (account_id,)).fetchone()
+                if acct is None:
+                    raise ValueError("No such account.")
+                if acct["revoked"]:
+                    raise ValueError(f"{acct['name']} is revoked.")
+                if self._slots_used(account_id) >= acct["max_passkeys"]:
+                    raise ValueError(f"{acct['name']} is at the limit of {acct['max_passkeys']} "
+                                     "passkey(s), counting open invites. Revoke a passkey, cancel "
+                                     "an invite or raise the limit first.")
+                cur = self.db.execute(
+                    "INSERT INTO invites (account_id, token_hash, expires_at, preapproved, created_by,"
+                    " created_at) VALUES (?,?,?,?,?,?)",
+                    (account_id, sha256(token), now() + ttl, int(preapproved), created_by, now()))
+                self.db.execute("COMMIT")
+            except Exception:
+                self.db.execute("ROLLBACK")
+                raise
+        return cur.lastrowid, token
+
+    INVITE_JOIN = ("SELECT i.*, a.name, a.user_handle, a.scopes, a.revoked AS account_revoked"
+                   " FROM invites i JOIN accounts a ON a.id=i.account_id")
+
+    def invite(self, invite_id: int) -> sqlite3.Row | None:
+        return self.one(self.INVITE_JOIN + " WHERE i.id=?", invite_id)
+
+    def invite_for_token(self, token: str) -> sqlite3.Row | None:
+        """An invite that can still enroll a passkey, or None."""
+        inv = self.one(self.INVITE_JOIN + " WHERE i.token_hash=?", sha256(token))
+        return inv if inv is not None and invite_open(inv) else None
+
+    def open_invites(self, account_id: int) -> list[sqlite3.Row]:
+        return self.q("SELECT * FROM invites WHERE account_id=? AND used_at IS NULL AND cancelled=0"
+                      " AND expires_at > ? ORDER BY created_at", account_id, now())
+
+    def cancel_invite(self, invite_id: int) -> bool:
+        return bool(self.q("UPDATE invites SET cancelled=1 WHERE id=? AND used_at IS NULL"
+                           " AND cancelled=0 RETURNING id", invite_id))
 
     # ---- credentials ---------------------------------------------------
 
     def add_credential(self, invite_id: int, credential_id: bytes, public_key: bytes,
                        sign_count: int, label: str, aaguid: str, backed_up: bool) -> str:
+        """Redeem `invite_id` for this passkey (pending). Returns its pairing code."""
         code = f"{secrets.randbelow(10**6):06d}"
         code = f"{code[:3]} {code[3:]}"
         with self.lock:
             self.db.execute("BEGIN IMMEDIATE")
             try:
-                inv = self.db.execute("SELECT used_count, max_devices FROM invites WHERE id=?",
-                                      (invite_id,)).fetchone()
-                if inv["used_count"] >= inv["max_devices"]:
-                    raise ValueError("This invite has no device slots left.")
+                inv = self.db.execute(self.INVITE_JOIN + " WHERE i.id=?", (invite_id,)).fetchone()
+                if inv is None or not invite_open(inv):
+                    raise ValueError("This invite link is invalid, expired or already used.")
+                active = self.db.execute("SELECT COUNT(*) FROM credentials WHERE account_id=?"
+                                         " AND status != 'revoked'", (inv["account_id"],)).fetchone()[0]
+                cap = self.db.execute("SELECT max_passkeys FROM accounts WHERE id=?",
+                                      (inv["account_id"],)).fetchone()[0]
+                if active >= cap:
+                    raise ValueError("This account already holds as many passkeys as it may.")
                 self.db.execute(
-                    "INSERT INTO credentials (credential_id, public_key, sign_count, invite_id,"
-                    " label, pairing_code, status, aaguid, backed_up, created_at)"
-                    " VALUES (?,?,?,?,?,?, 'pending', ?,?,?)",
-                    (credential_id, public_key, sign_count, invite_id, label[:60], code,
-                     aaguid, int(backed_up), now()))
-                self.db.execute("UPDATE invites SET used_count=used_count+1 WHERE id=?", (invite_id,))
+                    "INSERT INTO credentials (credential_id, public_key, sign_count, account_id,"
+                    " invite_id, label, pairing_code, status, aaguid, backed_up, created_at)"
+                    " VALUES (?,?,?,?,?,?,?, 'pending', ?,?,?)",
+                    (credential_id, public_key, sign_count, inv["account_id"], invite_id, label[:60],
+                     code, aaguid, int(backed_up), now()))
+                self.db.execute("UPDATE invites SET used_at=? WHERE id=?", (now(), invite_id))
                 self.db.execute("COMMIT")
             except Exception:
                 self.db.execute("ROLLBACK")
@@ -245,18 +373,21 @@ class Store:
 
     def credential(self, credential_id: bytes) -> sqlite3.Row | None:
         return self.one(
-            "SELECT c.*, i.name, i.scopes, i.revoked AS invite_revoked, i.access_expires_at"
-            " FROM credentials c JOIN invites i ON i.id=c.invite_id WHERE c.credential_id=?",
+            "SELECT c.*, a.name, a.scopes, a.revoked AS account_revoked, a.access_expires_at"
+            " FROM credentials c JOIN accounts a ON a.id=c.account_id WHERE c.credential_id=?",
             credential_id)
+
+    def credentials_for(self, account_id: int) -> list[sqlite3.Row]:
+        return self.q("SELECT * FROM credentials WHERE account_id=? ORDER BY created_at", account_id)
 
     def approve(self, credential_id: bytes) -> None:
         with self.lock:
             self.db.execute("UPDATE credentials SET status='approved', approved_at=?"
                             " WHERE credential_id=? AND status='pending'", (now(), credential_id))
-            # Access period starts at the invite's first approval.
+            # Access period starts at the account's first approval.
             self.db.execute(
-                "UPDATE invites SET access_expires_at = ? + CAST(access_days * 86400 AS INTEGER)"
-                " WHERE id=(SELECT invite_id FROM credentials WHERE credential_id=?)"
+                "UPDATE accounts SET access_expires_at = ? + CAST(access_days * 86400 AS INTEGER)"
+                " WHERE id=(SELECT account_id FROM credentials WHERE credential_id=?)"
                 " AND access_days IS NOT NULL AND access_expires_at IS NULL",
                 (now(), credential_id))
 
@@ -268,44 +399,17 @@ class Store:
             self.db.execute("DELETE FROM admin_sessions WHERE credential_id=?", (credential_id,))
 
     def delete_credential(self, credential_id: bytes) -> None:
-        """Reject a pending credential and give its device slot back to the invite."""
-        with self.lock:
-            row = self.db.execute("SELECT invite_id FROM credentials WHERE credential_id=?",
-                                  (credential_id,)).fetchone()
-            if row is None:
-                return
-            self.db.execute("DELETE FROM credentials WHERE credential_id=?", (credential_id,))
-            self.db.execute("UPDATE invites SET used_count=MAX(used_count-1, 0) WHERE id=?",
-                            (row["invite_id"],))
+        """Reject a pending passkey; its slot frees up with it."""
+        self.q("DELETE FROM credentials WHERE credential_id=?", credential_id)
 
     def delete_revoked_credential(self, credential_id: bytes) -> None:
-        """Remove a revoked passkey's record and give its device slot back."""
+        """Remove a revoked passkey's record."""
         with self.lock:
-            row = self.db.execute("SELECT invite_id, status FROM credentials WHERE credential_id=?",
+            row = self.db.execute("SELECT status FROM credentials WHERE credential_id=?",
                                   (credential_id,)).fetchone()
             if row is None or row["status"] != "revoked":
                 raise ValueError("Only revoked passkeys can be deleted.")
             self.db.execute("DELETE FROM credentials WHERE credential_id=?", (credential_id,))
-            self.db.execute("UPDATE invites SET used_count=MAX(used_count-1, 0) WHERE id=?",
-                            (row["invite_id"],))
-
-    def delete_revoked_invite(self, invite_id: int) -> int:
-        """Remove a revoked person and all their passkey records. Returns passkeys deleted."""
-        with self.lock:
-            self.db.execute("BEGIN IMMEDIATE")
-            try:
-                row = self.db.execute("SELECT revoked FROM invites WHERE id=?", (invite_id,)).fetchone()
-                if row is None or not row["revoked"]:
-                    raise ValueError("Only revoked people can be deleted; revoke them first.")
-                # Sessions and admin sessions go with their credentials (ON DELETE CASCADE).
-                n = self.db.execute("DELETE FROM credentials WHERE invite_id=?", (invite_id,)).rowcount
-                self.db.execute("DELETE FROM challenges WHERE invite_id=?", (invite_id,))
-                self.db.execute("DELETE FROM invites WHERE id=?", (invite_id,))
-                self.db.execute("COMMIT")
-            except Exception:
-                self.db.execute("ROLLBACK")
-                raise
-        return n
 
     def record_login(self, credential_id: bytes, sign_count: int) -> None:
         self.q("UPDATE credentials SET sign_count=?, last_used_at=? WHERE credential_id=?",
@@ -323,16 +427,16 @@ class Store:
     def delete_session(self, token: str) -> None:
         self.q("DELETE FROM sessions WHERE id_hash=?", sha256(token))
 
-    def revoke_sessions(self, *, invite_id: int | None = None, credential_id: bytes | None = None,
+    def revoke_sessions(self, *, account_id: int | None = None, credential_id: bytes | None = None,
                         everything: bool = False) -> int:
         """Delete sessions (and, by cascade, admin sessions bound to them)."""
         if everything:
             n = self.q("DELETE FROM sessions RETURNING id_hash")
         elif credential_id is not None:
             n = self.q("DELETE FROM sessions WHERE credential_id=? RETURNING id_hash", credential_id)
-        elif invite_id is not None:
+        elif account_id is not None:
             n = self.q("DELETE FROM sessions WHERE credential_id IN (SELECT credential_id FROM"
-                       " credentials WHERE invite_id=?) RETURNING id_hash", invite_id)
+                       " credentials WHERE account_id=?) RETURNING id_hash", account_id)
         else:
             raise ValueError("say which sessions to revoke")
         return len(n)
@@ -406,11 +510,11 @@ class Store:
         return self.q(sql + " ORDER BY id DESC LIMIT ?", *args, limit)
 
     def identity(self, token: str, idle: int) -> Identity | None:
-        """Validate a session token; re-checks credential and invite status every time."""
+        """Validate a session token; re-checks credential and account status every time."""
         row = self.one(
-            "SELECT s.*, c.status, c.label, c.invite_id, i.name, i.scopes, i.revoked, i.access_expires_at"
+            "SELECT s.*, c.status, c.label, c.account_id, a.name, a.scopes, a.revoked, a.access_expires_at"
             " FROM sessions s JOIN credentials c ON c.credential_id=s.credential_id"
-            " JOIN invites i ON i.id=c.invite_id WHERE s.id_hash=?", sha256(token))
+            " JOIN accounts a ON a.id=c.account_id WHERE s.id_hash=?", sha256(token))
         t = now()
         if row is None:
             return None
@@ -422,7 +526,7 @@ class Store:
         if t - row["last_seen_at"] > 60:
             self.q("UPDATE sessions SET last_seen_at=? WHERE id_hash=?", t, row["id_hash"])
         return Identity(row["name"], row["label"], row["credential_id"],
-                        set(row["scopes"].split()), row["invite_id"])
+                        set(row["scopes"].split()), row["account_id"])
 
     # ---- WebAuthn challenges ---------------------------------------------
 
@@ -633,6 +737,11 @@ class Store:
             self.q("DELETE FROM admin_sessions WHERE kind='web' AND last_seen_at + ? <= ?",
                    admin_idle, t)
         self.q("DELETE FROM challenges WHERE expires_at <= ?", t)
+
+
+def invite_open(inv) -> bool:
+    return (not inv["used_at"] and not inv["cancelled"] and inv["expires_at"] > now()
+            and not inv["account_revoked"])
 
 
 def normalize_scopes(scopes: str) -> str:

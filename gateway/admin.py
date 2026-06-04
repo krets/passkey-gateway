@@ -1,7 +1,7 @@
 """Admin UI. Two transports share the same pages and actions:
 
 web  GATEWAY_ADMIN_HOST over 443, through Traefik. Requires a valid normal
-     session whose invite holds "*", then a fresh user-verifying assertion from
+     session whose account holds "*", then a fresh user-verifying assertion from
      that session's passkey, which issues a separate short-lived admin session
      (host-only cookie, bound to the parent session and credential). Destructive
      actions need another assertion within ADMIN_STEPUP_SECONDS.
@@ -47,11 +47,12 @@ STALE_FACES = "😑 😶 😐 😒 😕 😬 😟 😧 😩 😫 😵 💀".spli
 STALE_AFTER_DAYS = 30
 
 # Person status, in "needs attention first" order. "active" shows no flag.
-STATUS_RANK = {"pending": 0, "invited": 1, "active": 2, "expired": 3, "nokey": 4, "revoked": 5}
+STATUS_RANK = {"pending": 0, "invited": 1, "active": 2, "expired": 3, "lapsed": 4, "nokey": 5,
+               "revoked": 6}
 STATUS_LABEL = {"pending": "pending", "invited": "invited", "expired": "access expired",
-                "nokey": "passkeys revoked", "revoked": "revoked"}
+                "lapsed": "invite expired", "nokey": "passkeys revoked", "revoked": "revoked"}
 SORT_KEYS = ("status", "name", "login", "sessions")
-BACK_RE = re.compile(r"^/(\?sort=(status|name|login|sessions)&dir=(asc|desc))?(#invite-\d+)?$")
+BACK_RE = re.compile(r"^/(\?sort=(status|name|login|sessions)&dir=(asc|desc))?(#account-\d+)?$")
 
 
 def fmt_time(ts: int | None) -> str:
@@ -60,16 +61,16 @@ def fmt_time(ts: int | None) -> str:
     return time.strftime("%Y-%m-%d %H:%M", time.localtime(ts))
 
 
-def fmt_access(inv) -> str:
-    if inv["revoked"]:
+def fmt_access(acct) -> str:
+    if acct["revoked"]:
         return "<span class='pill revoked'>revoked</span>"
-    if inv["access_days"] is None:
+    if acct["access_days"] is None:
         return "indefinite"
-    if inv["access_expires_at"] is None:
-        return f"{inv['access_days']:g} days after first approval"
-    if inv["access_expires_at"] <= now():
-        return f"<span class='pill expired'>expired {fmt_time(inv['access_expires_at'])}</span>"
-    return f"until {fmt_time(inv['access_expires_at'])}"
+    if acct["access_expires_at"] is None:
+        return f"{acct['access_days']:g} days after first approval"
+    if acct["access_expires_at"] <= now():
+        return f"<span class='pill expired'>expired {fmt_time(acct['access_expires_at'])}</span>"
+    return f"until {fmt_time(acct['access_expires_at'])}"
 
 
 def days_since(ts: int | None) -> int | None:
@@ -106,17 +107,19 @@ def ago(ts: int | None) -> str:
     return f"{days // 365} years ago"
 
 
-def person_status(inv, creds) -> str:
-    if inv["revoked"]:
+def person_status(acct, creds, open_invites=()) -> str:
+    if acct["revoked"]:
         return "revoked"
     if any(c["status"] == "pending" for c in creds):
         return "pending"
-    if inv["access_expires_at"] is not None and inv["access_expires_at"] <= now():
+    if acct["access_expires_at"] is not None and acct["access_expires_at"] <= now():
         return "expired"
     if any(c["status"] == "approved" for c in creds):
         return "active"
-    # Enrolled before, but every passkey has since been revoked; the invite itself was not.
-    return "nokey" if creds else "invited"
+    if open_invites:
+        return "invited"
+    # Every passkey was revoked (the person was not), or the invite ran out unused.
+    return "nokey" if creds else "lapsed"
 
 
 def sort_people(people: list[dict], key: str, direction: str) -> list[dict]:
@@ -216,7 +219,7 @@ def create_app(cfg: Config, store: Store, mode: str = "web") -> Starlette:
         return ident, parent
 
     def actor_of(ident: Identity) -> str:
-        return f"{ident.name}/{ident.label or 'passkey'} (invite {ident.invite_id})"
+        return f"{ident.name}/{ident.label or 'passkey'} (account {ident.account_id})"
 
     def resolve(request: Request) -> Ctx | Response:
         """Ctx for an authorized admin, or the response for everyone else."""
@@ -321,30 +324,38 @@ Confirm with your passkey to open the admin panel.</p>
                    if findings else "<p class=muted>No lint findings.</p>"))
 
     def load_people() -> list[dict]:
+        t = now()
         creds = store.q(
             "SELECT c.*, (SELECT COUNT(*) FROM sessions s WHERE s.credential_id=c.credential_id"
-            " AND s.expires_at > ?) AS sessions FROM credentials c ORDER BY created_at", now())
-        by_invite: dict[int, list] = {}
+            " AND s.expires_at > ?) AS sessions FROM credentials c ORDER BY created_at", t)
+        invites = store.q("SELECT * FROM invites WHERE used_at IS NULL AND cancelled=0"
+                          " AND expires_at > ? ORDER BY created_at", t)
+        by_account: dict[int, list] = {}
         for c in creds:
-            by_invite.setdefault(c["invite_id"], []).append(c)
+            by_account.setdefault(c["account_id"], []).append(c)
+        open_by_account: dict[int, list] = {}
+        for i in invites:
+            open_by_account.setdefault(i["account_id"], []).append(i)
         people = []
-        for inv in store.q("SELECT * FROM invites"):
-            cs = by_invite.get(inv["id"], [])
+        for acct in store.q("SELECT * FROM accounts"):
+            cs, links = by_account.get(acct["id"], []), open_by_account.get(acct["id"], [])
             approved = [c for c in cs if c["status"] == "approved"]
             last_login = max((c["last_used_at"] or 0 for c in cs), default=0) or None
             # Never logged in since approval counts from the approval.
             stale_ref = last_login or max((c["approved_at"] or 0 for c in approved), default=0) or None
-            status = person_status(inv, cs)
+            status = person_status(acct, cs, links)
             people.append({
-                "invite": inv, "creds": cs, "id": inv["id"], "name": inv["name"], "status": status,
-                "last_login": last_login, "sessions": sum(c["sessions"] for c in cs),
+                "account": acct, "creds": cs, "invites": links, "id": acct["id"],
+                "name": acct["name"], "status": status, "last_login": last_login,
+                "active_keys": sum(c["status"] != "revoked" for c in cs),
+                "sessions": sum(c["sessions"] for c in cs),
                 "stale_ref": stale_ref if status == "active" else None,
                 "stale_days": (days_since(stale_ref) or 0) if status == "active" else 0})
         return people
 
-    def device_rows(ctx: Ctx, p: dict) -> str:
-        back = f"/#invite-{p['id']}"
-        star = has_star(p["invite"]["scopes"])
+    def passkey_rows(ctx: Ctx, p: dict) -> str:
+        back = f"/#account-{p['id']}"
+        star = has_star(p["account"]["scopes"])
         rows = []
         for c in p["creds"]:
             cid = f"/credentials/{c['credential_id'].hex()}"
@@ -366,36 +377,40 @@ Confirm with your passkey to open the admin panel.</p>
 <td>{'synced' if c['backed_up'] else 'device-bound'}</td>
 <td title='{fmt_time(c['last_used_at'])}'>{ago(c['last_used_at'])}</td><td>{c['sessions']}</td>
 <td class=row>{acts}</td></tr>""")
+        for i in p["invites"]:
+            rows.append(f"""<tr><td class=muted>invite link</td><td><span class='pill invited'>open</span></td>
+<td class=muted>by {escape(i['created_by'])}</td><td title='{fmt_time(i['expires_at'])}'>expires
+{fmt_time(i['expires_at'])}</td><td></td>
+<td class=row>{button(ctx, f"/invites/{i['id']}/cancel", "Cancel invite", back=back)}</td></tr>""")
         if not rows:
-            return "<p class=muted>No passkeys enrolled yet.</p>"
-        return ("<table class=devices><tr><th>Device</th><th>Status</th><th>Type</th><th>Last login</th>"
+            return "<p class=muted>No passkeys and no open invite.</p>"
+        return ("<table class=devices><tr><th>Passkey</th><th>Status</th><th>Type</th><th>Last login</th>"
                 f"<th>Sessions</th><th></th></tr>{''.join(rows)}</table>")
 
     def person_detail(ctx: Ctx, p: dict) -> str:
-        inv, back = p["invite"], f"/#invite-{p['id']}"
-        base = f"/invites/{inv['id']}"
-        star = has_star(inv["scopes"])
-        link_state = ("expired" if inv["link_expires_at"] < now()
-                      else f"open until {fmt_time(inv['link_expires_at'])}")
-        meta = (f"<p class=muted>scopes <code>{escape(inv['scopes'])}</code> · access {fmt_access(inv)} · "
-                f"devices {inv['used_count']}/{inv['max_devices']} · enrollment link {link_state}"
-                f"{' · pre-approved' if inv['preapproved'] else ''} · invited {fmt_time(inv['created_at'])}</p>")
-        if inv["revoked"]:
+        acct, back, open_links = p["account"], f"/#account-{p['id']}", p["invites"]
+        base = f"/accounts/{acct['id']}"
+        star = has_star(acct["scopes"])
+        meta = (f"<p class=muted>scopes <code>{escape(acct['scopes'])}</code> · access {fmt_access(acct)} · "
+                f"passkeys {p['active_keys']} of {acct['max_passkeys']}"
+                f"{f' + {len(open_links)} open invite' if open_links else ''}"
+                f" · since {fmt_time(acct['created_at'])}</p>")
+        if acct["revoked"]:
             controls = button(ctx, f"{base}/delete", "Delete person", back="/", danger=True,
-                              stepup=True, confirm=f"Delete {inv['name']} and all their passkey records?")
+                              stepup=True, confirm=f"Delete {acct['name']} and all their passkey records?")
         else:
             controls = f"""
-{form(ctx, f"{base}/scopes", f"<input name=scopes value='{escape(inv['scopes'])}' size=22>"
+{form(ctx, f"{base}/scopes", f"<input name=scopes value='{escape(acct['scopes'])}' size=22>"
       "<button class=small>Set scopes</button>", back=back, stepup="1")}
 {form(ctx, f"{base}/access", "<input name=days placeholder='days (blank = forever)' size=16>"
       "<button class=small>Set access</button>", back=back)}
-{form(ctx, f"{base}/devices", f"<input name=max_devices type=number min=1 value={inv['max_devices']}>"
-      "<button class=small>Set device cap</button>", back=back)}
-{button(ctx, f"{base}/relink", "New link", back=back, stepup=star)}
+{form(ctx, f"{base}/passkeys", f"<input name=max_passkeys type=number min=1 value={acct['max_passkeys']}>"
+      "<button class=small>Set passkey limit</button>", back=back)}
+{button(ctx, f"{base}/invite", "New invite link", back=back, stepup=star)}
 {button(ctx, f"{base}/sessions/revoke", "Revoke sessions", back=back, stepup=True)}
 {button(ctx, f"{base}/revoke", "Revoke all", back=back, danger=True, stepup=True,
-        confirm=f"Revoke {inv['name']} and all their passkeys?")}"""
-        return f"{meta}{device_rows(ctx, p)}<div class='row mt'>{controls}</div>"
+        confirm=f"Revoke {acct['name']}, their passkeys and open invites?")}"""
+        return f"{meta}{passkey_rows(ctx, p)}<div class='row mt'>{controls}</div>"
 
     def dashboard(ctx: Ctx, request: Request) -> str:
         qp = request.query_params
@@ -411,41 +426,44 @@ Confirm with your passkey to open the admin panel.</p>
 
         rows = []
         for p in people:
-            inv = p["invite"]
+            acct = p["account"]
             flag = (f"<span class='pill {p['status']}'>{STATUS_LABEL[p['status']]}</span>"
                     if p["status"] != "active" else stale_badge(p["stale_ref"]))
-            rows.append(f"""<tr class=person id=invite-{p['id']} data-expand=detail-{p['id']}>
+            links = (f" <span class=muted title='open invite links'>+{len(p['invites'])}</span>"
+                     if p["invites"] and p["status"] != "invited" else "")
+            rows.append(f"""<tr class=person id=account-{p['id']} data-expand=detail-{p['id']}>
 <td class=twisty><span>▸</span></td><td><strong>{escape(p['name'])}</strong></td><td>{flag}</td>
-<td class=muted>{escape(inv['scopes'])}</td><td>{inv['used_count']}/{inv['max_devices']}</td>
+<td class=muted>{escape(acct['scopes'])}</td><td>{p['active_keys']}/{acct['max_passkeys']}{links}</td>
 <td title='{fmt_time(p['last_login'])}'>{ago(p['last_login'])}</td><td>{p['sessions']}</td></tr>
 <tr class=detail id=detail-{p['id']} hidden><td colspan=7>{person_detail(ctx, p)}</td></tr>""")
 
         pending = [(p, c) for p in people for c in p["creds"] if c["status"] == "pending"]
         waiting = ""
         if pending:
-            items = "".join(f"""<tr><td><a href='#invite-{p['id']}'>{escape(p['name'])}</a></td>
+            items = "".join(f"""<tr><td><a href='#account-{p['id']}'>{escape(p['name'])}</a></td>
 <td>{escape(c['label'] or '—')}</td><td><span class=pcode>{escape(c['pairing_code'])}</span></td>
 <td class=row>{button(ctx, f"/credentials/{c['credential_id'].hex()}/approve", "Approve", back="/",
-                      stepup=has_star(p['invite']['scopes']))}
+                      stepup=has_star(p['account']['scopes']))}
 {button(ctx, f"/credentials/{c['credential_id'].hex()}/reject", "Reject", back="/", danger=True,
         stepup=True)}</td></tr>""" for p, c in pending)
             waiting = (f"<div class='card mb attention'><strong>Waiting for approval</strong>"
                        f"<table>{items}</table></div>")
 
         hint = ", ".join(policies.get().scope_names + ["* (everything)"])
-        new = form(ctx, "/invites", f"""<div class=grid>
+        new = form(ctx, "/accounts", f"""<div class=grid>
   <div><label>Name</label><input name=name required placeholder="Alice"></div>
   <div><label>Scopes</label><input name=scopes required placeholder="grafana n8n"></div>
-  <div><label>Max devices</label><input name=max_devices type=number min=1 value=3></div>
-  <div><label>Link valid (days)</label><input name=link_days type=number min=0.01 step=any value=7></div>
+  <div><label>Passkey limit</label><input name=max_passkeys type=number min=1 value={cfg.default_max_passkeys}></div>
+  <div><label>Link valid (hours)</label><input name=link_hours type=number min=0.1 step=any value=24></div>
   <div><label>Access after approval (days)</label><input name=access_days type=number min=0.01 step=any placeholder="blank = indefinite"></div>
-</div><p class=muted>Scopes: {escape(hint)}</p><button>Create invite</button>""",
+</div><p class=muted>Scopes: {escape(hint)}. The link enrolls one passkey; once signed in, the
+person can add more up to the limit from their own page.</p><button>Create invite</button>""",
                    back="/", cls="", stepup="star")
         revoke_all = button(ctx, "/sessions/revoke", "Revoke every session", back="/",
                             danger=True, stepup=True, confirm="Sign every device out, including this one?")
         table = (f"""<table class=people><tr><th></th>{th('name', 'Name')}{th('status', 'Status')}
-<th>Scopes</th><th>Devices</th>{th('login', 'Last login')}{th('sessions', 'Sessions')}</tr>{''.join(rows)}</table>"""
-                 if rows else "<p class=muted>No invites yet.</p>")
+<th>Scopes</th><th>Passkeys</th>{th('login', 'Last login')}{th('sessions', 'Sessions')}</tr>{''.join(rows)}</table>"""
+                 if rows else "<p class=muted>No people yet.</p>")
         return f"""<div class='row between'><h1>People</h1>{revoke_all}</div>
 {waiting}
 <details class='card mb newinvite'><summary>New invite</summary>{new}</details>
@@ -602,18 +620,19 @@ are still stripped before the backend.</p>
     def flash(text: str, error: bool = False) -> str:
         return f"<div class='card flash {'err' if error else ''}'>{escape(text)}</div>"
 
-    def link_flash(name: str, token: str) -> str:
+    def link_flash(name: str, token: str, ttl: int) -> str:
         link = f"{cfg.auth_origin}/enroll#{token}"
         return f"""<div class='card flash'>
-<p>Enrollment link for <strong>{escape(name)}</strong>. It is shown once, so copy it now:</p>
+<p>Invite link for <strong>{escape(name)}</strong>: it enrolls one passkey and works until
+{fmt_time(now() + ttl)}. It is shown once, so copy it now:</p>
 <div class=link id=newlink>{escape(link)}</div><br>
 <button class=small data-copy=newlink type=button>Copy</button></div>"""
 
-    def invite_or_fail(invite_id: int):
-        inv = store.invite(invite_id)
-        if inv is None:
-            raise ValueError("No such invite.")
-        return inv
+    def account_or_fail(account_id: int):
+        acct = store.account(account_id)
+        if acct is None:
+            raise ValueError("No such person.")
+        return acct
 
     def credential_or_fail(params):
         try:
@@ -628,59 +647,71 @@ are still stripped before the backend.</p>
     def cred_target(cred) -> str:
         return f"credential {cred['label'] or cred['credential_id'].hex()[:12]} of {cred['name']}"
 
-    def create_invite(ctx, params, f, request):
+    def acct_target(acct) -> str:
+        return f"account {acct['id']} ({acct['name']})"
+
+    def create_account(ctx, params, f, request):
         name = str(f.get("name", "")).strip()
         scopes = normalize_scopes(str(f.get("scopes", "")))
-        if not name or not scopes:
-            raise ValueError("Name and scopes are required.")
-        max_devices = max(1, int(f.get("max_devices") or 1))
-        link_days = float(f.get("link_days") or 7)
+        max_passkeys = int(f.get("max_passkeys") or cfg.default_max_passkeys)
+        ttl = int(float(f.get("link_hours") or 24) * 3600)
+        if ttl < 60:
+            raise ValueError("The link must stay valid for at least a minute.")
         access_days = parse_days(f.get("access_days"))
-        invite_id, token = store.create_invite(name, scopes, max_devices, link_days, access_days)
-        audit(ctx, "invite.create", f"invite {invite_id}", after={
-            "name": name, "scopes": scopes, "max_devices": max_devices, "link_days": link_days,
-            "access_days": access_days})
-        return link_flash(name, token)
+        account_id = store.create_account(name, scopes, max_passkeys, access_days)
+        invite_id, token = store.create_invite(account_id, ttl, "admin")
+        audit(ctx, "account.create", f"account {account_id} ({name})", after={
+            "name": name, "scopes": scopes, "max_passkeys": max_passkeys, "access_days": access_days})
+        audit(ctx, "invite.create", f"invite {invite_id} for account {account_id}",
+              after={"issued_by": "admin", "ttl_seconds": ttl})
+        return link_flash(name, token, ttl)
 
-    def relink(ctx, params, f, request):
-        inv = invite_or_fail(params["id"])
-        token = store.relink_invite(inv["id"], 7)
-        audit(ctx, "invite.relink", f"invite {inv['id']}")
-        return link_flash(inv["name"], token)
+    def new_invite(ctx, params, f, request):
+        acct = account_or_fail(params["id"])
+        ttl = 24 * 3600
+        invite_id, token = store.create_invite(acct["id"], ttl, "admin")
+        audit(ctx, "invite.create", f"invite {invite_id} for account {acct['id']}",
+              after={"issued_by": "admin", "ttl_seconds": ttl})
+        return link_flash(acct["name"], token, ttl)
+
+    def cancel_invite(ctx, params, f, request):
+        inv = store.invite(params["id"])
+        if inv is None or not store.cancel_invite(inv["id"]):
+            raise ValueError("That invite is no longer open.")
+        audit(ctx, "invite.cancel", f"invite {inv['id']} for account {inv['account_id']}")
 
     def set_scopes(ctx, params, f, request):
-        inv = invite_or_fail(params["id"])
+        acct = account_or_fail(params["id"])
         scopes = normalize_scopes(str(f.get("scopes", "")))
         if not scopes:
-            raise ValueError("An invite needs at least one scope; revoke it instead.")
-        store.set_scopes(inv["id"], scopes)
-        audit(ctx, "invite.scopes", f"invite {inv['id']}", {"scopes": inv["scopes"]},
-              {"scopes": scopes})
+            raise ValueError("A person needs at least one scope; revoke them instead.")
+        store.set_scopes(acct["id"], scopes)
+        audit(ctx, "account.scopes", acct_target(acct), {"scopes": acct["scopes"]}, {"scopes": scopes})
 
     def set_access(ctx, params, f, request):
-        inv = invite_or_fail(params["id"])
+        acct = account_or_fail(params["id"])
         days = parse_days(f.get("days"))
-        store.set_access(inv["id"], days)
-        audit(ctx, "invite.access", f"invite {inv['id']}",
-              {"access_days": inv["access_days"], "access_expires_at": inv["access_expires_at"]},
+        store.set_access(acct["id"], days)
+        audit(ctx, "account.access", acct_target(acct),
+              {"access_days": acct["access_days"], "access_expires_at": acct["access_expires_at"]},
               {"access_days": days})
 
-    def set_devices(ctx, params, f, request):
-        inv = invite_or_fail(params["id"])
-        n = int(f.get("max_devices") or 0)
-        store.set_max_devices(inv["id"], n)
-        audit(ctx, "invite.devices", f"invite {inv['id']}", {"max_devices": inv["max_devices"]},
-              {"max_devices": n})
+    def set_passkeys(ctx, params, f, request):
+        acct = account_or_fail(params["id"])
+        n = int(f.get("max_passkeys") or 0)
+        store.set_max_passkeys(acct["id"], n)
+        audit(ctx, "account.passkeys", acct_target(acct), {"max_passkeys": acct["max_passkeys"]},
+              {"max_passkeys": n})
 
-    def revoke_invite(ctx, params, f, request):
-        inv = invite_or_fail(params["id"])
-        store.revoke_invite(inv["id"])
-        audit(ctx, "invite.revoke", f"invite {inv['id']} ({inv['name']})")
+    def revoke_account(ctx, params, f, request):
+        acct = account_or_fail(params["id"])
+        store.revoke_account(acct["id"])
+        audit(ctx, "account.revoke", acct_target(acct))
 
-    def revoke_invite_sessions(ctx, params, f, request):
-        inv = invite_or_fail(params["id"])
-        n = store.revoke_sessions(invite_id=inv["id"])
-        audit(ctx, "sessions.revoke", f"invite {inv['id']} ({inv['name']})", after={"revoked": n})
+    def revoke_account_sessions(ctx, params, f, request):
+        acct = account_or_fail(params["id"])
+        n = store.revoke_sessions(account_id=acct["id"])
+        audit(ctx, "sessions.revoke", acct_target(acct), after={"revoked": n})
 
     def revoke_all_sessions(ctx, params, f, request):
         n = store.revoke_sessions(everything=True)
@@ -705,11 +736,11 @@ are still stripped before the backend.</p>
         audit(ctx, "credential.revoke", cred_target(cred), {"status": cred["status"]},
               {"status": "revoked"})
 
-    def delete_invite(ctx, params, f, request):
-        inv = invite_or_fail(params["id"])
-        n = store.delete_revoked_invite(inv["id"])
-        audit(ctx, "invite.delete", f"invite {inv['id']} ({inv['name']})",
-              before={"name": inv["name"], "scopes": inv["scopes"], "passkeys": n})
+    def delete_account(ctx, params, f, request):
+        acct = account_or_fail(params["id"])
+        n = store.delete_revoked_account(acct["id"])
+        audit(ctx, "account.delete", acct_target(acct),
+              before={"name": acct["name"], "scopes": acct["scopes"], "passkeys": n})
 
     def delete_credential(ctx, params, f, request):
         cid, cred = credential_or_fail(params)
@@ -755,9 +786,9 @@ are still stripped before the backend.</p>
             raise ValueError("No such public entry.")
         audit(ctx, "public.remove", pattern, before={"pattern": pattern})
 
-    def star_invite(params, f) -> bool:
-        inv = store.invite(params["id"])
-        return inv is not None and has_star(inv["scopes"])
+    def star_account(params, f) -> bool:
+        acct = store.account(params["id"])
+        return acct is not None and has_star(acct["scopes"])
 
     def star_credential(params, f) -> bool:
         try:
@@ -895,17 +926,18 @@ are still stripped before the backend.</p>
         Route("/invites", old_invites),
         Route("/static/{name}", static),
         Route("/logout", logout, methods=["POST"]),
-        Route("/invites", action(create_invite, stepup=lambda p, f: has_star(str(f.get("scopes", "")))),
+        Route("/accounts", action(create_account, stepup=lambda p, f: has_star(str(f.get("scopes", "")))),
               methods=["POST"]),
-        Route("/invites/{id:int}/relink", action(relink, stepup=star_invite), methods=["POST"]),
-        Route("/invites/{id:int}/scopes", action(set_scopes, stepup=True), methods=["POST"]),
-        Route("/invites/{id:int}/access", action(set_access), methods=["POST"]),
-        Route("/invites/{id:int}/devices", action(set_devices), methods=["POST"]),
-        Route("/invites/{id:int}/revoke", action(revoke_invite, stepup=True), methods=["POST"]),
-        Route("/invites/{id:int}/delete", action(delete_invite, stepup=True), methods=["POST"]),
+        Route("/accounts/{id:int}/invite", action(new_invite, stepup=star_account), methods=["POST"]),
+        Route("/accounts/{id:int}/scopes", action(set_scopes, stepup=True), methods=["POST"]),
+        Route("/accounts/{id:int}/access", action(set_access), methods=["POST"]),
+        Route("/accounts/{id:int}/passkeys", action(set_passkeys), methods=["POST"]),
+        Route("/accounts/{id:int}/revoke", action(revoke_account, stepup=True), methods=["POST"]),
+        Route("/accounts/{id:int}/delete", action(delete_account, stepup=True), methods=["POST"]),
+        Route("/accounts/{id:int}/sessions/revoke", action(revoke_account_sessions, stepup=True),
+              methods=["POST"]),
+        Route("/invites/{id:int}/cancel", action(cancel_invite), methods=["POST"]),
         Route("/credentials/{cid}/delete", action(delete_credential, stepup=True), methods=["POST"]),
-        Route("/invites/{id:int}/sessions/revoke", action(revoke_invite_sessions, stepup=True),
-              methods=["POST"]),
         Route("/sessions/revoke", action(revoke_all_sessions, stepup=True), methods=["POST"]),
         Route("/credentials/{cid}/approve", action(approve, stepup=star_credential), methods=["POST"]),
         Route("/credentials/{cid}/reject", action(reject, stepup=True), methods=["POST"]),

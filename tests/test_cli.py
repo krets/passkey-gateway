@@ -33,62 +33,89 @@ def test_duration():
         cli.duration("10")
 
 
-def test_preapproved_invite_end_to_end(ctl, cfg, store):
-    """The lockout recovery path: link from the CLI, enroll, sign in, no approval step."""
-    code, out, _ = ctl("issue-invite", "--scope", "*", "--label", "recovery", "--preapprove")
-    assert code == 0
-    link = out.strip()
-    assert link.startswith(f"{AUTH}/enroll#")
-    token = link.split("#", 1)[1]
-
+def redeem(cfg, store, link: str):
+    """Enroll a fresh soft authenticator through an invite link. Returns (device, response)."""
+    token = link.strip().split("#", 1)[1]
     dev = SoftAuthenticator(cfg.rp_id)
     auth = TestClient(public.create_app(cfg, store), base_url=AUTH)
-    opts = auth.post("/api/enroll/options", json={"token": token}).json()
-    r = auth.post("/api/enroll/verify", json={"credential": dev.register(opts, AUTH)})
+    opts = auth.post("/api/enroll/options", json={"token": token})
+    if opts.status_code != 200:
+        return dev, opts
+    return dev, auth.post("/api/enroll/verify", json={"credential": dev.register(opts.json(), AUTH)})
+
+
+def test_recovery_invite_end_to_end(ctl, cfg, store):
+    """The lockout recovery path: link from the CLI, enroll, sign in."""
+    code, out, _ = ctl("issue-invite", "--scope", "*", "--label", "recovery")
+    assert code == 0 and out.startswith(f"{AUTH}/enroll#")
+    dev, r = redeem(cfg, store, out)
     assert r.json() == {"approved": True}
+    auth = TestClient(public.create_app(cfg, store), base_url=AUTH)
     opts = auth.post("/api/login/options").json()
     r = auth.post("/api/login/verify", json={"credential": dev.assertion(opts, AUTH), "rd": ""})
     assert r.status_code == 200 and "pkg_session" in r.headers["set-cookie"]
+    actions = {(a["actor"], a["action"]) for a in store.audit_log()}
+    assert {("cli", "account.create"), ("cli", "invite.create")} <= actions
+    assert any(a["action"] == "credential.enroll" and '"status": "approved"' in a["after"]
+               for a in store.audit_log())
 
-    actions = [(a["actor"], a["action"]) for a in store.audit_log()]
-    assert ("cli", "invite.create") in actions and ("cli", "credential.approve") in actions
+
+def test_preapprove_matters_only_when_approval_is_required(ctl, env, store):
+    from gateway.config import from_env
+    strict = from_env({**env, "GATEWAY_REQUIRE_APPROVAL": "true"})
+    _, out, _ = ctl("issue-invite", "--scope", "grafana", "--label", "Ann", "--expires", "2h",
+                    "--access", "30d", "--max-passkeys", "3")
+    assert "pairing_code" in redeem(strict, store, out)[1].json()
+    acct = store.q("SELECT * FROM accounts WHERE name='Ann'")[0]
+    assert acct["max_passkeys"] == 3 and acct["access_days"] == 30
+    _, out, _ = ctl("issue-invite", "--account", str(acct["id"]), "--preapprove")
+    assert redeem(strict, store, out)[1].json() == {"approved": True}
 
 
-def test_normal_invite_still_needs_approval(ctl, cfg, store):
-    _, out, _ = ctl("issue-invite", "--scope", "grafana", "--label", "Ann", "--max-devices", "2",
-                    "--expires", "2h", "--access", "30d")
-    token = out.strip().split("#", 1)[1]
-    dev = SoftAuthenticator(cfg.rp_id)
-    auth = TestClient(public.create_app(cfg, store), base_url=AUTH)
-    opts = auth.post("/api/enroll/options", json={"token": token}).json()
-    assert "pairing_code" in auth.post("/api/enroll/verify",
-                                       json={"credential": dev.register(opts, AUTH)}).json()
-    inv = store.q("SELECT * FROM invites WHERE name='Ann'")[0]
-    assert inv["max_devices"] == 2 and inv["access_days"] == 30 and not inv["preapproved"]
+def test_invite_links_are_single_use(ctl, cfg, store):
+    _, out, _ = ctl("issue-invite", "--scope", "grafana", "--label", "Bea")
+    assert redeem(cfg, store, out)[1].json() == {"approved": True}
+    _, r = redeem(cfg, store, out)
+    assert r.status_code == 403 and "already used" in r.json()["error"]
+
+
+def test_default_limit_and_more_invites(ctl, cfg, store):
+    _, out, _ = ctl("issue-invite", "--scope", "grafana", "--label", "Cy")
+    acct = store.q("SELECT * FROM accounts WHERE name='Cy'")[0]
+    assert acct["max_passkeys"] == cfg.default_max_passkeys == 2
+    redeem(cfg, store, out)
+    code, out2, _ = ctl("issue-invite", "--account", str(acct["id"]))
+    assert code == 0
+    code, _, err = ctl("issue-invite", "--account", str(acct["id"]))   # 1 passkey + 1 open link
+    assert code == 2 and "at the limit of 2" in err
+    assert ctl("issue-invite", "--account", str(acct["id"]), "--scope", "x")[0] == 2
+    inv = store.open_invites(acct["id"])[0]["id"]
+    assert ctl("cancel-invite", str(inv))[0] == 0 and ctl("cancel-invite", str(inv))[0] == 2
+    assert ctl("issue-invite", "--account", str(acct["id"]))[0] == 0
 
 
 def test_list_show_revoke(ctl, store):
     ctl("issue-invite", "--scope", "grafana", "--scope", "n8n", "--label", "Bob")
-    code, out, _ = ctl("list-invites")
-    assert code == 0 and "Bob" in out and "grafana n8n" in out
-    inv = store.q("SELECT id FROM invites WHERE name='Bob'")[0]["id"]
-    code, out, _ = ctl("show-invite", str(inv))
-    assert code == 0 and "scopes: grafana n8n" in out
-    assert ctl("show-invite", "999")[0] == 2
-    assert ctl("revoke-invite", str(inv))[0] == 0
-    assert store.invite(inv)["revoked"] == 1
-    assert store.audit_log(action="invite.revoke")[0]["actor"] == "cli"
+    code, out, _ = ctl("list-accounts")
+    assert code == 0 and "Bob" in out and "grafana n8n" in out and "0/2" in out
+    acct = store.q("SELECT id FROM accounts WHERE name='Bob'")[0]["id"]
+    code, out, _ = ctl("show-account", str(acct))
+    assert code == 0 and "scopes: grafana n8n" in out and "open" in out
+    assert ctl("show-account", "999")[0] == 2
+    assert ctl("revoke-account", str(acct))[0] == 0
+    assert store.account(acct)["revoked"] == 1 and store.open_invites(acct) == []
+    assert store.audit_log(action="account.revoke")[0]["actor"] == "cli"
 
 
 def test_revoke_sessions(ctl, cfg, store):
-    from .conftest import approved_session
+    from .conftest import account_of, approved_session
     approved_session(store, cfg, "A")
     approved_session(store, cfg, "B")
-    inv = store.q("SELECT id FROM invites WHERE name='A'")[0]["id"]
-    assert ctl("revoke-sessions", "--invite", str(inv))[1].strip() == "revoked 1 session(s)"
+    acct = account_of(store, "A")
+    assert ctl("revoke-sessions", "--account", str(acct))[1].strip() == "revoked 1 session(s)"
     assert ctl("revoke-sessions", "--all")[1].strip() == "revoked 1 session(s)"
     with pytest.raises(SystemExit):
-        ctl("revoke-sessions")                                   # one of --invite/--all
+        ctl("revoke-sessions")                                   # one of --account/--all
 
 
 def test_scopes_and_public(ctl, store):

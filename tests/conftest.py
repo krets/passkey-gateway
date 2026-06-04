@@ -39,10 +39,22 @@ def store(cfg):
     s.db.close()
 
 
-def approved_session(store: Store, cfg, name: str = "Alice", scopes: str = "grafana") -> tuple[str, bytes]:
-    """An approved credential on a fresh invite, with a live session. Returns (token, cred_id)."""
-    invite_id, _ = store.create_invite(name, scopes, 3, 1, None)
+def account_of(store: Store, name: str) -> int:
+    return store.q("SELECT id FROM accounts WHERE name=?", name)[0]["id"]
+
+
+def enroll(store: Store, account_id: int, label: str = "device", approve: bool = True) -> bytes:
+    """Redeem a fresh invite on `account_id` for a fake passkey. Returns its credential id."""
+    invite_id, _ = store.create_invite(account_id, 3600, "admin")
     cred_id = secrets.token_bytes(16)
-    store.add_credential(invite_id, cred_id, b"pk", 0, f"{name} device", "", False)
-    store.approve(cred_id)
+    store.add_credential(invite_id, cred_id, b"pk", 0, label, "", False)
+    if approve:
+        store.approve(cred_id)
+    return cred_id
+
+
+def approved_session(store: Store, cfg, name: str = "Alice", scopes: str = "grafana") -> tuple[str, bytes]:
+    """A new person with one approved passkey and a live session. Returns (token, cred_id)."""
+    account_id = store.create_account(name, scopes, 3, None)
+    cred_id = enroll(store, account_id, f"{name} device")
     return store.create_session(cred_id, cfg.session_max), cred_id

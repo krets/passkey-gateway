@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hmac
 import ipaddress
 import time
 from collections import defaultdict, deque
@@ -20,9 +21,10 @@ from webauthn.helpers.structs import (AuthenticatorSelectionCriteria, PublicKeyC
 from . import pages
 from .config import Config
 from .policy import PolicyCache
-from .store import Store
+from .store import Store, sha256
 
 CHALLENGE_COOKIE = "pkg_chal"
+SELF_COOKIE = "pkg_self"
 CHALLENGE_TTL = 300
 
 
@@ -69,6 +71,16 @@ def client_ip(request: Request, trusted: list) -> str:
         return str(_ip(hops[0]))       # every hop is trusted: the leftmost is the origin
     real = _ip(request.headers.get("x-real-ip", ""))
     return str(real) if real is not None else peer
+
+
+def same_origin(request: Request, origin: str) -> bool:
+    """Strict Origin check for state-changing requests. Under Referrer-Policy:
+    no-referrer browsers send "Origin: null" even same-origin; that is accepted
+    only with the browser-set Sec-Fetch-Site: same-origin, which pages cannot forge."""
+    sent = request.headers.get("origin", "")
+    if sent == "null":
+        return request.headers.get("sec-fetch-site") == "same-origin"
+    return bool(sent) and hmac.compare_digest(sent, origin)
 
 
 def header_safe(value: str) -> str:
@@ -244,7 +256,7 @@ def create_app(cfg: Config, store: Store) -> Starlette:
             return err("This passkey has not been approved yet.", 403,
                        pairing_code=cred["pairing_code"])
         expired = cred["access_expires_at"] is not None and cred["access_expires_at"] <= time.time()
-        if cred["status"] != "approved" or cred["invite_revoked"] or expired:
+        if cred["status"] != "approved" or cred["account_revoked"] or expired:
             return err("This passkey no longer has access.", 403)
 
         store.record_login(cred["credential_id"], result.new_sign_count)
@@ -261,7 +273,7 @@ def create_app(cfg: Config, store: Store) -> Starlette:
         invite = store.invite_for_token(str(body.get("token", "")))
         if invite is None:
             return err("This invite link is invalid, expired or already used.", 403)
-        existing = store.q("SELECT credential_id FROM credentials WHERE invite_id=?", invite["id"])
+        existing = store.credentials_for(invite["account_id"])
         opts = generate_registration_options(
             rp_id=cfg.rp_id, rp_name=cfg.rp_name, user_id=invite["user_handle"],
             user_name=invite["name"], user_display_name=invite["name"],
@@ -287,8 +299,8 @@ def create_app(cfg: Config, store: Store) -> Starlette:
                 require_user_verification=True)
         except Exception as e:
             return err(f"Passkey check failed: {e}", 403)
-        invite = store.one("SELECT * FROM invites WHERE id=?", invite_id)
-        if invite is None or invite["revoked"] or invite["link_expires_at"] < time.time():
+        invite = store.invite(invite_id)
+        if invite is None:
             return err("This invite is no longer valid.", 403)
         try:
             code = store.add_credential(
@@ -298,17 +310,136 @@ def create_app(cfg: Config, store: Store) -> Starlette:
             return err(str(e), 403)
         except Exception:
             return err("This passkey is already registered.", 409)
-        if invite["preapproved"]:
-            # Issued with gatewayctl --preapprove: the lockout recovery path.
+        approved = not cfg.require_approval or bool(invite["preapproved"])
+        if approved:
             store.approve(result.credential_id)
-            store.audit("cli", "credential.approve", f"credential {result.credential_id.hex()[:12]}"
-                        f" of {invite['name']} (pre-approved invite {invite_id})",
-                        ip=client_ip(request, cfg.trusted_proxies),
-                        user_agent=request.headers.get("user-agent", ""))
+        store.audit(f"{invite['name']} (account {invite['account_id']})", "credential.enroll",
+                    f"credential {result.credential_id.hex()[:12]} of {invite['name']}",
+                    after={"invite": invite_id, "issued_by": invite["created_by"],
+                           "status": "approved" if approved else "pending",
+                           "label": str(body.get("label") or "").strip()[:60]},
+                    ip=client_ip(request, cfg.trusted_proxies),
+                    user_agent=request.headers.get("user-agent", ""))
+        if approved:
             return JSONResponse({"approved": True})
         return JSONResponse({"pairing_code": code})
 
+    # ---- self-service: a signed-in person's own passkeys -----------------
+
+    def session_token(request: Request) -> str | None:
+        return cookie_value(raw_cookies(request), cfg.cookie_name)
+
+    async def account(request: Request) -> Response:
+        ident = current_identity(request)
+        if ident is None:
+            return RedirectResponse(f"/?rd={quote(cfg.auth_origin + '/account', safe='')}", 302,
+                                    headers=headers)
+        acct = store.account(ident.account_id)
+        used, cap = store.slots(ident.account_id)
+        if not cfg.self_invites:
+            blocked = "Ask the admin for an invite to add a passkey."
+        elif used >= cap:
+            blocked = (f"You have used all {cap} of your passkey slots (open invites count). "
+                       "Cancel an invite, or ask the admin to remove an old passkey.")
+        else:
+            blocked = ""
+        return page(pages.account_page(
+            site, acct, ident, store.credentials_for(ident.account_id),
+            store.open_invites(ident.account_id), used, cap, blocked,
+            cfg.self_invite_ttl // 60, cfg.require_approval))
+
+    async def self_guard(request: Request):
+        """(identity, session token, JSON body) or an error response."""
+        if not same_origin(request, cfg.auth_origin):
+            return err("Cross-origin request refused", 403)
+        if not limiter.allow(client_ip(request, cfg.trusted_proxies)):
+            return err("Too many attempts. Wait a minute and try again.", 429)
+        token = session_token(request)
+        ident = store.identity(token, cfg.session_idle) if token else None
+        if ident is None:
+            return err("Your session has ended. Sign in again.", 401)
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+        return ident, token, body if isinstance(body, dict) else {}
+
+    async def self_options(request: Request) -> Response:
+        g = await self_guard(request)
+        if isinstance(g, Response):
+            return g
+        ident, token, _ = g
+        if not cfg.self_invites:
+            return err("Self-service invites are turned off here.", 403)
+        opts = generate_authentication_options(
+            rp_id=cfg.rp_id, user_verification=UserVerificationRequirement.REQUIRED,
+            allow_credentials=[PublicKeyCredentialDescriptor(id=ident.credential_id)])
+        key = store.put_challenge("self", opts.challenge, CHALLENGE_TTL, binding=sha256(token))
+        resp = Response(options_to_json(opts), media_type="application/json")
+        resp.set_cookie(SELF_COOKIE, key, max_age=CHALLENGE_TTL, path="/api/account",
+                        httponly=True, secure=cfg.secure_cookies, samesite="strict")
+        return resp
+
+    async def self_invite(request: Request) -> Response:
+        """Issue an invite for one more passkey on the caller's own account, after a
+        fresh user-verifying assertion from the passkey behind this session."""
+        g = await self_guard(request)
+        if isinstance(g, Response):
+            return g
+        ident, token, body = g
+        if not cfg.self_invites:
+            return err("Self-service invites are turned off here.", 403)
+        state = store.pop_challenge(request.cookies.get(SELF_COOKIE), "self", binding=sha256(token))
+        if state is None:
+            return err("Confirmation timed out. Try again.")
+        cred_json = body.get("credential") or {}
+        try:
+            raw_id = base64url_to_bytes(cred_json.get("rawId", ""))
+        except Exception:
+            return err("Malformed request")
+        if raw_id != ident.credential_id:
+            return err("Confirm with the passkey you signed in with.", 403)
+        cred = store.credential(raw_id)
+        try:
+            result = verify_authentication_response(
+                credential=cred_json, expected_challenge=state[0], expected_rp_id=cfg.rp_id,
+                expected_origin=cfg.auth_origin, credential_public_key=cred["public_key"],
+                credential_current_sign_count=cred["sign_count"], require_user_verification=True)
+        except Exception as e:
+            return err(f"Passkey check failed: {e}", 403)
+        store.record_login(raw_id, result.new_sign_count)
+        try:
+            invite_id, invite_token = store.create_invite(ident.account_id, cfg.self_invite_ttl, "self")
+        except ValueError as e:
+            return err(str(e), 403)
+        store.audit(f"{ident.name}/{ident.label or 'passkey'} (account {ident.account_id})",
+                    "invite.create", f"invite {invite_id} for account {ident.account_id}",
+                    after={"issued_by": "self", "ttl_seconds": cfg.self_invite_ttl},
+                    ip=client_ip(request, cfg.trusted_proxies),
+                    user_agent=request.headers.get("user-agent", ""))
+        return JSONResponse({"link": f"{cfg.auth_origin}/enroll#{invite_token}",
+                             "expires_at": time.time() + cfg.self_invite_ttl})
+
+    async def self_cancel(request: Request) -> Response:
+        g = await self_guard(request)
+        if isinstance(g, Response):
+            return g
+        ident, _, _ = g
+        inv = store.invite(request.path_params["id"])
+        if inv is None or inv["account_id"] != ident.account_id:
+            return err("No such invite.", 404)
+        if store.cancel_invite(inv["id"]):
+            store.audit(f"{ident.name}/{ident.label or 'passkey'} (account {ident.account_id})",
+                        "invite.cancel", f"invite {inv['id']} for account {ident.account_id}",
+                        ip=client_ip(request, cfg.trusted_proxies),
+                        user_agent=request.headers.get("user-agent", ""))
+        return JSONResponse({"ok": True})
+
     return Starlette(routes=[
+        Route("/account", account),
+        Route("/api/account/options", self_options, methods=["POST"]),
+        Route("/api/account/invite", self_invite, methods=["POST"]),
+        Route("/api/account/invites/{id:int}/cancel", self_cancel, methods=["POST"]),
         Route("/verify", verify),
         Route("/", index),
         Route("/enroll", enroll),

@@ -6,6 +6,7 @@ Every page is served under a strict CSP: styles and scripts come only from
 from __future__ import annotations
 
 import pathlib
+import time
 from html import escape
 
 from starlette.requests import Request
@@ -53,7 +54,8 @@ def page(title: str, body: str, *, narrow: bool = False, scripts: tuple[str, ...
 def login_page(site: str, signed_in_as: str | None) -> str:
     who = ""
     if signed_in_as:
-        who = (f"<p class=muted>Signed in as {escape(signed_in_as)}.</p>"
+        who = (f"<p class=muted>Signed in as {escape(signed_in_as)}. "
+               "<a href=/account>Your passkeys</a></p>"
                "<form method=post action=/logout><button>Sign out</button></form><br>")
     return page(f"Sign in · {site}", f"""
 <div class=card>
@@ -72,7 +74,7 @@ def enroll_page(site: str) -> str:
   <h1>Set up a passkey</h1>
   <div id=form>
     <p class=muted>Create a passkey for {escape(site)} on this device.
-      It stays inactive until the admin approves it.</p>
+      This link works once.</p>
     <label for=label>Device name (optional)</label>
     <input id=label maxlength=60 placeholder="e.g. Pixel 9, MacBook">
     <br><br><button id=go class=primary>Create passkey</button>
@@ -83,11 +85,51 @@ def enroll_page(site: str) -> str:
     <p class=muted>After approval, sign in at <a href="/">{escape(site)}</a>.</p>
   </div>
   <div id=ready hidden>
-    <p>Passkey created and already approved.</p>
+    <p>Passkey created. It is ready to use.</p>
     <p><a href="/">Sign in to {escape(site)}</a></p>
   </div>
   <div id=err class=err></div>
 </div>""", narrow=True, scripts=("webauthn.js", "enroll.js"))
+
+
+def _when(ts) -> str:
+    return time.strftime("%Y-%m-%d %H:%M", time.localtime(ts)) if ts else "never"
+
+
+def account_page(site: str, acct, ident, creds, invites, used: int, cap: int, blocked: str,
+                 ttl_minutes: int, require_approval: bool) -> str:
+    rows = []
+    for c in creds:
+        if c["status"] == "revoked":
+            continue
+        here = " <span class='pill ok'>this one</span>" if c["credential_id"] == ident.credential_id else ""
+        state = "" if c["status"] == "approved" else " <span class='pill pending'>waiting for approval</span>"
+        rows.append(f"<tr><td>{escape(c['label'] or 'passkey')}{here}{state}</td>"
+                    f"<td>{'synced' if c['backed_up'] else 'this device only'}</td>"
+                    f"<td>{_when(c['last_used_at'])}</td></tr>")
+    open_rows = "".join(
+        f"<tr><td>invite link</td><td>expires {_when(i['expires_at'])}</td>"
+        f"<td><button class='small danger' data-cancel={i['id']}>Cancel</button></td></tr>"
+        for i in invites)
+    approval = " The admin then approves it with the code it shows." if require_approval else ""
+    add = (f"<p class=muted>{escape(blocked)}</p>" if blocked else f"""
+<p class=muted>Adding a passkey makes a one-time link that works for {ttl_minutes} minutes.
+Open it on the new device (or send it to yourself) and create the passkey there.{approval}</p>
+<button id=add class=primary>Add a passkey</button>""")
+    return page(f"Your passkeys · {site}", f"""
+<div class=card>
+  <h1>Your passkeys</h1>
+  <p class=muted>Signed in as <strong>{escape(acct['name'])}</strong> · {used} of {cap} passkey slots used</p>
+  <table><tr><th>Passkey</th><th>Kind</th><th>Last sign-in</th></tr>{''.join(rows)}{open_rows}</table>
+  <div class=mt>{add}</div>
+  <div id=newinvite hidden>
+    <p>Open this link on the new device. It works once, for {ttl_minutes} minutes:</p>
+    <div class=link id=newlink></div><br>
+    <button class=small id=copy type=button>Copy</button>
+  </div>
+  <div id=err class=err></div>
+  <p class=mt><a href="/">Back</a></p>
+</div>""", narrow=True, scripts=("webauthn.js", "account.js"))
 
 
 def message_page(title: str, text: str, link: str | None = None, asset_base: str = "") -> str:

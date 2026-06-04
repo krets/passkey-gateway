@@ -10,7 +10,7 @@ import pytest
 from gateway import admin
 from gateway.admin import STALE_FACES, ago, sort_people, stale_badge, stale_face
 
-from .conftest import approved_session
+from .conftest import account_of, approved_session, enroll
 from .test_admin import Clock, csrf_of, entered, boss, app  # noqa: F401  (fixtures)
 
 DAY = 86400
@@ -67,7 +67,7 @@ def test_sorting():
 
 def row_of(html: str, name: str) -> str:
     within_row = r"(?:(?!</tr>).)*?"
-    m = re.search(r"<tr class=person id=invite-\d+[^>]*>" + within_row + "<strong>"
+    m = re.search(r"<tr class=person id=account-\d+[^>]*>" + within_row + "<strong>"
                   + re.escape(name) + "</strong>" + within_row + "</tr>", html, re.S)
     assert m, name
     return m.group(0)
@@ -79,8 +79,9 @@ def test_status_flags_on_dashboard(entered, store, cfg, monkeypatch):
     store.q("UPDATE credentials SET last_used_at=? WHERE credential_id=?",
             int(time.time()) - 75 * DAY, stale_cred)
     _, revoked_cred = approved_session(store, cfg, "Gone")
-    store.revoke_invite(store.q("SELECT id FROM invites WHERE name='Gone'")[0]["id"])
-    store.create_invite("Newbie", "grafana", 1, 7, None)
+    store.revoke_account(account_of(store, "Gone"))
+    store.create_invite(store.create_account("Newbie", "grafana", 1, None), 3600, "admin")
+    store.create_account("Lapsed", "grafana", 1, None)                 # its invite ran out
     _, lost_cred = approved_session(store, cfg, "Keyless")
     store.revoke(lost_cred)                                           # invite itself still active
 
@@ -92,6 +93,7 @@ def test_status_flags_on_dashboard(entered, store, cfg, monkeypatch):
     assert "pill revoked" in row_of(page, "Gone")
     assert "pill invited" in row_of(page, "Newbie")
     assert "passkeys revoked" in row_of(page, "Keyless") and "invited" not in row_of(page, "Keyless")
+    assert "invite expired" in row_of(page, "Lapsed")
     assert page.index("<strong>Newbie</strong>") < page.index("<strong>Normal</strong>") \
         < page.index("<strong>Gone</strong>")                       # default: status order
     assert "Delete person" in page                                  # revoked rows can be deleted
@@ -101,9 +103,7 @@ def test_status_flags_on_dashboard(entered, store, cfg, monkeypatch):
 
 
 def test_pending_shows_flag_and_banner(entered, store, cfg):
-    import secrets
-    invite_id, _ = store.create_invite("Waiter", "grafana", 2, 7, None)
-    store.add_credential(invite_id, secrets.token_bytes(16), b"pk", 0, "Waiter phone", "", False)
+    enroll(store, store.create_account("Waiter", "grafana", 2, None), "Waiter phone", approve=False)
     page = entered.get("/").text
     assert "pill pending" in row_of(page, "Waiter")
     assert "Waiting for approval" in page and "Waiter phone" in page
@@ -112,49 +112,50 @@ def test_pending_shows_flag_and_banner(entered, store, cfg):
 def test_delete_revoked_only(entered, store, cfg):
     csrf = csrf_of(entered)
     _, cred = approved_session(store, cfg, "Temp")
-    inv = store.q("SELECT id FROM invites WHERE name='Temp'")[0]["id"]
+    acct = account_of(store, "Temp")
 
     r = entered.post(f"/credentials/{cred.hex()}/delete", data={"csrf": csrf, "back": "/"})
     assert r.status_code == 400 and "Only revoked passkeys" in r.text
-    r = entered.post(f"/invites/{inv}/delete", data={"csrf": csrf, "back": "/"})
+    r = entered.post(f"/accounts/{acct}/delete", data={"csrf": csrf, "back": "/"})
     assert r.status_code == 400 and "revoke them first" in r.text
 
     store.revoke(cred)
-    assert store.invite(inv)["used_count"] == 1
     r = entered.post(f"/credentials/{cred.hex()}/delete",
-                     data={"csrf": csrf, "back": f"/#invite-{inv}"})
-    assert r.status_code == 303 and r.headers["location"] == f"/#invite-{inv}"
-    assert store.credential(cred) is None and store.invite(inv)["used_count"] == 0
+                     data={"csrf": csrf, "back": f"/#account-{acct}"})
+    assert r.status_code == 303 and r.headers["location"] == f"/#account-{acct}"
+    assert store.credential(cred) is None
 
     approved_session(store, cfg, "Temp2")
-    inv2 = store.q("SELECT id FROM invites WHERE name='Temp2'")[0]["id"]
-    store.revoke_invite(inv2)
-    assert entered.post(f"/invites/{inv2}/delete", data={"csrf": csrf, "back": "/"}).status_code == 303
-    assert store.invite(inv2) is None
-    assert store.q("SELECT COUNT(*) AS n FROM credentials WHERE invite_id=?", inv2)[0]["n"] == 0
+    acct2 = account_of(store, "Temp2")
+    store.create_invite(acct2, 3600, "admin")
+    store.revoke_account(acct2)
+    assert entered.post(f"/accounts/{acct2}/delete", data={"csrf": csrf, "back": "/"}).status_code == 303
+    assert store.account(acct2) is None
+    assert store.q("SELECT COUNT(*) AS n FROM credentials WHERE account_id=?", acct2)[0]["n"] == 0
+    assert store.q("SELECT COUNT(*) AS n FROM invites WHERE account_id=?", acct2)[0]["n"] == 0
     actions = {a["action"] for a in store.audit_log()}
-    assert {"credential.delete", "invite.delete"} <= actions
+    assert {"credential.delete", "account.delete"} <= actions
 
 
 def test_delete_needs_fresh_step_up(entered, store, cfg, monkeypatch):
-    _, cred = approved_session(store, cfg, "Old")
-    inv = store.q("SELECT id FROM invites WHERE name='Old'")[0]["id"]
-    store.revoke_invite(inv)
+    approved_session(store, cfg, "Old")
+    acct = account_of(store, "Old")
+    store.revoke_account(acct)
     Clock(monkeypatch).advance(301)
     csrf = csrf_of(entered)
-    r = entered.post(f"/invites/{inv}/delete", data={"csrf": csrf, "back": "/"})
-    assert r.status_code == 403 and store.invite(inv) is not None
+    r = entered.post(f"/accounts/{acct}/delete", data={"csrf": csrf, "back": "/"})
+    assert r.status_code == 403 and store.account(acct) is not None
 
 
 def test_back_target_is_validated(entered, store):
     csrf = csrf_of(entered)
-    inv = store.q("SELECT id FROM invites WHERE name='Boss'")[0]["id"]
-    for back, expected in (("/#invite-3", "/#invite-3"),
-                           ("/?sort=name&dir=desc#invite-3", "/?sort=name&dir=desc#invite-3"),
+    acct = account_of(store, "Boss")
+    for back, expected in (("/#account-3", "/#account-3"),
+                           ("/?sort=name&dir=desc#account-3", "/?sort=name&dir=desc#account-3"),
                            ("/audit", "/audit"), ("https://evil.example.org/", "/"),
                            ("//evil.example.org/", "/"), ("/#<script>", "/"), ("/invites", "/")):
-        r = entered.post(f"/invites/{inv}/devices",
-                         data={"csrf": csrf, "back": back, "max_devices": "3"})
+        r = entered.post(f"/accounts/{acct}/passkeys",
+                         data={"csrf": csrf, "back": back, "max_passkeys": "3"})
         assert r.status_code == 303 and r.headers["location"] == expected, back
 
 

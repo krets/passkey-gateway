@@ -45,7 +45,7 @@ def test_expiry_and_purge(store, monkeypatch):
 
 def test_ceremonies_survive_restart(cfg, store):
     """Options from one gateway process, verification by a fresh one on the same DB."""
-    _, token = store.create_invite("Alice", "grafana", 2, 1, None)
+    _, token = store.create_invite(store.create_account("Alice", "grafana", 2, None), 3600, "admin")
     dev = SoftAuthenticator(cfg.rp_id)
 
     first = TestClient(public.create_app(cfg, store), base_url=AUTH)
@@ -57,8 +57,7 @@ def test_ceremonies_survive_restart(cfg, store):
     second.cookies = first.cookies
     r = second.post("/api/enroll/verify", json={"credential": dev.register(opts.json(), AUTH)})
     assert r.status_code == 200, r.text
-    assert "pairing_code" in r.json()
-    store.approve(dev.cred_id)
+    assert r.json() == {"approved": True}
 
     opts = second.post("/api/login/options").json()
     third = TestClient(public.create_app(cfg, Store(cfg.db_path)), base_url=AUTH)

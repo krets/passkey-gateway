@@ -49,6 +49,10 @@ class Config:
     traefik_api_url: str = ""
     traefik_poll_seconds: int = 60
     public_entrypoints: list[str] = field(default_factory=lambda: ["websecure"])
+    require_approval: bool = False      # new passkeys wait for the admin and a pairing code
+    self_invites: bool = True           # signed-in people may invite another passkey of their own
+    self_invite_ttl: int = 15 * 60
+    default_max_passkeys: int = 2
 
     def __post_init__(self):
         self.rp_name = self.rp_name or self.rp_id
@@ -119,6 +123,10 @@ class Config:
             out.append("GATEWAY_SCHEME must be https (or http for local testing only)")
         if self.admin_lan_enabled and not self.admin_password:
             out.append("ADMIN_PASSWORD must be set while ADMIN_LAN_ENABLED is true")
+        if self.self_invite_ttl < 60 or self.self_invite_ttl > DAY:
+            out.append("GATEWAY_SELF_INVITE_MINUTES must be between 1 and 1440")
+        if self.default_max_passkeys < 1:
+            out.append("GATEWAY_DEFAULT_MAX_PASSKEYS must be at least 1")
         if self.admin_rate_limit_per_minute > self.rate_limit_per_minute:
             out.append("GATEWAY_ADMIN_RATE_LIMIT_PER_MINUTE must not exceed "
                        "GATEWAY_RATE_LIMIT_PER_MINUTE")
@@ -191,6 +199,10 @@ def from_env(env: dict[str, str] | None = None) -> Config:
         traefik_api_url=g("TRAEFIK_API_URL").rstrip("/"),
         traefik_poll_seconds=int(g("TRAEFIK_POLL_SECONDS", "60")),
         public_entrypoints=_list(g("TRAEFIK_PUBLIC_ENTRYPOINTS", "websecure")),
+        require_approval=_bool(env.get("GATEWAY_REQUIRE_APPROVAL"), False),
+        self_invites=_bool(env.get("GATEWAY_SELF_INVITES"), True),
+        self_invite_ttl=int(float(g("GATEWAY_SELF_INVITE_MINUTES", "15")) * 60),
+        default_max_passkeys=int(g("GATEWAY_DEFAULT_MAX_PASSKEYS", "2")),
     )
 
 

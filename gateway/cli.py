@@ -10,8 +10,8 @@ Lockout recovery: if no working passkey holds "*", run
 
     gatewayctl issue-invite --scope '*' --label recovery --preapprove
 
-and open the printed link on a device: the new passkey is approved on
-enrollment, without the pairing-code step.
+and open the printed link on a device. --preapprove only matters when
+GATEWAY_REQUIRE_APPROVAL is on: the new passkey then skips the pairing-code step.
 """
 
 from __future__ import annotations
@@ -55,25 +55,32 @@ def parser() -> argparse.ArgumentParser:
                                 epilog=__doc__.split("\n\n", 1)[1])
     sub = p.add_subparsers(dest="cmd", required=True)
 
-    s = sub.add_parser("issue-invite", help="create an invite and print its enrollment link")
-    s.add_argument("--scope", action="append", required=True, help="repeatable; '*' is all-access")
-    s.add_argument("--label", required=True, help="who the invite is for")
-    s.add_argument("--max-devices", type=int, default=1)
+    s = sub.add_parser("issue-invite",
+                       help="a single-use enrollment link: for a new person, or another passkey "
+                            "for an existing account")
+    who = s.add_mutually_exclusive_group(required=True)
+    who.add_argument("--label", help="create a new person with this name")
+    who.add_argument("--account", type=int, help="invite one more passkey for this account")
+    s.add_argument("--scope", action="append", help="new person only; repeatable; '*' is all-access")
+    s.add_argument("--max-passkeys", type=int, default=None,
+                   help="new person only: passkeys they may hold (default GATEWAY_DEFAULT_MAX_PASSKEYS)")
     s.add_argument("--expires", type=duration, default=duration("1d"),
                    help="how long the link stays usable (default 1d)")
     s.add_argument("--access", type=duration, default=None,
-                   help="access period after first approval (default: indefinite)")
+                   help="new person only: access period after first approval (default: indefinite)")
     s.add_argument("--preapprove", action="store_true",
-                   help="approve passkeys on enrollment, skipping the pairing code (lockout recovery)")
+                   help="skip pairing approval even when GATEWAY_REQUIRE_APPROVAL is on (lockout recovery)")
 
-    sub.add_parser("list-invites", help="list invites")
-    s = sub.add_parser("show-invite", help="an invite with its passkeys and sessions")
+    sub.add_parser("list-accounts", help="list people")
+    s = sub.add_parser("show-account", help="a person with their passkeys, invites and sessions")
     s.add_argument("id", type=int)
-    s = sub.add_parser("revoke-invite", help="revoke an invite, its passkeys and sessions")
+    s = sub.add_parser("revoke-account", help="revoke a person, their passkeys, invites and sessions")
+    s.add_argument("id", type=int)
+    s = sub.add_parser("cancel-invite", help="cancel an unused invite link")
     s.add_argument("id", type=int)
     s = sub.add_parser("revoke-sessions", help="sign devices out")
     g = s.add_mutually_exclusive_group(required=True)
-    g.add_argument("--invite", type=int)
+    g.add_argument("--account", type=int)
     g.add_argument("--all", action="store_true")
 
     s = sub.add_parser("scopes", help="host patterns per scope")
@@ -116,63 +123,85 @@ def main(argv: list[str] | None = None, env: dict[str, str] | None = None) -> in
 
     try:
         if args.cmd == "issue-invite":
-            scopes = normalize_scopes(" ".join(args.scope))
-            if args.max_devices < 1:
-                return fail("--max-devices must be at least 1")
-            access_days = None if args.access is None else args.access / 86400
-            invite_id, token = store.create_invite(args.label, scopes, args.max_devices,
-                                                   args.expires / 86400, access_days, args.preapprove)
-            audit("invite.create", f"invite {invite_id}", after={
-                "name": args.label, "scopes": scopes, "max_devices": args.max_devices,
-                "link_seconds": args.expires, "access_days": access_days,
-                "preapproved": args.preapprove})
+            if args.account is not None:
+                if args.scope or args.max_passkeys or args.access:
+                    return fail("--scope, --max-passkeys and --access are for a new person (--label)")
+                acct = store.account(args.account)
+                if acct is None:
+                    return fail(f"no account {args.account}")
+            else:
+                if not args.scope:
+                    return fail("a new person needs at least one --scope")
+                scopes = normalize_scopes(" ".join(args.scope))
+                cap = cfg.default_max_passkeys if args.max_passkeys is None else args.max_passkeys
+                access_days = None if args.access is None else args.access / 86400
+                account_id = store.create_account(args.label, scopes, cap, access_days)
+                audit("account.create", f"account {account_id} ({args.label})", after={
+                    "name": args.label, "scopes": scopes, "max_passkeys": cap,
+                    "access_days": access_days})
+                acct = store.account(account_id)
+            invite_id, token = store.create_invite(acct["id"], args.expires, "cli", args.preapprove)
+            audit("invite.create", f"invite {invite_id} for account {acct['id']}", after={
+                "issued_by": "cli", "ttl_seconds": args.expires, "preapproved": args.preapprove})
             print(f"{cfg.auth_origin}/enroll#{token}", file=out)
-            print(f"invite {invite_id}: {args.label} [{scopes}], link valid {fmt(now() + args.expires)}"
-                  + (", passkeys approved on enrollment" if args.preapprove else ""), file=sys.stderr)
+            print(f"invite {invite_id} for account {acct['id']} ({acct['name']}) [{acct['scopes']}],"
+                  f" one passkey, valid until {fmt(now() + args.expires)}"
+                  + (", pre-approved" if args.preapprove else ""), file=sys.stderr)
 
-        elif args.cmd == "list-invites":
-            rows = [[i["id"], i["name"], i["scopes"], f"{i['used_count']}/{i['max_devices']}",
-                     "revoked" if i["revoked"] else "active",
-                     fmt(i["link_expires_at"]), "yes" if i["preapproved"] else ""]
-                    for i in store.q("SELECT * FROM invites ORDER BY id")]
-            print(table(rows, ["ID", "NAME", "SCOPES", "DEVICES", "STATE", "LINK UNTIL",
-                               "PREAPPROVED"]), file=out)
+        elif args.cmd == "list-accounts":
+            rows = []
+            for a in store.q("SELECT * FROM accounts ORDER BY id"):
+                active = sum(c["status"] != "revoked" for c in store.credentials_for(a["id"]))
+                rows.append([a["id"], a["name"], a["scopes"], f"{active}/{a['max_passkeys']}",
+                             len(store.open_invites(a["id"])), "revoked" if a["revoked"] else "active"])
+            print(table(rows, ["ID", "NAME", "SCOPES", "PASSKEYS", "OPEN INVITES", "STATE"]), file=out)
 
-        elif args.cmd == "show-invite":
-            inv = store.invite(args.id)
-            if inv is None:
-                return fail(f"no invite {args.id}")
-            print(f"invite {inv['id']}: {inv['name']}\n  scopes: {inv['scopes']}\n"
-                  f"  state: {'revoked' if inv['revoked'] else 'active'}"
-                  f"{' (pre-approved)' if inv['preapproved'] else ''}\n"
-                  f"  devices: {inv['used_count']}/{inv['max_devices']}\n"
-                  f"  link until: {fmt(inv['link_expires_at'])}\n"
-                  f"  access: {'indefinite' if inv['access_days'] is None else fmt(inv['access_expires_at']) if inv['access_expires_at'] else str(inv['access_days']) + ' days after approval'}",
-                  file=out)
-            creds = store.q("SELECT * FROM credentials WHERE invite_id=? ORDER BY created_at", inv["id"])
+        elif args.cmd == "show-account":
+            a = store.account(args.id)
+            if a is None:
+                return fail(f"no account {args.id}")
+            used, cap = store.slots(a["id"])
+            access = ("indefinite" if a["access_days"] is None else fmt(a["access_expires_at"])
+                      if a["access_expires_at"] else f"{a['access_days']:g} days after approval")
+            print(f"account {a['id']}: {a['name']}\n  scopes: {a['scopes']}\n"
+                  f"  state: {'revoked' if a['revoked'] else 'active'}\n"
+                  f"  passkey slots: {used}/{cap} (open invites count)\n  access: {access}", file=out)
             rows = [[c["credential_id"].hex()[:16], c["label"] or "-", c["status"],
                      fmt(c["created_at"]), fmt(c["last_used_at"]),
-                     len(store.sessions_for(c["credential_id"]))] for c in creds]
-            print("\n" + table(rows, ["CREDENTIAL", "DEVICE", "STATUS", "CREATED", "LAST LOGIN",
+                     len(store.sessions_for(c["credential_id"]))] for c in store.credentials_for(a["id"])]
+            print("\n" + table(rows, ["CREDENTIAL", "PASSKEY", "STATUS", "CREATED", "LAST LOGIN",
                                       "SESSIONS"]), file=out)
+            invites = store.q("SELECT * FROM invites WHERE account_id=? ORDER BY id", a["id"])
+            rows = [[i["id"], i["created_by"], fmt(i["created_at"]), fmt(i["expires_at"]),
+                     "used " + fmt(i["used_at"]) if i["used_at"] else "cancelled" if i["cancelled"]
+                     else "expired" if i["expires_at"] <= now() else "open"] for i in invites]
+            print("\n" + table(rows, ["INVITE", "BY", "CREATED", "EXPIRES", "STATE"]), file=out)
 
-        elif args.cmd == "revoke-invite":
+        elif args.cmd == "revoke-account":
+            a = store.account(args.id)
+            if a is None:
+                return fail(f"no account {args.id}")
+            store.revoke_account(a["id"])
+            audit("account.revoke", f"account {a['id']} ({a['name']})")
+            print(f"revoked account {a['id']} ({a['name']})", file=out)
+
+        elif args.cmd == "cancel-invite":
             inv = store.invite(args.id)
-            if inv is None:
-                return fail(f"no invite {args.id}")
-            store.revoke_invite(inv["id"])
-            audit("invite.revoke", f"invite {inv['id']} ({inv['name']})")
-            print(f"revoked invite {inv['id']} ({inv['name']})", file=out)
+            if inv is None or not store.cancel_invite(inv["id"]):
+                return fail(f"invite {args.id} is not open")
+            audit("invite.cancel", f"invite {inv['id']} for account {inv['account_id']}")
+            print(f"cancelled invite {inv['id']}", file=out)
 
         elif args.cmd == "revoke-sessions":
             if args.all:
                 n = store.revoke_sessions(everything=True)
                 audit("sessions.revoke", "all", after={"revoked": n})
             else:
-                if store.invite(args.invite) is None:
-                    return fail(f"no invite {args.invite}")
-                n = store.revoke_sessions(invite_id=args.invite)
-                audit("sessions.revoke", f"invite {args.invite}", after={"revoked": n})
+                a = store.account(args.account)
+                if a is None:
+                    return fail(f"no account {args.account}")
+                n = store.revoke_sessions(account_id=a["id"])
+                audit("sessions.revoke", f"account {a['id']} ({a['name']})", after={"revoked": n})
             print(f"revoked {n} session(s)", file=out)
 
         elif args.cmd == "scopes":

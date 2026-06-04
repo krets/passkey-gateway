@@ -73,7 +73,7 @@ def admin(browser) -> Page:
 def invite(admin: Page, name: str, scopes: str, **fields) -> str:
     admin.goto(ADMIN)
     admin.get_by_text("New invite", exact=True).click()
-    form = admin.locator("form[action='/invites']")
+    form = admin.locator("form[action='/accounts']")
     form.locator("input[name=name]").fill(name)
     form.locator("input[name=scopes]").fill(scopes)
     for k, v in fields.items():
@@ -84,18 +84,12 @@ def invite(admin: Page, name: str, scopes: str, **fields) -> str:
     return admin.locator("#newlink").inner_text()
 
 
-def enroll(page: Page, link: str, label: str) -> str:
+def enroll(page: Page, link: str, label: str) -> None:
+    """Redeem an invite link. Approval is off by default, so the passkey is ready at once."""
     page.goto(link)
     page.fill("#label", label)
     page.click("#go")
-    expect(page.locator("#pcode")).to_be_visible()
-    return page.locator("#pcode").inner_text()
-
-
-def approve(admin: Page, code: str) -> None:
-    admin.goto(ADMIN)
-    row = admin.locator(".attention tr", has_text=code)
-    row.get_by_role("button", name="Approve").click()
+    expect(page.locator("#ready")).to_be_visible()
 
 
 def person_detail(admin: Page, name: str):
@@ -117,16 +111,9 @@ def sign_in(page: Page, url: str) -> None:
 
 def test_full_lifecycle(browser, admin):
     name = f"Alice-{id(browser) % 10000}"
-    link = invite(admin, name, "grafana", max_devices=2)
+    link = invite(admin, name, "grafana", max_passkeys=2)
     phone = device(browser)
-    code = enroll(phone, link, "Alice phone")
-
-    # Pending passkeys don't log in, and the page shows the pairing code.
-    sign_in(phone, "https://grafana.pk.test/")
-    expect(phone.locator("#pcode")).to_have_text(code)
-    expect(phone.locator("#err")).to_contain_text("not been approved")
-
-    approve(admin, code)
+    enroll(phone, link, "Alice phone")
 
     # Login returns the user to where they started, with identity headers upstream.
     sign_in(phone, "https://grafana.pk.test/dash?panel=3")
@@ -140,6 +127,20 @@ def test_full_lifecycle(browser, admin):
     # Public host passes without a session check.
     assert phone.goto("https://www.pk.test/").status == 200
 
+    # Self-service: from the phone, invite a laptop (a fresh passkey confirmation first).
+    phone.goto("https://auth.pk.test/account")
+    expect(phone.locator("body")).to_contain_text("1 of 2 passkey slots used")
+    phone.click("#add")
+    expect(phone.locator("#newinvite")).to_be_visible()
+    laptop_link = phone.locator("#newlink").inner_text()
+    laptop = device(browser)
+    enroll(laptop, laptop_link, "Alice laptop")
+    sign_in(laptop, "https://grafana.pk.test/")
+    expect(laptop).to_have_url("https://grafana.pk.test/")
+    phone.goto("https://auth.pk.test/account")
+    expect(phone.locator("body")).to_contain_text("2 of 2 passkey slots used")
+    expect(phone.locator("#add")).to_have_count(0)
+
     # Storage purge: one passkey tap restores access.
     phone.context.clear_cookies()
     sign_in(phone, "https://grafana.pk.test/")
@@ -147,16 +148,18 @@ def test_full_lifecycle(browser, admin):
 
     # Scope change applies to the live session.
     detail = person_detail(admin, name)
+    expect(detail).to_contain_text("Alice laptop")
     detail.locator("input[name=scopes]").fill("grafana n8n")
     detail.get_by_role("button", name="Set scopes").click()
-    # Back on the dashboard, the same person's row is reopened (#invite-N).
-    expect(admin).to_have_url(re.compile(r"/#invite-\d+$"))
+    # Back on the dashboard, the same person's row is reopened (#account-N).
+    expect(admin).to_have_url(re.compile(r"/#account-\d+$"))
     expect(detail).to_be_visible()
     expect(detail).to_contain_text("scopes grafana n8n")
     assert phone.goto("https://n8n.pk.test/").status == 200
 
     # Revocation is immediate: the session dies and login is refused.
-    person_detail(admin, name).get_by_role("button", name="Revoke passkey").click()
+    phone_row = person_detail(admin, name).locator("tr", has_text="Alice phone")
+    phone_row.get_by_role("button", name="Revoke passkey").click()
     sign_in(phone, "https://grafana.pk.test/")
     expect(phone.locator("#err")).to_contain_text("no longer has access")
 
@@ -164,7 +167,7 @@ def test_full_lifecycle(browser, admin):
 def test_open_redirect_blocked(browser, admin):
     link = invite(admin, "Bob", "grafana")
     page = device(browser)
-    approve(admin, enroll(page, link, "Bob laptop"))
+    enroll(page, link, "Bob laptop")
     page.goto("https://auth.pk.test/?rd=https://evil.example/")
     page.click("#go")
     expect(page).to_have_url("https://auth.pk.test/")
@@ -173,14 +176,14 @@ def test_open_redirect_blocked(browser, admin):
 def test_access_period_expires(browser, admin):
     link = invite(admin, "Carol", "grafana", access_days=0.00002)  # ~2 seconds
     page = device(browser)
-    approve(admin, enroll(page, link, "Carol tablet"))
+    enroll(page, link, "Carol tablet")
     page.wait_for_timeout(2500)
     sign_in(page, "https://grafana.pk.test/")
     expect(page.locator("#err")).to_contain_text("no longer has access")
 
 
-def test_device_cap(browser, admin):
-    link = invite(admin, "Dave", "grafana", max_devices=1)
+def test_invite_links_are_single_use(browser, admin):
+    link = invite(admin, "Dave", "grafana", max_passkeys=3)
     enroll(device(browser), link, "Dave one")
     second = device(browser)
     second.goto(link)
@@ -191,7 +194,7 @@ def test_device_cap(browser, admin):
 def test_backends_never_see_gateway_cookies_or_spoofed_identity(browser, admin):
     link = invite(admin, "Erin", "grafana")
     page = device(browser)
-    approve(admin, enroll(page, link, "Erin laptop"))
+    enroll(page, link, "Erin laptop")
     sign_in(page, "https://grafana.pk.test/")
     expect(page).to_have_url("https://grafana.pk.test/")
     assert any(c["name"] == "pkg_session" for c in page.context.cookies())
@@ -232,7 +235,7 @@ def restart_gateway(page: Page) -> None:
 def test_login_survives_gateway_restart(browser, admin):
     link = invite(admin, "Gina", "grafana")
     page = device(browser)
-    approve(admin, enroll(page, link, "Gina phone"))
+    enroll(page, link, "Gina phone")
     page.goto("https://auth.pk.test/")
     page.evaluate("async () => { window.pendingOpts = await post('/api/login/options'); }")
 
@@ -251,7 +254,7 @@ def test_admin_over_443_with_passkey_step_up(browser, admin):
     root = f"Root-{int(time.time())}"
     link = invite(admin, root, "*")
     page = device(browser)
-    approve(admin, enroll(page, link, "Root laptop"))
+    enroll(page, link, "Root laptop")
 
     # No session: the admin host sends you to the passkey login and back.
     page.goto("https://admin.pk.test/audit")
@@ -291,7 +294,7 @@ def test_admin_over_443_with_passkey_step_up(browser, admin):
 def test_admin_host_refuses_non_admin_sessions(browser, admin):
     link = invite(admin, "Hal", "grafana")
     page = device(browser)
-    approve(admin, enroll(page, link, "Hal phone"))
+    enroll(page, link, "Hal phone")
     sign_in(page, "https://admin.pk.test/")
     expect(page).to_have_url("https://admin.pk.test/")
     expect(page.get_by_role("heading", name="No admin access")).to_be_visible()
@@ -302,10 +305,10 @@ def gatewayctl(*args: str) -> subprocess.CompletedProcess:
                           capture_output=True, text=True)
 
 
-def test_cli_preapproved_recovery_invite(browser):
+def test_cli_recovery_invite(browser):
     """Lockout recovery: no admin UI needed, the passkey works straight after enrollment."""
     label = f"recovery-{int(time.time())}"
-    r = gatewayctl("issue-invite", "--scope", "*", "--label", label, "--preapprove")
+    r = gatewayctl("issue-invite", "--scope", "*", "--label", label)
     assert r.returncode == 0, r.stderr
     link = r.stdout.strip()
     assert link.startswith("https://auth.pk.test/enroll#")
