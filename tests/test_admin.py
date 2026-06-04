@@ -12,6 +12,7 @@ import pytest
 from starlette.testclient import TestClient
 
 from gateway import admin, public
+from gateway.admin import LAN_TTL
 
 from .softauthn import SoftAuthenticator
 
@@ -383,3 +384,22 @@ def test_lan_admin(cfg, store):
     again = TestClient(admin.create_app(cfg, store, "lan"), base_url="http://192.0.2.10:8081")
     again.cookies = lan.cookies
     assert "Dashboard" in again.get("/").text
+
+
+def test_hourly_purge_covers_every_kind_of_record(entered, store, cfg, monkeypatch):
+    store.put_challenge("login", b"c", 300)
+    lan_token, _ = store.create_admin_session("lan", LAN_TTL)
+    count = lambda t: store.q(f"SELECT COUNT(*) AS n FROM {t}")[0]["n"]  # noqa: E731
+    assert count("admin_sessions") == 2 and count("challenges") >= 1
+
+    clock = Clock(monkeypatch)
+    clock.advance(16 * 60)                    # web admin idle, challenge expired
+    store.purge_expired(cfg.session_idle, cfg.admin_idle)
+    assert count("challenges") == 0
+    assert [r["kind"] for r in store.q("SELECT kind FROM admin_sessions")] == ["lan"]
+    assert count("sessions") >= 1             # normal sessions idle for days, not minutes
+
+    clock.advance(LAN_TTL)
+    clock.advance(cfg.session_idle)
+    store.purge_expired(cfg.session_idle, cfg.admin_idle)
+    assert count("admin_sessions") == 0 and count("sessions") == 0
