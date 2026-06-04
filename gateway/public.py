@@ -71,6 +71,37 @@ def header_safe(value: str) -> str:
     return "".join(c for c in value if 32 <= ord(c) < 127)
 
 
+def raw_cookies(request: Request) -> str:
+    """Every Cookie header on the request, joined. Clients may send more than one,
+    and Starlette's request.cookies only reads the first."""
+    return "; ".join(v for v in request.headers.getlist("cookie") if v.strip())
+
+
+def cookie_value(raw: str, name: str) -> str | None:
+    for part in raw.split(";"):
+        k, sep, v = part.strip().partition("=")
+        if sep and k.strip() == name:
+            return v.strip().strip('"')
+    return None
+
+
+def strip_cookies(raw: str, names: tuple[str, ...]) -> str:
+    """The Cookie header minus the named cookies, other pairs kept byte-for-byte."""
+    kept = [p.strip() for p in raw.split(";")
+            if p.strip() and p.split("=", 1)[0].strip() not in names]
+    return "; ".join(kept)
+
+
+def upstream_headers(raw_cookie: str, identity_headers: dict[str, str] | None = None) -> dict:
+    """forwardAuth allow response. Traefik deletes every header listed in
+    authResponseHeaders from the upstream request and copies ours in their place,
+    so an omitted header is removed (an empty one would be sent as empty)."""
+    headers = dict(identity_headers or {})
+    if raw_cookie:
+        headers["Cookie"] = raw_cookie
+    return headers
+
+
 def create_app(cfg: Config, store: Store) -> Starlette:
     challenges = Challenges()
     limiter = RateLimit(per_minute=cfg.rate_limit_per_minute)
@@ -94,7 +125,7 @@ def create_app(cfg: Config, store: Store) -> Starlette:
         return resp
 
     def current_identity(request: Request):
-        token = request.cookies.get(cfg.cookie_name)
+        token = cookie_value(raw_cookies(request), cfg.cookie_name)
         return store.identity(token, cfg.session_idle) if token else None
 
     # ---- forwardAuth ---------------------------------------------------
@@ -105,8 +136,13 @@ def create_app(cfg: Config, store: Store) -> Starlette:
         host = fwd_host.split(":")[0].lower()
         if not host:
             return PlainTextResponse("Forbidden", 403)
+        raw = raw_cookies(request)
+        if host in (cfg.auth_host, cfg.admin_host):
+            # The gateway's own hosts read its cookies themselves.
+            return Response(status_code=200, headers=upstream_headers(raw))
+        stripped = strip_cookies(raw, cfg.gateway_cookies)
         if cfg.is_public(host):
-            return Response(status_code=200)
+            return Response(status_code=200, headers=upstream_headers(stripped))
 
         ident = current_identity(request)
         if ident is None:
@@ -122,11 +158,10 @@ def create_app(cfg: Config, store: Store) -> Starlette:
                 "No access", f"{ident.name} is not allowed to use {host}.",
                 f"{cfg.auth_origin}/?rd={quote('https://' + fwd_host + '/', safe='')}"), 403)
 
-        return Response(status_code=200, headers={
-            "X-Auth-User": header_safe(ident.name),
-            "X-Auth-Credential": header_safe(ident.label),
-            "X-Auth-Scopes": " ".join(sorted(ident.scopes)),
-        })
+        return Response(status_code=200, headers=upstream_headers(stripped, {
+            "X-Gateway-User": header_safe(ident.name),
+            "X-Gateway-Scopes": " ".join(sorted(ident.scopes)),
+        }))
 
     # ---- pages ---------------------------------------------------------
 
@@ -141,7 +176,7 @@ def create_app(cfg: Config, store: Store) -> Starlette:
         return HTMLResponse(pages.enroll_page(site))
 
     async def logout(request: Request) -> Response:
-        token = request.cookies.get(cfg.cookie_name)
+        token = cookie_value(raw_cookies(request), cfg.cookie_name)
         if token:
             store.delete_session(token)
         resp = RedirectResponse("/", 303)

@@ -113,8 +113,8 @@ def test_full_lifecycle(browser, admin):
     # Login returns the user to where they started, with identity headers upstream.
     sign_in(phone, "https://grafana.pk.test/dash?panel=3")
     expect(phone).to_have_url("https://grafana.pk.test/dash?panel=3")
-    expect(phone.locator("body")).to_contain_text(f"X-Auth-User: {name}")
-    expect(phone.locator("body")).to_contain_text("X-Auth-Scopes: grafana")
+    expect(phone.locator("body")).to_contain_text(f"X-Gateway-User: {name}")
+    expect(phone.locator("body")).to_contain_text("X-Gateway-Scopes: grafana")
 
     # Out-of-scope and unmapped (admin-only) hosts are refused.
     assert phone.goto("https://n8n.pk.test/").status == 403
@@ -166,3 +166,33 @@ def test_device_cap(browser, admin):
     second.goto(link)
     second.click("#go")
     expect(second.locator("#err")).to_contain_text("invalid, expired or already used")
+
+
+def test_backends_never_see_gateway_cookies_or_spoofed_identity(browser, admin):
+    link = invite(admin, "Erin", "grafana")
+    page = device(browser)
+    approve(admin, enroll(page, link, "Erin laptop"))
+    sign_in(page, "https://grafana.pk.test/")
+    expect(page).to_have_url("https://grafana.pk.test/")
+    assert any(c["name"] == "pkg_session" for c in page.context.cookies())
+
+    page.context.add_cookies([
+        {"name": "keep", "value": "1", "domain": ".pk.test", "path": "/"},
+        {"name": "pkg_admin", "value": "forged", "domain": ".pk.test", "path": "/"},
+    ])
+    page.set_extra_http_headers({"X-Gateway-User": "spoofed", "X-Gateway-Scopes": "*"})
+
+    # Gated host: whoami echoes the request it received from Traefik.
+    page.goto("https://grafana.pk.test/")
+    body = page.locator("body").inner_text()
+    assert "keep=1" in body
+    assert "pkg_session" not in body and "pkg_admin" not in body
+    assert "X-Gateway-User: Erin" in body and "X-Gateway-Scopes: grafana" in body
+    assert "spoofed" not in body and "X-Gateway-Scopes: *" not in body
+
+    # Public host: same stripping, and no identity headers at all.
+    page.goto("https://www.pk.test/")
+    body = page.locator("body").inner_text()
+    assert "keep=1" in body
+    assert "pkg_session" not in body and "pkg_admin" not in body
+    assert "X-Gateway-" not in body

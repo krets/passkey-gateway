@@ -40,7 +40,7 @@ services:
       - traefik.http.routers.auth.entrypoints=websecure
       - traefik.http.services.auth.loadbalancer.server.port=8080
       - traefik.http.middlewares.passkey-auth.forwardauth.address=http://gateway:8080/verify
-      - traefik.http.middlewares.passkey-auth.forwardauth.authResponseHeaders=X-Auth-User,X-Auth-Credential,X-Auth-Scopes
+      - traefik.http.middlewares.passkey-auth.forwardauth.authResponseHeaders=Cookie,X-Gateway-User,X-Gateway-Scopes
     networks: [pkdev]
 
   grafana:
