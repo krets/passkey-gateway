@@ -24,6 +24,7 @@ CREATE TABLE IF NOT EXISTS invites (
     access_days       REAL,             -- NULL = indefinite
     access_expires_at INTEGER,          -- set on first approval
     revoked           INTEGER NOT NULL DEFAULT 0,
+    preapproved       INTEGER NOT NULL DEFAULT 0,  -- enrolled passkeys skip pairing approval
     created_at        INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS credentials (
@@ -48,6 +49,33 @@ CREATE TABLE IF NOT EXISTS sessions (
     expires_at    INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS sessions_cred ON sessions(credential_id);
+-- Admin sessions. "web": the admin host over 443, entered with a fresh
+-- user-verifying passkey assertion, bound to the parent session and credential
+-- (and deleted with either). "lan": the break-glass password listener.
+CREATE TABLE IF NOT EXISTS admin_sessions (
+    id_hash       TEXT PRIMARY KEY,
+    kind          TEXT NOT NULL CHECK (kind IN ('web', 'lan')),
+    parent_hash   TEXT REFERENCES sessions(id_hash) ON DELETE CASCADE,
+    credential_id BLOB REFERENCES credentials(credential_id) ON DELETE CASCADE,
+    csrf          TEXT NOT NULL,
+    created_at    INTEGER NOT NULL,
+    last_seen_at  INTEGER NOT NULL,
+    expires_at    INTEGER NOT NULL,
+    stepup_at     INTEGER NOT NULL    -- last user-verifying assertion
+);
+CREATE INDEX IF NOT EXISTS admin_sessions_parent ON admin_sessions(parent_hash);
+CREATE TABLE IF NOT EXISTS audit (
+    id         INTEGER PRIMARY KEY,
+    at         INTEGER NOT NULL,
+    actor      TEXT NOT NULL,         -- invite/credential, "lan" or "cli"
+    action     TEXT NOT NULL,
+    target     TEXT,
+    before     TEXT,                  -- JSON
+    after      TEXT,                  -- JSON
+    ip         TEXT,
+    user_agent TEXT
+);
+CREATE INDEX IF NOT EXISTS audit_at ON audit(at);
 -- In-flight WebAuthn ceremonies. Single use: deleted when consumed.
 CREATE TABLE IF NOT EXISTS challenges (
     id_hash    TEXT PRIMARY KEY,
@@ -108,6 +136,7 @@ class Identity:
     label: str
     credential_id: bytes
     scopes: set[str]
+    invite_id: int = 0
 
 
 class Store:
@@ -117,8 +146,15 @@ class Store:
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.execute("PRAGMA foreign_keys=ON")
         self.db.executescript(SCHEMA)
+        self._migrate()
         self.lock = threading.Lock()
         self.policy_local_rev = 0
+
+    def _migrate(self) -> None:
+        """Columns added after v1 (CREATE TABLE IF NOT EXISTS leaves old tables as they were)."""
+        cols = {r[1] for r in self.db.execute("PRAGMA table_info(invites)")}
+        if "preapproved" not in cols:
+            self.db.execute("ALTER TABLE invites ADD COLUMN preapproved INTEGER NOT NULL DEFAULT 0")
 
     def q(self, sql: str, *args) -> list[sqlite3.Row]:
         with self.lock:
@@ -158,6 +194,14 @@ class Store:
     def set_scopes(self, invite_id: int, scopes: str) -> None:
         self.q("UPDATE invites SET scopes=? WHERE id=?", normalize_scopes(scopes), invite_id)
 
+    def set_max_devices(self, invite_id: int, n: int) -> None:
+        if n < 1:
+            raise ValueError("Max devices must be at least 1.")
+        self.q("UPDATE invites SET max_devices=? WHERE id=?", n, invite_id)
+
+    def invite(self, invite_id: int) -> sqlite3.Row | None:
+        return self.one("SELECT * FROM invites WHERE id=?", invite_id)
+
     def set_access(self, invite_id: int, days: float | None) -> None:
         """Reset access to `days` from now, or indefinite."""
         expires = None if days is None else now() + int(days * 86400)
@@ -169,6 +213,8 @@ class Store:
             self.db.execute("UPDATE invites SET revoked=1 WHERE id=?", (invite_id,))
             self.db.execute("UPDATE credentials SET status='revoked' WHERE invite_id=?", (invite_id,))
             self.db.execute("DELETE FROM sessions WHERE credential_id IN"
+                            " (SELECT credential_id FROM credentials WHERE invite_id=?)", (invite_id,))
+            self.db.execute("DELETE FROM admin_sessions WHERE credential_id IN"
                             " (SELECT credential_id FROM credentials WHERE invite_id=?)", (invite_id,))
 
     # ---- credentials ---------------------------------------------------
@@ -219,6 +265,7 @@ class Store:
             self.db.execute("UPDATE credentials SET status='revoked' WHERE credential_id=?",
                             (credential_id,))
             self.db.execute("DELETE FROM sessions WHERE credential_id=?", (credential_id,))
+            self.db.execute("DELETE FROM admin_sessions WHERE credential_id=?", (credential_id,))
 
     def delete_credential(self, credential_id: bytes) -> None:
         """Reject a pending credential and give its device slot back to the invite."""
@@ -247,10 +294,92 @@ class Store:
     def delete_session(self, token: str) -> None:
         self.q("DELETE FROM sessions WHERE id_hash=?", sha256(token))
 
+    def revoke_sessions(self, *, invite_id: int | None = None, credential_id: bytes | None = None,
+                        everything: bool = False) -> int:
+        """Delete sessions (and, by cascade, admin sessions bound to them)."""
+        if everything:
+            n = self.q("DELETE FROM sessions RETURNING id_hash")
+        elif credential_id is not None:
+            n = self.q("DELETE FROM sessions WHERE credential_id=? RETURNING id_hash", credential_id)
+        elif invite_id is not None:
+            n = self.q("DELETE FROM sessions WHERE credential_id IN (SELECT credential_id FROM"
+                       " credentials WHERE invite_id=?) RETURNING id_hash", invite_id)
+        else:
+            raise ValueError("say which sessions to revoke")
+        return len(n)
+
+    def sessions_for(self, credential_id: bytes) -> list[sqlite3.Row]:
+        return self.q("SELECT created_at, last_seen_at, expires_at FROM sessions"
+                      " WHERE credential_id=? AND expires_at > ? ORDER BY last_seen_at DESC",
+                      credential_id, now())
+
+    # ---- admin sessions --------------------------------------------------
+
+    def create_admin_session(self, kind: str, max_age: int, parent_token: str | None = None,
+                             credential_id: bytes | None = None) -> tuple[str, str]:
+        """Returns (cookie token, CSRF token)."""
+        token, csrf = secrets.token_urlsafe(32), secrets.token_urlsafe(24)
+        t = now()
+        self.q("INSERT INTO admin_sessions VALUES (?,?,?,?,?,?,?,?,?)",
+               sha256(token), kind, sha256(parent_token) if parent_token else None,
+               credential_id, csrf, t, t, t + max_age, t)
+        return token, csrf
+
+    def admin_session(self, token: str | None, kind: str, idle: int,
+                      parent_token: str | None = None,
+                      credential_id: bytes | None = None) -> sqlite3.Row | None:
+        """A live admin session of `kind`; web sessions must match their parent
+        session and credential. Touches last_seen_at (sliding idle timeout)."""
+        if not token:
+            return None
+        row = self.one("SELECT * FROM admin_sessions WHERE id_hash=?", sha256(token))
+        if row is None:
+            return None
+        t = now()
+        dead = (row["kind"] != kind or row["expires_at"] <= t or row["last_seen_at"] + idle <= t)
+        if kind == "web":
+            dead = dead or (parent_token is None or row["parent_hash"] != sha256(parent_token)
+                            or row["credential_id"] != credential_id)
+        if dead:
+            if row["kind"] == kind:
+                self.q("DELETE FROM admin_sessions WHERE id_hash=?", row["id_hash"])
+            return None
+        self.q("UPDATE admin_sessions SET last_seen_at=? WHERE id_hash=?", t, row["id_hash"])
+        return row
+
+    def admin_stepped_up(self, token: str) -> None:
+        self.q("UPDATE admin_sessions SET stepup_at=? WHERE id_hash=?", now(), sha256(token))
+
+    def delete_admin_session(self, token: str) -> None:
+        self.q("DELETE FROM admin_sessions WHERE id_hash=?", sha256(token))
+
+    # ---- audit -----------------------------------------------------------
+
+    def audit(self, actor: str, action: str, target: str | None = None, before=None, after=None,
+              ip: str | None = None, user_agent: str | None = None) -> None:
+        enc = lambda v: None if v is None else json.dumps(v, sort_keys=True, default=str)  # noqa: E731
+        self.q("INSERT INTO audit (at, actor, action, target, before, after, ip, user_agent)"
+               " VALUES (?,?,?,?,?,?,?,?)", now(), actor, action, target, enc(before), enc(after),
+               ip, (user_agent or "")[:300] or None)
+
+    def audit_log(self, *, since: int | None = None, actor: str = "", action: str = "",
+                  limit: int = 500) -> list[sqlite3.Row]:
+        sql, args = "SELECT * FROM audit WHERE 1=1", []
+        if since:
+            sql += " AND at >= ?"
+            args.append(since)
+        if actor:
+            sql += " AND actor LIKE ?"
+            args.append(f"%{actor}%")
+        if action:
+            sql += " AND action LIKE ?"
+            args.append(f"%{action}%")
+        return self.q(sql + " ORDER BY id DESC LIMIT ?", *args, limit)
+
     def identity(self, token: str, idle: int) -> Identity | None:
         """Validate a session token; re-checks credential and invite status every time."""
         row = self.one(
-            "SELECT s.*, c.status, c.label, i.name, i.scopes, i.revoked, i.access_expires_at"
+            "SELECT s.*, c.status, c.label, c.invite_id, i.name, i.scopes, i.revoked, i.access_expires_at"
             " FROM sessions s JOIN credentials c ON c.credential_id=s.credential_id"
             " JOIN invites i ON i.id=c.invite_id WHERE s.id_hash=?", sha256(token))
         t = now()
@@ -264,7 +393,7 @@ class Store:
         if t - row["last_seen_at"] > 60:
             self.q("UPDATE sessions SET last_seen_at=? WHERE id_hash=?", t, row["id_hash"])
         return Identity(row["name"], row["label"], row["credential_id"],
-                        set(row["scopes"].split()))
+                        set(row["scopes"].split()), row["invite_id"])
 
     # ---- WebAuthn challenges ---------------------------------------------
 
@@ -460,9 +589,17 @@ class Store:
                        middlewares=json.loads(r["middlewares"]), status=r["status"],
                        gated=bool(r["gated"])) for r in rows]
 
-    def purge_expired(self) -> None:
+    def purge_expired(self, session_idle: int | None = None, admin_idle: int | None = None) -> None:
+        """Hourly cleanup: expired or idle sessions, admin sessions (and with them
+        their step-up state), and abandoned WebAuthn challenges."""
         t = now()
         self.q("DELETE FROM sessions WHERE expires_at <= ?", t)
+        if session_idle:
+            self.q("DELETE FROM sessions WHERE last_seen_at + ? <= ?", session_idle, t)
+        self.q("DELETE FROM admin_sessions WHERE expires_at <= ?", t)
+        if admin_idle:
+            self.q("DELETE FROM admin_sessions WHERE kind='web' AND last_seen_at + ? <= ?",
+                   admin_idle, t)
         self.q("DELETE FROM challenges WHERE expires_at <= ?", t)
 
 

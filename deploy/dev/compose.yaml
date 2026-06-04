@@ -37,6 +37,8 @@ services:
       GATEWAY_COOKIE_DOMAIN: pk.test
       GATEWAY_DB: /data/gateway.db
       GATEWAY_RATE_LIMIT_PER_MINUTE: "1000"   # the e2e suite logs in from one IP
+      GATEWAY_ADMIN_RATE_LIMIT_PER_MINUTE: "500"
+      ADMIN_STEPUP_SECONDS: "20"              # short, so the suite can watch it lapse
       ADMIN_PASSWORD: devpass
       TRUSTED_PROXIES: 172.16.0.0/12,192.168.0.0/16
       TRAEFIK_API_URL: http://traefik:8080
@@ -49,7 +51,14 @@ services:
       - traefik.enable=true
       - traefik.http.routers.auth.rule=Host(`auth.pk.test`) && !PathPrefix(`/verify`)
       - traefik.http.routers.auth.entrypoints=websecure
+      - traefik.http.routers.auth.service=auth
       - traefik.http.services.auth.loadbalancer.server.port=8080
+      # Admin UI over 443. It enforces its own authorization (session with "*",
+      # then a passkey step-up), so it stays closed even without the middleware.
+      - traefik.http.routers.admin.rule=Host(`admin.pk.test`)
+      - traefik.http.routers.admin.entrypoints=websecure
+      - traefik.http.routers.admin.service=admin
+      - traefik.http.services.admin.loadbalancer.server.port=8082
       - traefik.http.middlewares.passkey-auth.forwardauth.address=http://gateway:8080/verify
       - traefik.http.middlewares.passkey-auth.forwardauth.authResponseHeaders=Cookie,X-Gateway-User,X-Gateway-Scopes
     networks: [pkdev]

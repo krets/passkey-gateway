@@ -59,7 +59,7 @@ services:
       GATEWAY_RP_ID: ${GATEWAY_RP_ID:?set GATEWAY_RP_ID}
       GATEWAY_RP_NAME: ${GATEWAY_RP_NAME:-}
       GATEWAY_AUTH_HOST: ${GATEWAY_AUTH_HOST:?set GATEWAY_AUTH_HOST}
-      GATEWAY_ADMIN_HOST: ${GATEWAY_ADMIN_HOST:-}
+      GATEWAY_ADMIN_HOST: ${GATEWAY_ADMIN_HOST:?set GATEWAY_ADMIN_HOST}
       GATEWAY_COOKIE_DOMAIN: ${GATEWAY_COOKIE_DOMAIN:?set GATEWAY_COOKIE_DOMAIN}
       GATEWAY_COOKIE_NAME: ${GATEWAY_COOKIE_NAME:-pkg_session}
       GATEWAY_ADMIN_COOKIE_NAME: ${GATEWAY_ADMIN_COOKIE_NAME:-pkg_admin}
@@ -83,6 +83,12 @@ services:
       - traefik.http.routers.auth.entrypoints=websecure
       - traefik.http.routers.auth.service=auth
       - traefik.http.services.auth.loadbalancer.server.port=8080
+      # Admin UI over 443. It enforces its own authorization (session with "*",
+      # then a passkey step-up), so it stays closed even without the middleware.
+      - traefik.http.routers.admin.rule=Host(`${GATEWAY_ADMIN_HOST}`)
+      - traefik.http.routers.admin.entrypoints=websecure
+      - traefik.http.routers.admin.service=admin
+      - traefik.http.services.admin.loadbalancer.server.port=8082
       - traefik.http.middlewares.passkey-auth.forwardauth.address=http://gateway:8080/verify
       - traefik.http.middlewares.passkey-auth.forwardauth.authResponseHeaders=Cookie,X-Gateway-User,X-Gateway-Scopes
     networks: [edge]

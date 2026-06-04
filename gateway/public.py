@@ -110,6 +110,11 @@ def create_app(cfg: Config, store: Store) -> Starlette:
     limiter = RateLimit(per_minute=cfg.rate_limit_per_minute)
     policies = PolicyCache(store, cfg)
     site = cfg.rp_name
+    # Denial pages are rendered on backend hosts, so their CSS comes from the auth origin.
+    headers = pages.security_headers(cfg.auth_origin)
+
+    def page(body: str, status: int = 200) -> HTMLResponse:
+        return HTMLResponse(body, status, headers=headers)
 
     def safe_redirect(rd: str) -> str:
         try:
@@ -155,13 +160,15 @@ def create_app(cfg: Config, store: Store) -> Starlette:
             wants_page = (h.get("x-forwarded-method", "GET") == "GET"
                           and (h.get("sec-fetch-mode") == "navigate" or "text/html" in h.get("accept", "")))
             if wants_page:
-                return RedirectResponse(f"{cfg.auth_origin}/?rd={quote(target, safe='')}", 302)
-            return PlainTextResponse("Authentication required", 401)
+                return RedirectResponse(f"{cfg.auth_origin}/?rd={quote(target, safe='')}", 302,
+                                        headers=headers)
+            return PlainTextResponse("Authentication required", 401, headers=headers)
 
         if not policy.allows(ident.scopes, host):
-            return HTMLResponse(pages.message_page(
+            return page(pages.message_page(
                 "No access", f"{ident.name} is not allowed to use {host}.",
-                f"{cfg.auth_origin}/?rd={quote('https://' + fwd_host + '/', safe='')}"), 403)
+                f"{cfg.auth_origin}/?rd={quote(cfg.scheme + '://' + fwd_host + '/', safe='')}",
+                asset_base=cfg.auth_origin), 403)
 
         return Response(status_code=200, headers=upstream_headers(stripped, {
             "X-Gateway-User": header_safe(ident.name),
@@ -174,11 +181,11 @@ def create_app(cfg: Config, store: Store) -> Starlette:
         ident = current_identity(request)
         rd = request.query_params.get("rd", "")
         if ident and rd:
-            return RedirectResponse(safe_redirect(rd), 302)
-        return HTMLResponse(pages.login_page(site, ident.name if ident else None))
+            return RedirectResponse(safe_redirect(rd), 302, headers=headers)
+        return page(pages.login_page(site, ident.name if ident else None))
 
     async def enroll(request: Request) -> Response:
-        return HTMLResponse(pages.enroll_page(site))
+        return page(pages.enroll_page(site))
 
     async def logout(request: Request) -> Response:
         token = cookie_value(raw_cookies(request), cfg.cookie_name)
@@ -299,6 +306,7 @@ def create_app(cfg: Config, store: Store) -> Starlette:
         Route("/enroll", enroll),
         Route("/logout", logout, methods=["POST"]),
         Route("/healthz", health),
+        Route("/static/{name}", pages.static),
         Route("/api/login/options", login_options, methods=["POST"]),
         Route("/api/login/verify", login_verify, methods=["POST"]),
         Route("/api/enroll/options", enroll_options, methods=["POST"]),

@@ -21,9 +21,9 @@ class Server(uvicorn.Server):
         yield
 
 
-async def purge_loop(store: Store) -> None:
+async def purge_loop(store: Store, cfg) -> None:
     while True:
-        store.purge_expired()
+        store.purge_expired(cfg.session_idle, cfg.admin_idle)
         await asyncio.sleep(3600)
 
 
@@ -39,14 +39,18 @@ async def main() -> None:
     refuse(store.policy_problems(cfg))
     servers = [Server(uvicorn.Config(public.create_app(cfg, store), host=cfg.listen[0],
                                      port=cfg.listen[1], access_log=False, proxy_headers=False))]
+    if cfg.admin_host:
+        servers.append(Server(uvicorn.Config(
+            admin.create_app(cfg, store, "web"), host=cfg.admin_listen[0],
+            port=cfg.admin_listen[1], proxy_headers=False)))
     if cfg.admin_lan_enabled:
         servers.append(Server(uvicorn.Config(
-            admin.create_app(cfg, store), host=cfg.admin_lan_listen[0],
+            admin.create_app(cfg, store, "lan"), host=cfg.admin_lan_listen[0],
             port=cfg.admin_lan_listen[1], proxy_headers=False)))
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGINT, signal.SIGTERM):
         loop.add_signal_handler(sig, lambda: [setattr(s, "should_exit", True) for s in servers])
-    tasks = [asyncio.create_task(purge_loop(store))]
+    tasks = [asyncio.create_task(purge_loop(store, cfg))]
     if cfg.traefik_api_url:
         tasks.append(asyncio.create_task(Discovery(cfg, store).run()))
     await asyncio.gather(*(s.serve() for s in servers))

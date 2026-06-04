@@ -1,0 +1,385 @@
+"""Admin panel over 443: passkey step-up, admin sessions, CSRF/Origin, audit.
+
+Everything runs in-process without Traefik, which is the point: the admin app
+must enforce all of this itself."""
+
+from __future__ import annotations
+
+import re
+import time
+
+import pytest
+from starlette.testclient import TestClient
+
+from gateway import admin, public
+
+from .softauthn import SoftAuthenticator
+
+AUTH = "https://auth.example.com"
+ADMIN = "https://admin.example.com"
+
+
+class Person:
+    def __init__(self, cfg, store, name: str, scopes: str, devices: int = 1):
+        _, token = store.create_invite(name, scopes, 3, 1, None)
+        self.cfg, self.store = cfg, store
+        self.devices = [SoftAuthenticator(cfg.rp_id) for _ in range(devices)]
+        auth = TestClient(public.create_app(cfg, store), base_url=AUTH)
+        for dev in self.devices:
+            opts = auth.post("/api/enroll/options", json={"token": token}).json()
+            r = auth.post("/api/enroll/verify", json={"credential": dev.register(opts, AUTH)})
+            assert r.status_code == 200, r.text
+            store.approve(dev.cred_id)
+        self.dev = self.devices[0]
+        self.session = self.login(self.dev)
+
+    def login(self, dev) -> str:
+        auth = TestClient(public.create_app(self.cfg, self.store), base_url=AUTH)
+        opts = auth.post("/api/login/options").json()
+        r = auth.post("/api/login/verify", json={"credential": dev.assertion(opts, AUTH), "rd": ""})
+        assert r.status_code == 200, r.text
+        return r.cookies["pkg_session"]
+
+    def client(self, app, base=ADMIN) -> TestClient:
+        c = TestClient(app, base_url=base, headers={"Origin": ADMIN}, follow_redirects=False)
+        c.cookies.set("pkg_session", self.session)
+        return c
+
+
+def step_up(c: TestClient, dev, csrf: str = "", uv: bool = True):
+    opts = c.post("/api/stepup/options", headers={"x-csrf-token": csrf})
+    assert opts.status_code == 200, opts.text
+    return c.post("/api/stepup/verify", headers={"x-csrf-token": csrf},
+                  json={"credential": dev.assertion(opts.json(), ADMIN, uv=uv)})
+
+
+def csrf_of(c: TestClient, path: str = "/") -> str:
+    m = re.search(r"<meta name=csrf content='([^']+)'>", c.get(path).text)
+    assert m, "no CSRF token on page (not in admin?)"
+    return m.group(1)
+
+
+@pytest.fixture
+def app(cfg, store):
+    return admin.create_app(cfg, store, "web")
+
+
+@pytest.fixture
+def boss(cfg, store):
+    return Person(cfg, store, "Boss", "*", devices=2)
+
+
+@pytest.fixture
+def entered(boss, app):
+    c = boss.client(app)
+    r = step_up(c, boss.dev)
+    assert r.status_code == 200, r.text
+    return c
+
+
+class Clock:
+    def __init__(self, monkeypatch):
+        self.offset = 0
+        real = time.time
+        monkeypatch.setattr(time, "time", lambda: real() + self.offset)
+
+    def advance(self, seconds: int):
+        self.offset += seconds
+
+
+# ---- entry --------------------------------------------------------------
+
+def test_no_session_redirects_to_login(app):
+    r = TestClient(app, base_url=ADMIN, follow_redirects=False).get("/invites")
+    assert r.status_code == 302
+    assert r.headers["location"] == f"{AUTH}/?rd=https%3A%2F%2Fadmin.example.com%2Finvites"
+
+
+def test_normal_session_alone_never_grants_admin(boss, app):
+    c = boss.client(app)
+    page = c.get("/")
+    assert page.status_code == 200 and "id=enter" in page.text
+    assert "Waiting for approval" not in page.text and "name=csrf" not in page.text
+    for path in ("/invites", "/audit", "/scopes"):
+        assert "id=enter" in c.get(path).text
+    r = c.post("/sessions/revoke", data={"csrf": "x", "back": "/"})
+    assert r.status_code == 401
+    assert boss.store.q("SELECT COUNT(*) AS n FROM sessions")[0]["n"] >= 1
+
+
+def test_session_without_star_is_refused(cfg, store, app):
+    user = Person(cfg, store, "User", "grafana")
+    c = user.client(app)
+    assert c.get("/").status_code == 403
+    opts = c.post("/api/stepup/options")
+    assert opts.status_code == 403
+
+
+def test_step_up_issues_strict_host_only_admin_cookie(boss, app):
+    c = boss.client(app)
+    r = step_up(c, boss.dev)
+    assert r.status_code == 200, r.text
+    cookie = next(v for k, v in r.headers.multi_items()
+                  if k == "set-cookie" and v.startswith("pkg_admin="))
+    attrs = {a.strip().split("=")[0].lower() for a in cookie.split(";")[1:]}
+    assert {"secure", "httponly", "samesite", "path"} <= attrs
+    assert "domain" not in attrs
+    assert "samesite=strict" in cookie.lower() and "path=/" in cookie.lower()
+    page = c.get("/")
+    assert "Waiting for approval" in page.text
+    entry = boss.store.audit_log(action="admin.enter")[0]
+    assert entry["actor"].startswith("Boss/") and entry["ip"]
+
+
+def test_step_up_requires_user_verification(boss, app):
+    c = boss.client(app)
+    assert step_up(c, boss.dev, uv=False).status_code == 403
+    assert "id=enter" in c.get("/").text
+
+
+def test_step_up_must_use_the_session_passkey(boss, app):
+    """The second device on the same invite cannot step up a session it did not create."""
+    c = boss.client(app)
+    opts = c.post("/api/stepup/options").json()
+    other = boss.devices[1]
+    opts["allowCredentials"] = []      # a hostile client ignoring allowCredentials
+    r = c.post("/api/stepup/verify", json={"credential": other.assertion(opts, ADMIN)})
+    assert r.status_code == 403 and "signed in with" in r.json()["error"]
+
+
+def test_step_up_rejects_wrong_origin_assertion(boss, app):
+    c = boss.client(app)
+    opts = c.post("/api/stepup/options").json()
+    r = c.post("/api/stepup/verify", json={"credential": boss.dev.assertion(opts, AUTH)})
+    assert r.status_code == 403
+
+
+def test_step_up_challenge_bound_to_session(boss, app):
+    c = boss.client(app)
+    opts = c.post("/api/stepup/options").json()
+    c.cookies.set("pkg_session", boss.login(boss.dev))   # a different session
+    r = c.post("/api/stepup/verify", json={"credential": boss.dev.assertion(opts, ADMIN)})
+    assert r.status_code == 400
+
+
+# ---- admin cookie scope and lifetime -------------------------------------
+
+def test_admin_cookie_rejected_on_other_hosts(entered, app, cfg, store):
+    admin_cookie = entered.cookies.get("pkg_admin")
+    for base in (AUTH, "https://grafana.example.com", "http://gateway:8082"):
+        c = TestClient(app, base_url=base, headers={"Origin": ADMIN}, follow_redirects=False)
+        c.cookies.set("pkg_admin", admin_cookie)
+        c.cookies.set("pkg_session", entered.cookies.get("pkg_session"))
+        assert c.get("/").status_code == 404
+        assert c.post("/sessions/revoke", data={"back": "/"}).status_code == 404
+    # The auth host's own app has no admin routes at all.
+    auth = TestClient(public.create_app(cfg, store), base_url=AUTH)
+    auth.cookies.set("pkg_admin", admin_cookie)
+    assert auth.get("/invites").status_code == 404
+
+
+def test_admin_cookie_bound_to_parent_session(entered, boss, app):
+    entered.cookies.set("pkg_session", boss.login(boss.dev))   # same passkey, new session
+    assert "id=enter" in entered.get("/").text
+
+
+def test_admin_cookie_alone_is_not_enough(entered, app):
+    c = TestClient(app, base_url=ADMIN, follow_redirects=False)
+    c.cookies.set("pkg_admin", entered.cookies.get("pkg_admin"))
+    assert c.get("/").status_code == 302
+
+
+def test_admin_session_idle_expiry(entered, monkeypatch):
+    clock = Clock(monkeypatch)
+    clock.advance(14 * 60)
+    assert "Waiting for approval" in entered.get("/").text     # activity slides the idle window
+    clock.advance(14 * 60)
+    assert "Waiting for approval" in entered.get("/").text
+    clock.advance(16 * 60)
+    assert "id=enter" in entered.get("/").text
+
+
+def test_admin_session_absolute_expiry(entered, monkeypatch):
+    clock = Clock(monkeypatch)
+    for _ in range(5):
+        clock.advance(10 * 60)
+        assert "Waiting for approval" in entered.get("/").text
+    clock.advance(9 * 60)                    # 59 minutes, active all along
+    assert "Waiting for approval" in entered.get("/").text
+    clock.advance(2 * 60)                    # past the 1 hour cap despite activity
+    assert "id=enter" in entered.get("/").text
+
+
+def test_admin_session_dies_with_parent_or_credential(entered, boss, app):
+    boss.store.delete_session(boss.session)
+    assert entered.get("/").status_code == 302           # parent gone: back to login
+
+    boss.session = boss.login(boss.dev)
+    c = boss.client(app)
+    assert step_up(c, boss.dev).status_code == 200
+    assert "Waiting for approval" in c.get("/").text
+    boss.store.revoke(boss.dev.cred_id)
+    assert boss.store.q("SELECT COUNT(*) AS n FROM admin_sessions WHERE kind='web'")[0]["n"] == 0
+
+
+# ---- destructive actions need a fresh step-up ------------------------------
+
+def test_destructive_actions_require_fresh_step_up(entered, boss, monkeypatch):
+    clock = Clock(monkeypatch)
+    csrf = csrf_of(entered)
+    r = entered.post("/scopes", data={"csrf": csrf, "back": "/scopes", "op": "save",
+                                      "scope": "n8n", "pattern": "n8n.example.com"})
+    assert r.status_code == 303                           # fresh from entry
+
+    clock.advance(301)                                     # past the 5 minute window
+    csrf = csrf_of(entered)
+    stale = [
+        ("/scopes", {"op": "save", "scope": "x", "pattern": "x.example.com"}),
+        ("/scopes/remove", {"scope": "n8n", "pattern": "n8n.example.com"}),
+        ("/public", {"op": "save", "pattern": "blog.example.com"}),
+        ("/public/remove", {"pattern": "www.example.com"}),
+        ("/invites", {"name": "Root2", "scopes": "*", "max_devices": "1", "link_days": "1"}),
+        ("/sessions/revoke", {}),
+        (f"/credentials/{boss.devices[1].cred_id.hex()}/revoke", {}),
+        (f"/invites/{boss.store.q('SELECT id FROM invites')[0]['id']}/scopes", {"scopes": "x"}),
+    ]
+    for path, data in stale:
+        r = entered.post(path, data={"csrf": csrf, "back": "/", **data})
+        assert r.status_code == 403, path
+        assert "fresh passkey confirmation" in r.text, path
+    assert {p["pattern"] for p in boss.store.scope_patterns()} >= {"n8n.example.com"}
+
+    # Not destructive: preview, a non-* invite.
+    r = entered.post("/scopes", data={"csrf": csrf, "back": "/scopes", "op": "preview",
+                                      "scope": "x", "pattern": "*.example.com"})
+    assert r.status_code == 200 and "matches these discovered hosts" in r.text
+    r = entered.post("/invites", data={"csrf": csrf, "back": "/invites", "name": "Kid",
+                                       "scopes": "grafana", "max_devices": "1", "link_days": "1"})
+    assert r.status_code == 200 and "/enroll#" in r.text
+
+    assert step_up(entered, boss.dev, csrf).status_code == 200
+    r = entered.post("/scopes/remove", data={"csrf": csrf, "back": "/scopes", "scope": "n8n",
+                                             "pattern": "n8n.example.com"})
+    assert r.status_code == 303
+    assert "n8n.example.com" not in {p["pattern"] for p in boss.store.scope_patterns()}
+    assert boss.store.audit_log(action="admin.stepup")
+
+
+# ---- CSRF and Origin ---------------------------------------------------------
+
+def test_csrf_and_origin_enforced(entered, store):
+    csrf = csrf_of(entered)
+    data = {"back": "/public", "op": "save", "pattern": "blog.example.com"}
+    assert entered.post("/public", data=data).status_code == 403                       # no token
+    assert entered.post("/public", data={**data, "csrf": "wrong"}).status_code == 403
+    assert entered.post("/public", data={**data, "csrf": csrf},
+                        headers={"Origin": "https://evil.example.org"}).status_code == 403
+    assert entered.post("/public", data={**data, "csrf": csrf},
+                        headers={"Origin": AUTH}).status_code == 403
+    for site in ("cross-site", "same-site", None):     # opaque origin must prove same-origin
+        h = {"Origin": "null", **({"Sec-Fetch-Site": site} if site else {})}
+        assert entered.post("/public", data={**data, "csrf": csrf}, headers=h).status_code == 403
+    no_origin = TestClient(entered.app, base_url=ADMIN, follow_redirects=False)
+    no_origin.cookies = entered.cookies
+    assert no_origin.post("/public", data={**data, "csrf": csrf}).status_code == 403
+    assert entered.post("/api/stepup/options", headers={"Origin": "https://evil.example.org",
+                                                        "x-csrf-token": csrf}).status_code == 403
+    assert entered.post("/api/stepup/options", headers={"x-csrf-token": "wrong"}).status_code == 403
+    assert not store.public_patterns() or "blog.example.com" not in {
+        p["pattern"] for p in store.public_patterns()}
+    assert entered.post("/public", data={**data, "csrf": csrf}).status_code == 303
+    # What Chromium actually sends for a same-origin form POST under no-referrer:
+    r = entered.post("/public/remove", data={"csrf": csrf, "back": "/public", "pattern": "blog.example.com"},
+                     headers={"Origin": "null", "Sec-Fetch-Site": "same-origin"})
+    assert r.status_code == 303
+
+
+def test_admin_rate_limit_is_tighter(cfg, store):
+    cfg.admin_rate_limit_per_minute = 3
+    boss = Person(cfg, store, "Boss", "*")
+    c = boss.client(admin.create_app(cfg, store, "web"))
+    codes = [c.post("/api/stepup/options").status_code for _ in range(4)]
+    assert codes == [200, 200, 200, 429]
+
+
+def test_security_headers(entered, boss, app):
+    for r in (entered.get("/"), boss.client(app).get("/"), entered.get("/audit")):
+        h = r.headers
+        assert "frame-ancestors 'none'" in h["content-security-policy"]
+        assert "script-src 'self'" in h["content-security-policy"]
+        assert "unsafe-inline" not in h["content-security-policy"]
+        assert h["cache-control"] == "no-store"
+        assert h["referrer-policy"] == "no-referrer"
+        assert "<script>" not in r.text and " style=" not in r.text and "onclick" not in r.text
+
+
+# ---- audit and pages -------------------------------------------------------
+
+def test_actions_are_audited_with_before_and_after(entered, store):
+    csrf = csrf_of(entered)
+    inv = store.q("SELECT id FROM invites WHERE name='Boss'")[0]["id"]
+    entered.post(f"/invites/{inv}/devices", data={"csrf": csrf, "back": "/invites",
+                                                  "max_devices": "5"})
+    entry = store.audit_log(action="invite.devices")[0]
+    assert entry["before"] == '{"max_devices": 3}' and entry["after"] == '{"max_devices": 5}'
+    assert entry["actor"].startswith("Boss/") and entry["target"] == f"invite {inv}"
+    page = entered.get("/audit?action=invite.devices")
+    assert "invite.devices" in page.text and "admin.enter" not in page.text
+    assert "admin.enter" in entered.get("/audit?actor=Boss").text
+
+
+def test_pages_render(entered, store, cfg):
+    import json
+    import pathlib
+
+    from gateway.discovery import parse_routers
+    fixture = pathlib.Path(__file__).parent / "fixtures" / "traefik_routers.json"
+    store.sync_services(parse_routers(json.loads(fixture.read_text()), cfg.forwardauth_middleware), [])
+    for path, text in (("/", "Traefik"), ("/services", "websecure-grafana@docker"),
+                       ("/scopes", "grafana.example.com"), ("/invites", "Boss"),
+                       ("/public", "www.example.com"), ("/audit", "admin.enter")):
+        r = entered.get(path)
+        assert r.status_code == 200 and text in r.text, path
+
+
+def test_invite_lifecycle_through_admin(entered, store, boss):
+    csrf = csrf_of(entered, "/invites")
+    r = entered.post("/invites", data={"csrf": csrf, "back": "/invites", "name": "Ann",
+                                       "scopes": "grafana", "max_devices": "2", "link_days": "1"})
+    assert "/enroll#" in r.text
+    inv = store.q("SELECT * FROM invites WHERE name='Ann'")[0]
+    assert entered.post(f"/invites/{inv['id']}/relink",
+                        data={"csrf": csrf, "back": "/invites"}).status_code == 200
+    assert entered.post(f"/invites/{inv['id']}/access",
+                        data={"csrf": csrf, "back": "/invites", "days": "30"}).status_code == 303
+    assert store.invite(inv["id"])["access_days"] == 30
+    assert entered.post(f"/invites/{inv['id']}/revoke",
+                        data={"csrf": csrf, "back": "/invites"}).status_code == 303
+    assert store.invite(inv["id"])["revoked"] == 1
+
+
+# ---- LAN break-glass ---------------------------------------------------------
+
+def test_lan_admin(cfg, store):
+    lan = TestClient(admin.create_app(cfg, store, "lan"), base_url="http://192.0.2.10:8081",
+                     headers={"Origin": "http://192.0.2.10:8081"}, follow_redirects=False)
+    assert "Admin password" in lan.get("/").text
+    assert lan.post("/login", data={"password": "nope"}).status_code == 401
+    assert lan.post("/login", data={"password": "lanpass"},
+                    headers={"Origin": "http://evil.example.org"}).status_code == 403
+    r = lan.post("/login", data={"password": "lanpass"})
+    assert r.status_code == 303
+    assert "pkg_admin_lan" in r.headers["set-cookie"]
+    csrf = csrf_of(lan)
+    assert lan.post("/public", data={"back": "/public", "op": "save",
+                                     "pattern": "blog.example.com"}).status_code == 403
+    r = lan.post("/public", data={"csrf": csrf, "back": "/public", "op": "save",
+                                  "pattern": "blog.example.com"})
+    assert r.status_code == 303                              # no passkey step-up on LAN
+    actions = [(a["actor"], a["action"]) for a in store.audit_log()]
+    assert ("lan", "public.add") in actions and ("lan", "lan.login") in actions
+    assert ("lan", "lan.login_failed") in actions
+    # LAN sessions survive a restart (they are in the DB, not signed with a process key).
+    again = TestClient(admin.create_app(cfg, store, "lan"), base_url="http://192.0.2.10:8081")
+    again.cookies = lan.cookies
+    assert "Dashboard" in again.get("/").text

@@ -61,15 +61,16 @@ def device(browser) -> Page:
 @pytest.fixture(scope="module")
 def admin(browser) -> Page:
     page = browser.new_context().new_page()
+    page.on("dialog", lambda d: d.accept())
     page.goto(ADMIN)
     page.fill("input[name=password]", "devpass")
     page.click("button")
-    expect(page.get_by_role("heading", name="Gateway admin")).to_be_visible()
+    expect(page.get_by_role("heading", name="Dashboard")).to_be_visible()
     return page
 
 
 def invite(admin: Page, name: str, scopes: str, **fields) -> str:
-    admin.goto(ADMIN)
+    admin.goto(ADMIN + "/invites")
     form = admin.locator("form[action='/invites']")
     form.locator("input[name=name]").fill(name)
     form.locator("input[name=scopes]").fill(scopes)
@@ -77,7 +78,7 @@ def invite(admin: Page, name: str, scopes: str, **fields) -> str:
         field = form.locator(f"input[name={k}]")
         field.evaluate("el => el.removeAttribute('min')")  # allow sub-minute test periods
         field.fill(str(v))
-    form.locator("button").click()
+    form.get_by_role("button", name="Create invite").click()
     return admin.locator("#newlink").inner_text()
 
 
@@ -132,15 +133,15 @@ def test_full_lifecycle(browser, admin):
     expect(phone).to_have_url("https://grafana.pk.test/")
 
     # Scope change applies to the live session.
-    admin.goto(ADMIN)
+    admin.goto(ADMIN + "/invites")
     card = admin.locator(".card", has_text=name).last
     card.locator("input[name=scopes]").fill("grafana n8n")
     card.get_by_role("button", name="Set scopes").click()
     assert phone.goto("https://n8n.pk.test/").status == 200
 
     # Revocation is immediate: the session dies and login is refused.
-    admin.goto(ADMIN)
-    admin.locator(".card", has_text=name).last.get_by_role("button", name="Revoke").first.click()
+    admin.goto(ADMIN + "/invites")
+    admin.locator(".card", has_text=name).last.get_by_role("button", name="Revoke passkey").click()
     sign_in(phone, "https://grafana.pk.test/")
     expect(phone.locator("#err")).to_contain_text("no longer has access")
 
@@ -229,3 +230,53 @@ def test_login_survives_gateway_restart(browser, admin):
         return await post('/api/login/verify', { credential: credJSON(cred), rd: 'https://grafana.pk.test/' });
     }""")
     assert result.get("redirect") == "https://grafana.pk.test/", result
+
+
+def test_admin_over_443_with_passkey_step_up(browser, admin):
+    root = f"Root-{int(time.time())}"
+    link = invite(admin, root, "*")
+    page = device(browser)
+    approve(admin, enroll(page, link, "Root laptop"))
+
+    # No session: the admin host sends you to the passkey login and back.
+    page.goto("https://admin.pk.test/invites")
+    expect(page).to_have_url(re.compile(r"^https://auth\.pk\.test/\?rd="))
+    page.click("#go")
+    expect(page).to_have_url("https://admin.pk.test/invites")
+
+    # A normal session alone is not admin: a fresh UV assertion is required.
+    expect(page.locator("#enter")).to_be_visible()
+    page.click("#enter")
+    expect(page.get_by_role("heading", name="Invites")).to_be_visible()
+
+    cookie = next(c for c in page.context.cookies() if c["name"] == "pkg_admin")
+    assert cookie["domain"] == "admin.pk.test"          # host-only, no Domain attribute
+    assert cookie["secure"] and cookie["httpOnly"] and cookie["sameSite"] == "Strict"
+    response = page.goto("https://admin.pk.test/")
+    assert "frame-ancestors 'none'" in response.headers["content-security-policy"]
+    assert response.headers["cache-control"] == "no-store"
+
+    # Within the step-up window a destructive change goes straight through.
+    page.goto("https://admin.pk.test/public")
+    blog = f"blog{int(time.time())}.pk.test"
+    page.fill("input[name=pattern]:not([type=hidden])", blog)
+    page.get_by_role("button", name="Save").click()
+    expect(page.locator("td", has_text=blog)).to_be_visible()
+
+    # After the window (20 s in the dev stack) the browser is asked for the passkey again.
+    page.wait_for_timeout(21_000)
+    page.goto("https://admin.pk.test/public")
+    page.locator("tr", has_text=blog).get_by_role("button", name="Remove").click()
+    expect(page.locator("td", has_text=blog)).to_have_count(0)
+    page.goto(f"https://admin.pk.test/audit?action=admin&actor={root}")
+    expect(page.locator("td", has_text="admin.stepup")).to_have_count(1)
+    expect(page.locator("td", has_text="admin.enter")).to_have_count(1)
+
+
+def test_admin_host_refuses_non_admin_sessions(browser, admin):
+    link = invite(admin, "Hal", "grafana")
+    page = device(browser)
+    approve(admin, enroll(page, link, "Hal phone"))
+    sign_in(page, "https://admin.pk.test/")
+    expect(page).to_have_url("https://admin.pk.test/")
+    expect(page.get_by_role("heading", name="No admin access")).to_be_visible()
