@@ -1,0 +1,11 @@
+# Optional bootstrap seed, mounted at /config/config.toml. Copy to config.toml
+# (gitignored). Hosts must sit inside GATEWAY_COOKIE_DOMAIN.
+
+# Hosts that are not session-checked. The auth host is always public.
+[public]
+hosts = ["www.example.com"]
+
+# Host -> scope. A gated host not listed here needs the "*" scope (admin only).
+[hosts]
+"grafana.example.com" = "grafana"
+"*.media.example.com" = "media"

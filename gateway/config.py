@@ -1,42 +1,76 @@
-"""Gateway configuration: a TOML file for structure, environment for secrets."""
+"""Gateway configuration. Identity and routing come from the environment and are
+validated at startup; the gateway refuses to start on any mismatch."""
 
 from __future__ import annotations
 
+import ipaddress
 import os
+import re
 import tomllib
 from dataclasses import dataclass, field
 
 DAY = 86400
+HOSTNAME_RE = re.compile(r"^(?=.{1,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*$")
+COOKIE_NAME_RE = re.compile(r"^[A-Za-z0-9_\-]{1,64}$")
+
+
+def within(host: str, domain: str) -> bool:
+    """True if `host` is `domain` or a subdomain of it."""
+    return host == domain or host.endswith("." + domain)
 
 
 @dataclass
 class Config:
     rp_id: str
-    rp_name: str
     auth_host: str
-    auth_scheme: str = "https"
-    cookie_domain: str | None = None
+    cookie_domain: str
+    rp_name: str = ""
+    admin_host: str = ""
     cookie_name: str = "pkg_session"
+    admin_cookie_name: str = "pkg_admin"
+    forwardauth_middleware: str = "passkey-auth@docker"
+    scheme: str = "https"
     redirect_domains: list[str] = field(default_factory=list)
-    host_scopes: dict[str, str] = field(default_factory=dict)
-    public_hosts: list[str] = field(default_factory=list)
     session_idle: int = 7 * DAY
     session_max: int = 30 * DAY
     db_path: str = "/data/gateway.db"
-    admin_password: str = ""
-    public_bind: str = "0.0.0.0"
-    public_port: int = 8080
-    admin_bind: str = "0.0.0.0"
-    admin_port: int = 8081
+    seed_path: str = "/config/config.toml"
+    listen: tuple[str, int] = ("0.0.0.0", 8080)
+    admin_listen: tuple[str, int] = ("0.0.0.0", 8082)
     rate_limit_per_minute: int = 20
+    admin_rate_limit_per_minute: int = 6
+    admin_idle: int = 15 * 60
+    admin_max: int = 3600
+    stepup_window: int = 300
+    admin_lan_enabled: bool = True
+    admin_lan_listen: tuple[str, int] = ("0.0.0.0", 8081)
+    admin_password: str = ""
+    trusted_proxies: list = field(default_factory=list)
+    traefik_api_url: str = ""
+    traefik_poll_seconds: int = 60
+    public_entrypoints: list[str] = field(default_factory=lambda: ["websecure"])
+    host_scopes: dict[str, str] = field(default_factory=dict)
+    public_hosts: list[str] = field(default_factory=list)
+
+    def __post_init__(self):
+        self.rp_name = self.rp_name or self.rp_id
+        self.redirect_domains = self.redirect_domains or [self.cookie_domain]
 
     @property
     def auth_origin(self) -> str:
-        return f"{self.auth_scheme}://{self.auth_host}"
+        return f"{self.scheme}://{self.auth_host}"
+
+    @property
+    def admin_origin(self) -> str:
+        return f"{self.scheme}://{self.admin_host}"
 
     @property
     def secure_cookies(self) -> bool:
-        return self.auth_scheme == "https"
+        return self.scheme == "https"
+
+    @property
+    def gateway_cookies(self) -> tuple[str, str]:
+        return (self.cookie_name, self.admin_cookie_name)
 
     def scope_for(self, host: str) -> str:
         """Scope required for a host. Unmapped hosts need the '*' (admin) scope."""
@@ -52,36 +86,146 @@ class Config:
 
     def redirect_allowed(self, host: str) -> bool:
         host = host.split(":")[0].lower()
-        if host == self.auth_host.split(":")[0]:
+        if host in (self.auth_host, self.admin_host):
             return True
-        return any(host == d or host.endswith("." + d) for d in self.redirect_domains)
+        return any(within(host, d) for d in self.redirect_domains)
+
+    def problems(self) -> list[str]:
+        """Every configuration mismatch, as human-readable lines. Empty means valid."""
+        out = []
+        names = {"GATEWAY_RP_ID": self.rp_id, "GATEWAY_AUTH_HOST": self.auth_host,
+                 "GATEWAY_COOKIE_DOMAIN": self.cookie_domain}
+        if self.admin_host:
+            names["GATEWAY_ADMIN_HOST"] = self.admin_host
+        for var, value in names.items():
+            if not value:
+                out.append(f"{var} must be set")
+            elif not HOSTNAME_RE.match(value):
+                out.append(f"{var}={value!r} is not a lowercase hostname (no scheme, port or path)")
+        if out:
+            return out
+        if not within(self.auth_host, self.rp_id):
+            out.append(f"GATEWAY_RP_ID={self.rp_id} must equal or be a suffix of "
+                       f"GATEWAY_AUTH_HOST={self.auth_host}")
+        if not within(self.auth_host, self.cookie_domain):
+            out.append(f"GATEWAY_COOKIE_DOMAIN={self.cookie_domain} does not cover "
+                       f"GATEWAY_AUTH_HOST={self.auth_host}")
+        if self.admin_host:
+            if not within(self.admin_host, self.rp_id):
+                out.append(f"GATEWAY_ADMIN_HOST={self.admin_host} is not inside "
+                           f"GATEWAY_RP_ID={self.rp_id}")
+            if not within(self.admin_host, self.cookie_domain):
+                out.append(f"GATEWAY_COOKIE_DOMAIN={self.cookie_domain} does not cover "
+                           f"GATEWAY_ADMIN_HOST={self.admin_host} (admin entry needs the session)")
+            if self.admin_host == self.auth_host:
+                out.append("GATEWAY_ADMIN_HOST must differ from GATEWAY_AUTH_HOST")
+        for d in self.redirect_domains:
+            if not within(d, self.cookie_domain):
+                out.append(f"redirect domain {d} is outside GATEWAY_COOKIE_DOMAIN="
+                           f"{self.cookie_domain}; a login there could never carry a session")
+        for var, value in (("GATEWAY_COOKIE_NAME", self.cookie_name),
+                           ("GATEWAY_ADMIN_COOKIE_NAME", self.admin_cookie_name)):
+            if not COOKIE_NAME_RE.match(value):
+                out.append(f"{var}={value!r} is not a valid cookie name")
+        if self.cookie_name == self.admin_cookie_name:
+            out.append("GATEWAY_COOKIE_NAME and GATEWAY_ADMIN_COOKIE_NAME must differ")
+        if self.scheme not in ("https", "http"):
+            out.append("GATEWAY_SCHEME must be https (or http for local testing only)")
+        if self.admin_lan_enabled and not self.admin_password:
+            out.append("ADMIN_PASSWORD must be set while ADMIN_LAN_ENABLED is true")
+        if self.admin_rate_limit_per_minute > self.rate_limit_per_minute:
+            out.append("GATEWAY_ADMIN_RATE_LIMIT_PER_MINUTE must not exceed "
+                       "GATEWAY_RATE_LIMIT_PER_MINUTE")
+        return out
+
+    def host_problem(self, host: str) -> str | None:
+        """Why a protected host (exact or wildcard suffix) could never carry a session."""
+        bare = host.lstrip("*.")
+        if not within(bare, self.cookie_domain):
+            return (f"{host} is outside GATEWAY_COOKIE_DOMAIN={self.cookie_domain}, "
+                    "so the session cookie never reaches it")
+        return None
 
 
-def load(path: str | None = None) -> Config:
-    path = path or os.environ.get("GATEWAY_CONFIG", "/config/config.toml")
-    with open(path, "rb") as f:
-        raw = tomllib.load(f)
+def _bool(value: str | None, default: bool) -> bool:
+    if value is None or value.strip() == "":
+        return default
+    return value.strip().lower() in ("1", "true", "yes", "on")
 
-    cfg = Config(
-        rp_id=raw["rp_id"],
-        rp_name=raw.get("rp_name", raw["rp_id"]),
-        auth_host=raw["auth_host"],
-        auth_scheme=raw.get("auth_scheme", "https"),
-        cookie_domain=raw.get("cookie_domain") or None,
-        cookie_name=raw.get("cookie_name", "pkg_session"),
-        redirect_domains=raw.get("redirect_domains", [raw["rp_id"]]),
-        host_scopes=dict(raw.get("hosts", {})),
-        public_hosts=list(raw.get("public", {}).get("hosts", [])),
-        session_idle=int(raw.get("session_idle_days", 7) * DAY),
-        session_max=int(raw.get("session_max_days", 30) * DAY),
-        db_path=os.environ.get("GATEWAY_DB", raw.get("db_path", "/data/gateway.db")),
-        admin_password=os.environ.get("ADMIN_PASSWORD", ""),
-        public_bind=raw.get("public_bind", "0.0.0.0"),
-        public_port=int(raw.get("public_port", 8080)),
-        admin_bind=raw.get("admin_bind", "0.0.0.0"),
-        admin_port=int(raw.get("admin_port", 8081)),
-        rate_limit_per_minute=int(raw.get("rate_limit_per_minute", 20)),
+
+def _listen(value: str | None, default: tuple[str, int]) -> tuple[str, int]:
+    if not value:
+        return default
+    host, _, port = value.rpartition(":")
+    return (host or default[0], int(port))
+
+
+def _list(value: str | None) -> list[str]:
+    return [v.strip().lower() for v in (value or "").replace(",", " ").split() if v.strip()]
+
+
+def parse_networks(value: str | None) -> list:
+    nets = []
+    for item in _list(value):
+        try:
+            nets.append(ipaddress.ip_network(item, strict=False))
+        except ValueError as e:
+            raise SystemExit(f"TRUSTED_PROXIES: {e}") from None
+    return nets
+
+
+def from_env(env: dict[str, str] | None = None) -> Config:
+    env = dict(os.environ if env is None else env)
+    g = lambda k, d="": (env.get(k) or d).strip()  # noqa: E731
+    return Config(
+        rp_id=g("GATEWAY_RP_ID").lower(),
+        rp_name=g("GATEWAY_RP_NAME"),
+        auth_host=g("GATEWAY_AUTH_HOST").lower(),
+        admin_host=g("GATEWAY_ADMIN_HOST").lower(),
+        cookie_domain=g("GATEWAY_COOKIE_DOMAIN").lower().lstrip("."),
+        cookie_name=g("GATEWAY_COOKIE_NAME", "pkg_session"),
+        admin_cookie_name=g("GATEWAY_ADMIN_COOKIE_NAME", "pkg_admin"),
+        forwardauth_middleware=g("GATEWAY_FORWARDAUTH_MIDDLEWARE", "passkey-auth@docker"),
+        scheme=g("GATEWAY_SCHEME", "https").lower(),
+        redirect_domains=_list(g("GATEWAY_REDIRECT_DOMAINS")),
+        session_idle=int(float(g("GATEWAY_SESSION_IDLE_DAYS", "7")) * DAY),
+        session_max=int(float(g("GATEWAY_SESSION_MAX_DAYS", "30")) * DAY),
+        db_path=g("GATEWAY_DB", "/data/gateway.db"),
+        seed_path=g("GATEWAY_SEED_CONFIG", "/config/config.toml"),
+        listen=_listen(g("GATEWAY_LISTEN"), ("0.0.0.0", 8080)),
+        admin_listen=_listen(g("GATEWAY_ADMIN_LISTEN"), ("0.0.0.0", 8082)),
+        rate_limit_per_minute=int(g("GATEWAY_RATE_LIMIT_PER_MINUTE", "20")),
+        admin_rate_limit_per_minute=int(g("GATEWAY_ADMIN_RATE_LIMIT_PER_MINUTE", "6")),
+        admin_idle=int(float(g("ADMIN_IDLE_MINUTES", "15")) * 60),
+        admin_max=int(float(g("ADMIN_MAX_MINUTES", "60")) * 60),
+        stepup_window=int(g("ADMIN_STEPUP_SECONDS", "300")),
+        admin_lan_enabled=_bool(env.get("ADMIN_LAN_ENABLED"), True),
+        admin_lan_listen=_listen(g("ADMIN_LAN_LISTEN"), ("0.0.0.0", 8081)),
+        admin_password=env.get("ADMIN_PASSWORD", ""),
+        trusted_proxies=parse_networks(g("TRUSTED_PROXIES")),
+        traefik_api_url=g("TRAEFIK_API_URL").rstrip("/"),
+        traefik_poll_seconds=int(g("TRAEFIK_POLL_SECONDS", "60")),
+        public_entrypoints=_list(g("TRAEFIK_PUBLIC_ENTRYPOINTS", "websecure")),
     )
-    if not cfg.admin_password:
-        raise SystemExit("ADMIN_PASSWORD must be set")
+
+
+def read_seed(path: str) -> dict:
+    """The optional bootstrap seed file, or {} if it does not exist."""
+    try:
+        with open(path, "rb") as f:
+            return tomllib.load(f)
+    except (FileNotFoundError, IsADirectoryError):
+        return {}
+
+
+def load(env: dict[str, str] | None = None) -> Config:
+    cfg = from_env(env)
+    seed = read_seed(cfg.seed_path)
+    cfg.host_scopes = {k.lower(): v for k, v in seed.get("hosts", {}).items()}
+    cfg.public_hosts = [h.lower() for h in seed.get("public", {}).get("hosts", [])]
+    problems = cfg.problems()
+    problems += [p for p in map(cfg.host_problem, cfg.host_scopes) if p]
+    if problems:
+        raise SystemExit("Refusing to start, configuration is inconsistent:\n  - "
+                         + "\n  - ".join(problems))
     return cfg

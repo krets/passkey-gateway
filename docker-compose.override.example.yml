@@ -1,0 +1,35 @@
+# Copy to docker-compose.override.yml (gitignored); compose merges it with
+# docker-compose.yml automatically. Site-specific services live here.
+#
+# Every router on the websecure entrypoint passes through the gateway
+# (default-closed). What differs is how the gateway treats the host:
+#   - gated:  give the host a scope in the admin UI (or with gatewayctl);
+#             until then it is admin-only (needs the "*" scope).
+#   - public: add the host to the public list; requests pass unchecked, but
+#             gateway cookies and spoofed X-Gateway-* headers are still stripped.
+services:
+  # Optional: seed scopes and the public list on first start (see config.example.toml).
+  # gateway:
+  #   volumes:
+  #     - ./config.toml:/config/config.toml:ro
+
+  # A gated service. Backends receive X-Gateway-User and X-Gateway-Scopes.
+  grafana:
+    image: grafana/grafana
+    networks: [edge]
+    environment:
+      GF_AUTH_PROXY_ENABLED: "true"
+      GF_AUTH_PROXY_HEADER_NAME: X-Gateway-User
+    labels:
+      - traefik.enable=true
+      - traefik.http.routers.grafana.rule=Host(`grafana.example.com`)
+      - traefik.http.routers.grafana.entrypoints=websecure
+
+  # A public service: same labels; its host goes on the gateway's public list.
+  www:
+    image: traefik/whoami
+    networks: [edge]
+    labels:
+      - traefik.enable=true
+      - traefik.http.routers.www.rule=Host(`www.example.com`)
+      - traefik.http.routers.www.entrypoints=websecure

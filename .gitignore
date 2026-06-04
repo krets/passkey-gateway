@@ -3,4 +3,7 @@ __pycache__/
 *.db
 *.db-*
 .env
+docker-compose.override.yml
+/config.toml
+acme.json
 deploy/dev/certs/

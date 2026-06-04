@@ -28,12 +28,12 @@ async def purge_loop(store: Store) -> None:
 async def main() -> None:
     cfg = load()
     store = Store(cfg.db_path)
-    servers = [
-        Server(uvicorn.Config(public.create_app(cfg, store), host=cfg.public_bind,
-                              port=cfg.public_port, access_log=False, proxy_headers=False)),
-        Server(uvicorn.Config(admin.create_app(cfg, store), host=cfg.admin_bind,
-                              port=cfg.admin_port, proxy_headers=False)),
-    ]
+    servers = [Server(uvicorn.Config(public.create_app(cfg, store), host=cfg.listen[0],
+                                     port=cfg.listen[1], access_log=False, proxy_headers=False))]
+    if cfg.admin_lan_enabled:
+        servers.append(Server(uvicorn.Config(
+            admin.create_app(cfg, store), host=cfg.admin_lan_listen[0],
+            port=cfg.admin_lan_listen[1], proxy_headers=False)))
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGINT, signal.SIGTERM):
         loop.add_signal_handler(sig, lambda: [setattr(s, "should_exit", True) for s in servers])

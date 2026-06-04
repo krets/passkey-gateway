@@ -78,7 +78,7 @@ Three tables in a small store (SQLite is enough).
 | credentials | credential\_id, public\_key, sign\_count, invite\_id, label, pairing\_code, status (pending / approved / revoked), aaguid, backed\_up, created\_at, approved\_at, last\_used\_at | One per device or passkey provider. |
 | sessions | session\_id hash, credential\_id, created\_at, last\_seen\_at, expires\_at | Deleted on logout, expiry or credential revocation. |
 
-Relying party ID and cookie domain are `krets.com`, so one passkey and one login cover `grafana.krets.com`, `librechat.krets.com`, `n8n.krets.com` and the rest. The home lab hostname `ehrenberg.krets.com` is only where DNS points. Side effect: browsers also send the session cookie to VPS services under `krets.com`. Those services cannot validate it, but they could read it, so strip the `pkg_session` cookie on the VPS Traefik, or move the VPS behind the same gateway.
+Relying party ID and cookie domain come from the environment (`GATEWAY_RP_ID`, `GATEWAY_COOKIE_DOMAIN`). With both set to `example.com`, one passkey and one login cover `grafana.example.com`, `n8n.example.com` and the rest. Side effect: browsers send the session cookie to every host under the cookie domain, including ones not behind this gateway, so keep the cookie domain as narrow as the protected hosts allow.
 
 ## Revocation, recovery and failure modes
 
@@ -99,7 +99,7 @@ Keep at least two approved credentials for the admin (for example a synced passk
 - Store invite tokens and session IDs hashed.
 - Validate `rd` return URLs against an allowlist of your own hosts (no open redirect).
 - Strip the session cookie before forwarding to backends if they do not need it (Traefik `headers` middleware or the worker's response headers).
-- Admin UI is a separate listener (port 8081) published only on the LAN address of underlord, behind a password (`ADMIN_PASSWORD`). Docker-published ports bypass ufw/firewalld INPUT rules, so bind the published port to the LAN IP; do not rely on the host firewall alone. The auth router also excludes `/verify` so the forwardAuth endpoint is never reachable from outside.
+- Admin UI is a separate listener (port 8081) published only on a LAN address of the Docker host, behind a password (`ADMIN_PASSWORD`). Docker-published ports bypass ufw/firewalld INPUT rules, so bind the published port to the LAN IP; do not rely on the host firewall alone. The auth router also excludes `/verify` so the forwardAuth endpoint is never reachable from outside.
 - A wildcard certificate via ACME DNS challenge keeps subdomain names out of certificate transparency logs.
 - forwardAuth must fail closed. Do not set `trustForwardHeader` on a public entrypoint unless a trusted proxy sits in front.
 

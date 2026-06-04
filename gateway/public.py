@@ -81,7 +81,7 @@ def create_app(cfg: Config, store: Store) -> Starlette:
             u = urlsplit(rd)
         except ValueError:
             return "/"
-        if u.scheme == cfg.auth_scheme and u.netloc and cfg.redirect_allowed(u.netloc):
+        if u.scheme == cfg.scheme and u.netloc and cfg.redirect_allowed(u.netloc):
             return rd
         return "/"
 

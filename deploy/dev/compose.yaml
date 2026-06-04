@@ -23,6 +23,13 @@ services:
   gateway:
     build: ../..
     environment:
+      GATEWAY_RP_ID: pk.test
+      GATEWAY_RP_NAME: pk.test (dev)
+      GATEWAY_AUTH_HOST: auth.pk.test
+      GATEWAY_ADMIN_HOST: admin.pk.test
+      GATEWAY_COOKIE_DOMAIN: pk.test
+      GATEWAY_DB: /data/gateway.db
+      GATEWAY_RATE_LIMIT_PER_MINUTE: "1000"   # the e2e suite logs in from one IP
       ADMIN_PASSWORD: devpass
     volumes:
       - ./config.toml:/config/config.toml:ro

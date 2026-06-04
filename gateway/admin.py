@@ -1,4 +1,4 @@
-"""Admin UI. Serve only on a firewalled internal port (e.g. underlord.krets.com:8081)."""
+"""Admin UI on the LAN listener. Publish its port only on a LAN address."""
 
 from __future__ import annotations
 

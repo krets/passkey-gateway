@@ -1,5 +1,8 @@
 .venv
 .git
+.env
+docker-compose*.yml
+config.toml
 deploy
 tests
 *.db

@@ -2,18 +2,18 @@
 
 Passkey-only forwardAuth gateway for Traefik. Design: [spec.md](spec.md).
 
-## Production (underlord)
+## Production
 
 ```sh
-cd deploy
-cp .env.example .env        # DOMAIN, DNS provider token, ADMIN_PASSWORD, ADMIN_BIND_IP
-$EDITOR config.toml         # host -> scope map, public hosts
+cp .env.example .env                                          # identity, ACME, admin password
+cp docker-compose.override.example.yml docker-compose.override.yml   # your services
+cp config.example.toml config.toml                            # optional first-start seed
 docker compose up -d --build
 ```
 
-Services join by putting a router on the `edge` network (see `deploy/example-service.yaml`).
-Every router on :443 is gated; give its host a scope in `config.toml`, or it stays admin-only (`*`).
-Admin UI: `http://<ADMIN_BIND_IP>:8081`. Issue an invite for yourself with scope `*` first.
+Services join by putting a router on the `edge` network (see `docker-compose.override.example.yml`).
+Every router on :443 is gated; give its host a scope, or it stays admin-only (`*`).
+Admin UI: `http://<ADMIN_LAN_BIND>:8081`. Issue an invite for yourself with scope `*` first.
 
 ## Dev and tests
 

@@ -1,10 +1,11 @@
 # Serve the wildcard cert for unknown SNI names too, instead of
 # "TRAEFIK DEFAULT CERT", so probing reveals nothing about the stack.
+# CERT_DOMAIN is set on the Traefik container from TRAEFIK_CERT_DOMAIN in .env.
 tls:
   stores:
     default:
       defaultGeneratedCert:
         resolver: le
         domain:
-          main: krets.com
-          sans: ["*.krets.com"]
+          main: '{{ env "CERT_DOMAIN" }}'
+          sans: ['*.{{ env "CERT_DOMAIN" }}']

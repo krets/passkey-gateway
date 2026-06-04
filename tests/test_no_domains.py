@@ -1,0 +1,63 @@
+"""The repo is public and deployment-agnostic: no tracked file may name a real
+domain. Site-specific values belong in .env and docker-compose.override.yml."""
+
+from __future__ import annotations
+
+import pathlib
+import re
+import subprocess
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+
+TLDS = ("com|net|org|io|dev|app|ai|co|me|us|uk|de|nl|fr|ca|au|ch|eu|info|biz|xyz|cloud|"
+        "tech|site|online|lan|home|local|internal|cc|tv|gg")
+DOMAIN_RE = re.compile(
+    rf"(?<![\w.-])((?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+(?:{TLDS}))(?![\w-])", re.I)
+
+# Reserved/documentation names and third-party infrastructure the project
+# legitimately references (image registries, ACME directories, package index).
+ALLOWED = re.compile(r"""^(
+    (.+\.)?example\.(com|net|org)
+  | localhost
+  | (.+\.)?letsencrypt\.org
+  | ghcr\.io | docker\.io
+  | (.+\.)?pythonhosted\.org | pypi\.org
+  | claude\.ai
+)$""", re.X | re.I)
+
+SKIP = {"tests/test_no_domains.py"}
+
+
+def tracked_files() -> list[str]:
+    out = subprocess.run(["git", "ls-files", "-z"], cwd=ROOT, check=True,
+                         capture_output=True).stdout.decode()
+    return [f for f in out.split("\0") if f and f not in SKIP]
+
+
+def find_domains(text: str) -> set[str]:
+    return {m.group(1).lower() for m in DOMAIN_RE.finditer(text)
+            if not ALLOWED.match(m.group(1))}
+
+
+def test_detector_catches_real_domains():
+    assert find_domains("rule=Host(`grafana.mysite.com`)") == {"grafana.mysite.com"}
+    assert find_domains("rp_id = 'corp.io'; auth.home.lan") == {"corp.io", "auth.home.lan"}
+    assert find_domains("auth.example.com localhost www.pk.test gateway.db spec.md") == set()
+    assert find_domains("admin@example.com acme-v02.api.letsencrypt.org") == set()
+    assert find_domains("email you@mysite.net") == {"mysite.net"}
+
+
+def test_no_real_domains_in_tracked_files():
+    found: dict[str, set[str]] = {}
+    for name in tracked_files():
+        path = ROOT / name
+        if not path.is_file():
+            continue
+        try:
+            text = path.read_text(encoding="utf-8")
+        except UnicodeDecodeError:
+            continue
+        hits = find_domains(text)
+        if hits:
+            found[name] = hits
+    assert not found, f"real domain names in tracked files: {found}"
