@@ -10,7 +10,7 @@ import signal
 import uvicorn
 
 from . import admin, public
-from .config import load
+from .config import load, read_seed, refuse
 from .discovery import Discovery
 from .store import Store
 
@@ -31,6 +31,12 @@ async def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(levelname)s:     %(name)s: %(message)s")
     cfg = load()
     store = Store(cfg.db_path)
+    try:
+        if store.seed_policy(read_seed(cfg.seed_path), cfg):
+            logging.info("Applied bootstrap seed from %s", cfg.seed_path)
+    except ValueError as e:
+        refuse([str(e)])
+    refuse(store.policy_problems(cfg))
     servers = [Server(uvicorn.Config(public.create_app(cfg, store), host=cfg.listen[0],
                                      port=cfg.listen[1], access_log=False, proxy_headers=False))]
     if cfg.admin_lan_enabled:

@@ -66,10 +66,3 @@ def test_lan_admin_disabled_needs_no_password():
 def test_load_refuses_to_start(tmp_path):
     with pytest.raises(SystemExit, match="Refusing to start"):
         load({**BASE, "GATEWAY_RP_ID": "example.org"})
-
-
-def test_seed_hosts_must_be_inside_cookie_domain(tmp_path):
-    seed = tmp_path / "config.toml"
-    seed.write_text('[hosts]\n"grafana.example.org" = "grafana"\n')
-    with pytest.raises(SystemExit, match="outside GATEWAY_COOKIE_DOMAIN"):
-        load({**BASE, "GATEWAY_SEED_CONFIG": str(seed)})

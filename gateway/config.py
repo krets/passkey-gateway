@@ -49,8 +49,6 @@ class Config:
     traefik_api_url: str = ""
     traefik_poll_seconds: int = 60
     public_entrypoints: list[str] = field(default_factory=lambda: ["websecure"])
-    host_scopes: dict[str, str] = field(default_factory=dict)
-    public_hosts: list[str] = field(default_factory=list)
 
     def __post_init__(self):
         self.rp_name = self.rp_name or self.rp_id
@@ -71,18 +69,6 @@ class Config:
     @property
     def gateway_cookies(self) -> tuple[str, str]:
         return (self.cookie_name, self.admin_cookie_name)
-
-    def scope_for(self, host: str) -> str:
-        """Scope required for a host. Unmapped hosts need the '*' (admin) scope."""
-        if host in self.host_scopes:
-            return self.host_scopes[host]
-        for pattern, scope in self.host_scopes.items():
-            if pattern.startswith("*.") and host.endswith(pattern[1:]):
-                return scope
-        return "*"
-
-    def is_public(self, host: str) -> bool:
-        return host == self.auth_host or host in self.public_hosts
 
     def redirect_allowed(self, host: str) -> bool:
         host = host.split(":")[0].lower()
@@ -139,9 +125,8 @@ class Config:
         return out
 
     def host_problem(self, host: str) -> str | None:
-        """Why a protected host (exact or wildcard suffix) could never carry a session."""
-        bare = host.lstrip("*.")
-        if not within(bare, self.cookie_domain):
+        """Why a protected host (or wildcard suffix) could never carry a session."""
+        if not within(host, self.cookie_domain):
             return (f"{host} is outside GATEWAY_COOKIE_DOMAIN={self.cookie_domain}, "
                     "so the session cookie never reaches it")
         return None
@@ -209,6 +194,12 @@ def from_env(env: dict[str, str] | None = None) -> Config:
     )
 
 
+def refuse(problems: list[str]) -> None:
+    if problems:
+        raise SystemExit("Refusing to start, configuration is inconsistent:\n  - "
+                         + "\n  - ".join(problems))
+
+
 def read_seed(path: str) -> dict:
     """The optional bootstrap seed file, or {} if it does not exist."""
     try:
@@ -220,12 +211,6 @@ def read_seed(path: str) -> dict:
 
 def load(env: dict[str, str] | None = None) -> Config:
     cfg = from_env(env)
-    seed = read_seed(cfg.seed_path)
-    cfg.host_scopes = {k.lower(): v for k, v in seed.get("hosts", {}).items()}
-    cfg.public_hosts = [h.lower() for h in seed.get("public", {}).get("hosts", [])]
     problems = cfg.problems()
-    problems += [p for p in map(cfg.host_problem, cfg.host_scopes) if p]
-    if problems:
-        raise SystemExit("Refusing to start, configuration is inconsistent:\n  - "
-                         + "\n  - ".join(problems))
+    refuse(problems)
     return cfg

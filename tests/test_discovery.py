@@ -14,7 +14,7 @@ from starlette.testclient import TestClient
 from gateway import public
 from gateway.config import from_env
 from gateway.discovery import Discovery, lint, parse_routers, parse_rule
-from gateway.policy import ConfigPolicy
+from gateway.policy import Policy, compile_pattern
 
 from .conftest import ENV, approved_session
 
@@ -83,9 +83,14 @@ def dev_cfg():
     cfg = from_env({**ENV, "GATEWAY_RP_ID": "pk.test", "GATEWAY_AUTH_HOST": "auth.pk.test",
                     "GATEWAY_ADMIN_HOST": "admin.pk.test", "GATEWAY_COOKIE_DOMAIN": "pk.test",
                     "TRAEFIK_PUBLIC_ENTRYPOINTS": "websecure,plain"})
-    cfg.host_scopes = {"grafana.pk.test": "grafana", "n8n.pk.test": "n8n"}
-    cfg.public_hosts = ["www.pk.test"]
     return cfg
+
+
+@pytest.fixture
+def dev_policy():
+    return Policy({"grafana": [compile_pattern("grafana.pk.test")],
+                   "n8n": [compile_pattern("n8n.pk.test")]},
+                  [compile_pattern("www.pk.test")], ("auth.pk.test", "admin.pk.test"))
 
 
 def by_kind(findings):
@@ -95,9 +100,9 @@ def by_kind(findings):
     return out
 
 
-def test_lint_fixture(dev_cfg):
+def test_lint_fixture(dev_cfg, dev_policy):
     routers = parse_routers(ROUTERS, dev_cfg.forwardauth_middleware)
-    found = by_kind(lint(routers, ConfigPolicy(dev_cfg), dev_cfg, MIDDLEWARES))
+    found = by_kind(lint(routers, dev_policy, dev_cfg, MIDDLEWARES))
     # Routers without explicit entrypoints also landed on the ungated :8000.
     assert found["ungated"] == {"grafana@docker", "leaky@docker", "media@docker", "multi@docker",
                                 "n8n@docker", "secret@docker", "weird@docker"}
@@ -110,21 +115,21 @@ def test_lint_fixture(dev_cfg):
     assert not {"www@docker", "websecure-www@docker", "auth@docker"} & flagged
 
 
-def test_lint_only_public_entrypoints(dev_cfg):
+def test_lint_only_public_entrypoints(dev_cfg, dev_policy):
     dev_cfg.public_entrypoints = ["websecure"]
     found = by_kind(lint(parse_routers(ROUTERS, dev_cfg.forwardauth_middleware),
-                         ConfigPolicy(dev_cfg), dev_cfg, MIDDLEWARES))
+                         dev_policy, dev_cfg, MIDDLEWARES))
     assert "ungated" not in found
 
 
-def test_lint_middleware_headers(dev_cfg):
+def test_lint_middleware_headers(dev_cfg, dev_policy):
     mws = json.loads(json.dumps(MIDDLEWARES))
     fa = next(m for m in mws if m["type"] == "forwardauth")
     fa["forwardAuth"]["authResponseHeaders"] = ["X-Gateway-User"]
-    findings = lint([], ConfigPolicy(dev_cfg), dev_cfg, mws)
+    findings = lint([], dev_policy, dev_cfg, mws)
     assert [f.kind for f in findings] == ["middleware-headers"]
     assert "Cookie" in findings[0].message and "X-Gateway-Scopes" in findings[0].message
-    assert [f.kind for f in lint([], ConfigPolicy(dev_cfg), dev_cfg, [])] == ["middleware-missing"]
+    assert [f.kind for f in lint([], dev_policy, dev_cfg, [])] == ["middleware-missing"]
 
 
 class FakeTraefik:
@@ -193,3 +198,10 @@ def test_api_down_is_reported_and_never_blocks_authorization(cfg, store):
     r = client.get("/verify", headers={"X-Forwarded-Host": "grafana.example.com",
                                        "Cookie": f"pkg_session={token}"})
     assert r.status_code == 200
+
+
+def test_lint_regex_router_covered_by_identical_regex_scope(dev_cfg, dev_policy):
+    rx = r"^[a-z]+\.media\.pk\.test$"
+    policy = Policy({**dev_policy.scopes, "media": [compile_pattern(rx)]}, dev_policy.public)
+    found = by_kind(lint(parse_routers(ROUTERS, dev_cfg.forwardauth_middleware), policy, dev_cfg))
+    assert "websecure-media@docker" not in found["admin-only"]

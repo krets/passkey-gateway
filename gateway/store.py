@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import secrets
@@ -47,6 +48,22 @@ CREATE TABLE IF NOT EXISTS sessions (
     expires_at    INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS sessions_cred ON sessions(credential_id);
+-- Host -> scope mapping and the public list. The DB is authoritative; the
+-- optional config.toml seed is applied once, on first start.
+CREATE TABLE IF NOT EXISTS scope_patterns (
+    id         INTEGER PRIMARY KEY,
+    scope      TEXT NOT NULL,
+    pattern    TEXT NOT NULL,
+    kind       TEXT NOT NULL CHECK (kind IN ('exact', 'wildcard', 'regex')),
+    created_at INTEGER NOT NULL,
+    UNIQUE (scope, pattern)
+);
+CREATE TABLE IF NOT EXISTS public_patterns (
+    id         INTEGER PRIMARY KEY,
+    pattern    TEXT NOT NULL UNIQUE,
+    kind       TEXT NOT NULL CHECK (kind IN ('exact', 'wildcard', 'regex')),
+    created_at INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS meta (
     key   TEXT PRIMARY KEY,
     value TEXT NOT NULL
@@ -83,9 +100,6 @@ class Identity:
     credential_id: bytes
     scopes: set[str]
 
-    def allows(self, scope: str) -> bool:
-        return "*" in self.scopes or scope in self.scopes
-
 
 class Store:
     def __init__(self, path: str):
@@ -95,6 +109,7 @@ class Store:
         self.db.execute("PRAGMA foreign_keys=ON")
         self.db.executescript(SCHEMA)
         self.lock = threading.Lock()
+        self.policy_local_rev = 0
 
     def q(self, sql: str, *args) -> list[sqlite3.Row]:
         with self.lock:
@@ -241,6 +256,127 @@ class Store:
             self.q("UPDATE sessions SET last_seen_at=? WHERE id_hash=?", t, row["id_hash"])
         return Identity(row["name"], row["label"], row["credential_id"],
                         set(row["scopes"].split()))
+
+    # ---- host policy -----------------------------------------------------
+
+    def data_version(self) -> int:
+        """Changes whenever another connection (e.g. gatewayctl) commits."""
+        with self.lock:
+            return self.db.execute("PRAGMA data_version").fetchone()[0]
+
+    def _policy_write(self, sql: str, args: tuple) -> int:
+        with self.lock:
+            self.db.execute("BEGIN IMMEDIATE")
+            try:
+                n = self.db.execute(sql, args).rowcount
+                self.db.execute(
+                    "INSERT INTO meta (key, value) VALUES ('policy_rev', '1') ON CONFLICT(key)"
+                    " DO UPDATE SET value=CAST(CAST(value AS INTEGER) + 1 AS TEXT)")
+                self.db.execute("COMMIT")
+            except Exception:
+                self.db.execute("ROLLBACK")
+                raise
+            self.policy_local_rev += 1
+        return n
+
+    def scope_patterns(self) -> list[sqlite3.Row]:
+        return self.q("SELECT * FROM scope_patterns ORDER BY scope, pattern")
+
+    def public_patterns(self) -> list[sqlite3.Row]:
+        return self.q("SELECT * FROM public_patterns ORDER BY pattern")
+
+    def add_scope_pattern(self, scope: str, pattern: str, cfg) -> tuple[str, str]:
+        from .policy import compile_pattern, protected_pattern_problem, validate_scope_name
+        scope = validate_scope_name(scope)
+        p = compile_pattern(pattern)
+        problem = protected_pattern_problem(p, cfg)
+        if problem:
+            raise ValueError(problem)
+        try:
+            self._policy_write("INSERT INTO scope_patterns (scope, pattern, kind, created_at)"
+                               " VALUES (?,?,?,?)", (scope, p.text, p.kind, now()))
+        except sqlite3.IntegrityError:
+            raise ValueError(f"{scope} already has {p.text}") from None
+        return scope, p.text
+
+    def remove_scope_pattern(self, scope: str, pattern: str | None = None) -> int:
+        """Remove one pattern, or the whole scope when pattern is None."""
+        if pattern is None:
+            return self._policy_write("DELETE FROM scope_patterns WHERE scope=?", (scope,))
+        return self._policy_write("DELETE FROM scope_patterns WHERE scope=? AND pattern=?",
+                                  (scope, pattern))
+
+    def add_public(self, pattern: str) -> str:
+        from .policy import compile_pattern
+        p = compile_pattern(pattern)
+        try:
+            self._policy_write("INSERT INTO public_patterns (pattern, kind, created_at)"
+                               " VALUES (?,?,?)", (p.text, p.kind, now()))
+        except sqlite3.IntegrityError:
+            raise ValueError(f"{p.text} is already public") from None
+        return p.text
+
+    def remove_public(self, pattern: str) -> int:
+        return self._policy_write("DELETE FROM public_patterns WHERE pattern=?", (pattern,))
+
+    def load_policy(self, own_hosts: tuple[str, ...] = ()):
+        from .policy import Policy, compile_pattern
+        scopes: dict[str, list] = {}
+        for r in self.scope_patterns():
+            scopes.setdefault(r["scope"], []).append(compile_pattern(r["pattern"]))
+        public = [compile_pattern(r["pattern"]) for r in self.public_patterns()]
+        return Policy(scopes, public, tuple(h for h in own_hosts if h))
+
+    def seed_policy(self, seed: dict, cfg) -> bool:
+        """Apply the bootstrap seed if this DB has never been seeded. Returns True if applied.
+
+        Accepts [hosts] "host" = "scope", [scopes] name = ["pattern", ...] and
+        [public] hosts = [...]."""
+        if self.get_meta("seeded"):
+            return False
+        from .policy import compile_pattern, protected_pattern_problem, validate_scope_name
+        scoped = list((seed.get("hosts") or {}).items())
+        for scope, patterns in (seed.get("scopes") or {}).items():
+            scoped += [(pattern, scope) for pattern in
+                       ([patterns] if isinstance(patterns, str) else patterns)]
+        public = list((seed.get("public") or {}).get("hosts", []))
+        problems = []
+        for pattern, scope in scoped:  # validate everything before writing anything
+            try:
+                validate_scope_name(scope)
+                problem = protected_pattern_problem(compile_pattern(pattern), cfg)
+                if problem:
+                    problems.append(problem)
+            except ValueError as e:
+                problems.append(str(e))
+        for pattern in public:
+            try:
+                compile_pattern(pattern)
+            except ValueError as e:
+                problems.append(str(e))
+        if problems:
+            raise ValueError("seed file: " + "; ".join(problems))
+        for pattern, scope in scoped:
+            with contextlib.suppress(ValueError):  # duplicates in the seed
+                self.add_scope_pattern(scope, pattern, cfg)
+        for pattern in public:
+            with contextlib.suppress(ValueError):
+                self.add_public(pattern)
+        self.set_meta("seeded", {"at": now(), "applied": bool(seed)})
+        return True
+
+    def policy_problems(self, cfg) -> list[str]:
+        """Stored scope patterns that the current configuration cannot serve."""
+        from .policy import compile_pattern, protected_pattern_problem
+        out = []
+        for r in self.scope_patterns():
+            try:
+                problem = protected_pattern_problem(compile_pattern(r["pattern"]), cfg)
+            except ValueError as e:
+                problem = str(e)
+            if problem:
+                out.append(f"scope {r['scope']}: {problem}")
+        return out
 
     # ---- meta / discovery ------------------------------------------------
 

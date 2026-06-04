@@ -19,6 +19,7 @@ from webauthn.helpers.structs import (AuthenticatorSelectionCriteria, PublicKeyC
 
 from . import pages
 from .config import Config
+from .policy import PolicyCache
 from .store import Store
 
 CHALLENGE_COOKIE = "pkg_chal"
@@ -105,6 +106,7 @@ def upstream_headers(raw_cookie: str, identity_headers: dict[str, str] | None = 
 def create_app(cfg: Config, store: Store) -> Starlette:
     challenges = Challenges()
     limiter = RateLimit(per_minute=cfg.rate_limit_per_minute)
+    policies = PolicyCache(store, cfg)
     site = cfg.rp_name
 
     def safe_redirect(rd: str) -> str:
@@ -141,7 +143,8 @@ def create_app(cfg: Config, store: Store) -> Starlette:
             # The gateway's own hosts read its cookies themselves.
             return Response(status_code=200, headers=upstream_headers(raw))
         stripped = strip_cookies(raw, cfg.gateway_cookies)
-        if cfg.is_public(host):
+        policy = policies.get()
+        if policy.is_public(host):
             return Response(status_code=200, headers=upstream_headers(stripped))
 
         ident = current_identity(request)
@@ -153,7 +156,7 @@ def create_app(cfg: Config, store: Store) -> Starlette:
                 return RedirectResponse(f"{cfg.auth_origin}/?rd={quote(target, safe='')}", 302)
             return PlainTextResponse("Authentication required", 401)
 
-        if not ident.allows(cfg.scope_for(host)):
+        if not policy.allows(ident.scopes, host):
             return HTMLResponse(pages.message_page(
                 "No access", f"{ident.name} is not allowed to use {host}.",
                 f"{cfg.auth_origin}/?rd={quote('https://' + fwd_host + '/', safe='')}"), 403)

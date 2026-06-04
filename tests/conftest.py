@@ -26,15 +26,15 @@ def env(tmp_path) -> dict[str, str]:
 
 @pytest.fixture
 def cfg(env):
-    c = from_env(env)
-    c.host_scopes = {"grafana.example.com": "grafana", "*.media.example.com": "media"}
-    c.public_hosts = ["www.example.com"]
-    return c
+    return from_env(env)
 
 
 @pytest.fixture
 def store(cfg):
     s = Store(cfg.db_path)
+    s.add_scope_pattern("grafana", "grafana.example.com", cfg)
+    s.add_scope_pattern("media", "*.media.example.com", cfg)
+    s.add_public("www.example.com")
     yield s
     s.db.close()
 

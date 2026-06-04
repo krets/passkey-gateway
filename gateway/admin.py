@@ -16,7 +16,7 @@ from starlette.routing import Route
 from . import pages
 from .config import Config
 from .discovery import lint
-from .policy import ConfigPolicy
+from .policy import PolicyCache, compile_pattern, preview
 from .public import RateLimit, client_ip
 from .store import Store, now
 
@@ -50,6 +50,7 @@ def parse_days(value: str | None) -> float | None:
 def create_app(cfg: Config, store: Store) -> Starlette:
     key = secrets.token_bytes(32)
     limiter = RateLimit(per_minute=10)
+    policies = PolicyCache(store, cfg)
 
     def sign(exp: int) -> str:
         return f"{exp}.{hmac.new(key, str(exp).encode(), hashlib.sha256).hexdigest()}"
@@ -125,7 +126,7 @@ def create_app(cfg: Config, store: Store) -> Starlette:
         else:
             state = ("<span class='pill approved'>ok</span>" if disc["ok"] else
                      f"<span class='pill revoked'>failing</span> {escape(disc.get('error') or '')}")
-            findings = lint(store.routers(), ConfigPolicy(cfg), cfg,
+            findings = lint(store.routers(), policies.get(), cfg,
                             store.get_meta("forwardauth_middlewares"))
             rows = "".join(f"<tr><td><span class='pill {'revoked' if f.severity == 'error' else 'pending'}'>"
                            f"{f.severity}</span></td><td>{escape(f.router)}</td><td>{escape(f.message)}</td></tr>"
@@ -134,11 +135,12 @@ def create_app(cfg: Config, store: Store) -> Starlette:
                          f" · {disc.get('routers', 0)} routers</p>"
                          f"<table><tr><th></th><th>Router</th><th>Finding</th></tr>{rows}</table>")
 
-        scope_names = sorted(set(cfg.host_scopes.values()))
+        scope_names = policies.get().scope_names
         hint = ", ".join(scope_names) + (", " if scope_names else "") + "* (everything)"
         body = f"""
 <div class=row style='justify-content:space-between'><h1>Gateway admin</h1>
-  <form method=post action=/logout><button class=small>Sign out</button></form></div>
+  <div class=row><a href=/scopes>Scopes &amp; public list</a>
+  <form method=post action=/logout><button class=small>Sign out</button></form></div></div>
 {flash}
 <h2>Waiting for approval</h2>
 <div class=card><table><tr><th>Person</th><th>Device</th><th>Pairing code</th><th>Created</th><th></th></tr>{pending_rows}</table></div>
@@ -159,6 +161,42 @@ def create_app(cfg: Config, store: Store) -> Starlette:
 <h2>People</h2>
 {''.join(people) or "<p class=muted>No invites yet.</p>"}"""
         return HTMLResponse(pages.page("Gateway admin", body))
+
+    def scopes_page(flash: str = "", form: dict | None = None, matches_html: str = "") -> HTMLResponse:
+        form = form or {}
+        rows = "".join(f"""
+<tr><td>{escape(r['scope'])}</td><td><code>{escape(r['pattern'])}</code></td><td>{r['kind']}</td>
+<td><form method=post action=/scopes/remove><input type=hidden name=scope value='{escape(r['scope'])}'>
+<input type=hidden name=pattern value='{escape(r['pattern'])}'><button class='small danger'>Remove</button></form></td></tr>"""
+                       for r in store.scope_patterns()) or "<tr><td colspan=4 class=muted>No scope patterns: every gated host is admin-only.</td></tr>"
+        pub = "".join(f"""
+<tr><td><code>{escape(r['pattern'])}</code></td><td>{r['kind']}</td>
+<td><form method=post action=/public/remove><input type=hidden name=pattern value='{escape(r['pattern'])}'>
+<button class='small danger'>Remove</button></form></td></tr>"""
+                      for r in store.public_patterns()) or "<tr><td colspan=3 class=muted>Nothing is public.</td></tr>"
+        body = f"""
+<div class=row style='justify-content:space-between'><h1>Scopes &amp; public list</h1><a href=/>Back</a></div>
+{flash}
+<p class=muted>Patterns: <code>host.example.com</code> exact · <code>*.x.example.com</code> one label ·
+<code>**.x.example.com</code> one or more labels · <code>^regex$</code> anchored regex.
+Gated hosts that match no pattern need the <code>*</code> scope.</p>
+<h2>Scope patterns</h2>
+<div class=card><table><tr><th>Scope</th><th>Pattern</th><th>Kind</th><th></th></tr>{rows}</table></div>
+<h2>Add a pattern</h2>
+<form class=card method=post action=/scopes>
+  <div class=grid>
+    <div><label>Scope</label><input name=scope required value='{escape(form.get('scope', ''))}' placeholder=grafana></div>
+    <div><label>Pattern</label><input name=pattern required value='{escape(form.get('pattern', ''))}' placeholder='grafana.example.com'></div>
+    <div><label>List</label><select name=list><option value=scope>scope</option>
+      <option value=public {'selected' if form.get('list') == 'public' else ''}>public list</option></select></div>
+  </div><br>
+  <div class=row><button name=op value=preview>Preview matches</button><button name=op value=save>Save</button></div>
+  {matches_html}
+</form>
+<h2>Public list</h2>
+<p class=muted>Not session-checked. Gateway cookies and spoofed identity headers are still stripped.</p>
+<div class=card><table><tr><th>Pattern</th><th>Kind</th><th></th></tr>{pub}</table></div>"""
+        return HTMLResponse(pages.page("Scopes · Gateway admin", body))
 
     def link_flash(name: str, token: str) -> str:
         link = enroll_link(token)
@@ -215,6 +253,29 @@ def create_app(cfg: Config, store: Store) -> Starlette:
         token = store.relink_invite(params["id"], 7)
         return dashboard(link_flash(inv["name"], token))
 
+    async def scopes_index(request: Request) -> Response:
+        return scopes_page() if authed(request) else RedirectResponse("/", 303)
+
+    async def scopes_add(request: Request) -> Response:
+        if not authed(request):
+            return RedirectResponse("/", 303)
+        form = {k: str(v) for k, v in (await request.form()).items()}
+        try:
+            pattern = compile_pattern(form.get("pattern", ""))
+            if form.get("op") == "preview":
+                hits = preview(pattern, store.routers())
+                items = "".join(f"<li><code>{escape(h)}</code> <span class=muted>{escape(r)}</span></li>"
+                                for h, r in hits) or "<li class=muted>No discovered host matches.</li>"
+                return scopes_page(form=form, matches_html=(
+                    f"<p>{pattern.kind} pattern <code>{escape(pattern.text)}</code> matches:</p><ul>{items}</ul>"))
+            if form.get("list") == "public":
+                store.add_public(pattern.text)
+            else:
+                store.add_scope_pattern(form.get("scope", ""), pattern.text, cfg)
+        except ValueError as e:
+            return scopes_page(f"<p class=err>{escape(str(e))}</p>", form)
+        return RedirectResponse("/scopes", 303)
+
     def cred_id(params) -> bytes:
         return bytes.fromhex(params["cid"])
 
@@ -222,6 +283,13 @@ def create_app(cfg: Config, store: Store) -> Starlette:
         Route("/", index),
         Route("/login", login, methods=["POST"]),
         Route("/logout", logout, methods=["POST"]),
+        Route("/scopes", scopes_index),
+        Route("/scopes", scopes_add, methods=["POST"]),
+        Route("/scopes/remove", admin_action(lambda p, f: store.remove_scope_pattern(
+            str(f.get("scope", "")), str(f.get("pattern", ""))) and RedirectResponse("/scopes", 303)),
+            methods=["POST"]),
+        Route("/public/remove", admin_action(lambda p, f: store.remove_public(
+            str(f.get("pattern", ""))) and RedirectResponse("/scopes", 303)), methods=["POST"]),
         Route("/invites", admin_action(create_invite), methods=["POST"]),
         Route("/invites/{id:int}/relink", admin_action(relink), methods=["POST"]),
         Route("/invites/{id:int}/revoke", admin_action(
