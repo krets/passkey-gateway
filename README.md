@@ -25,7 +25,7 @@ by pairing code is optional. Design and rationale: [spec.md](spec.md).
 
 - **Default-closed.** The middleware sits on the `websecure` entrypoint, so every router
   is gated. Hosts on the public list pass unchecked; hosts that match no scope pattern
-  are admin-only (`*`).
+  are unscoped: only accounts with `*` reach them.
 - **Backends never see gateway cookies.** On every allow, the gateway returns the request's
   `Cookie` header minus `GATEWAY_COOKIE_NAME`/`GATEWAY_ADMIN_COOKIE_NAME`, and Traefik
   swaps it in because `Cookie` is listed in `authResponseHeaders` (verified against
@@ -42,7 +42,7 @@ cp .env.example .env                                               # identity, A
 cp docker-compose.override.example.yml docker-compose.override.yml # your services
 cp config.example.toml config.toml                                 # optional first-start seed
 docker compose up -d --build
-docker compose exec gateway gatewayctl issue-invite --scope '*' --label me
+docker compose exec gateway gatewayctl issue-invite --scope '*' --label me --admin
 ```
 
 Open the printed link on your device, create the passkey, then sign in at
@@ -50,7 +50,7 @@ Open the printed link on your device, create the passkey, then sign in at
 `docker-compose.override.yml`, both gitignored; the tracked files contain no domain.
 
 A service joins by putting a router on the `edge` network with
-`entrypoints=websecure` (see the override example). It is admin-only until its host is
+`entrypoints=websecure` (see the override example). It is unscoped (only `*` reaches it) until its host is
 given a scope (admin UI → Scopes, or `gatewayctl scopes add`), or put on the public list.
 
 ### Certificates: Cloudflare DNS challenge, staging first
@@ -115,10 +115,11 @@ user shares one rate-limit bucket.
 ## Admin
 
 - **Admin UI over 443** at `GATEWAY_ADMIN_HOST`. Requires a normal session whose account
-  holds `*`, then a fresh user-verifying passkey assertion from that same passkey. That
+  has the **admin flag** (`*` grants every service, never the admin panel), then a fresh user-verifying passkey assertion from that same passkey. That
   issues a separate admin session: host-only `Secure; HttpOnly; SameSite=Strict` cookie,
   stored hashed, bound to the parent session and passkey, 15 min idle / 1 h absolute.
-  Issuing a `*` invite, changing scopes or patterns, revoking anything, or changing the
+  Creating an admin or `*` account (or inviting to one), granting or removing the admin
+  flag, changing scopes or patterns, revoking anything, or changing the
   public list needs another assertion if the last one is older than 5 minutes. The app
   enforces all of this itself, so it stays closed even if the middleware is missing.
 - **Break-glass LAN admin** on `:8081` (`ADMIN_LAN_ENABLED`, default on), password
@@ -131,9 +132,10 @@ user shares one rate-limit bucket.
 
 ```
 gatewayctl issue-invite --label NAME --scope SCOPE [--scope ...] [--max-passkeys N]
-                        [--access 30d] [--expires 1d] [--preapprove]
+                        [--access 30d] [--admin] [--expires 1d] [--preapprove]
 gatewayctl issue-invite --account ID [--expires 1d] [--preapprove]   # one more passkey
 gatewayctl list-accounts | show-account ID | revoke-account ID | cancel-invite ID
+gatewayctl set-admin ID on|off
 gatewayctl revoke-sessions (--account ID | --all)
 gatewayctl scopes list | scopes add SCOPE PATTERN | scopes remove SCOPE [PATTERN]
 gatewayctl public list | public add PATTERN | public remove PATTERN
@@ -143,15 +145,15 @@ gatewayctl audit [--since 24h] [--json]
 
 ### Lockout recovery
 
-If no working passkey holds `*` (lost device, revoked by mistake):
+If no working passkey belongs to an admin account (lost device, revoked by mistake):
 
 ```sh
-docker compose exec gateway gatewayctl issue-invite --scope '*' --label recovery --preapprove
+docker compose exec gateway gatewayctl issue-invite --scope '*' --label recovery --admin --preapprove
 ```
 
 Open the link on a device and create a passkey; it works straight away (`--preapprove`
 matters only with `GATEWAY_REQUIRE_APPROVAL` on, where it skips the pairing-code step).
-Then revoke whatever was lost. Keep at least two `*` passkeys (for example a synced
+Then revoke whatever was lost. Keep at least two admin passkeys (for example a synced
 passkey and a hardware key).
 
 ### Accounts, invites and passkeys
@@ -169,7 +171,7 @@ limit. The same page lets them revoke any of their other passkeys (a lost phone,
 laptop), again after a passkey confirmation; the passkey they are signed in with cannot
 revoke itself. Revoking frees the slot for a replacement. `GATEWAY_SELF_INVITES=false`
 turns off self-service invites; self-revoke stays available. Signed in, the auth host's
-landing page links to this page, and to the admin panel for accounts holding `*`.
+landing page links to this page, and to the admin panel for admin accounts.
 
 New passkeys work as soon as they are enrolled. Set `GATEWAY_REQUIRE_APPROVAL=true` to
 hold each one as pending until an admin compares its pairing code and approves it.

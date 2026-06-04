@@ -73,7 +73,7 @@ def test_default_deny_and_all_access(policy):
     assert policy.allows({"grafana"}, "grafana.example.com")
     assert policy.allows({"both"}, "grafana.example.com")
     assert not policy.allows({"grafana"}, "tv.media.example.com")
-    assert not policy.allows({"grafana", "media"}, "unmapped.example.com")   # admin-only
+    assert not policy.allows({"grafana", "media"}, "unmapped.example.com")   # unscoped
     assert not policy.allows(set(), "grafana.example.com")
     assert policy.allows({"*"}, "unmapped.example.com")
     assert policy.allows({"*"}, "grafana.example.com")

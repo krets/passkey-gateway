@@ -4,7 +4,7 @@
 # Every router on the websecure entrypoint passes through the gateway
 # (default-closed). What differs is how the gateway treats the host:
 #   - gated:  give the host a scope in the admin UI (or with gatewayctl);
-#             until then it is admin-only (needs the "*" scope).
+#             until then it is unscoped (only the "*" scope reaches it).
 #   - public: add the host to the public list; requests pass unchecked, but
 #             gateway cookies and spoofed X-Gateway-* headers are still stripped.
 services:

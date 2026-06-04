@@ -46,7 +46,7 @@ def redeem(cfg, store, link: str):
 
 def test_recovery_invite_end_to_end(ctl, cfg, store):
     """The lockout recovery path: link from the CLI, enroll, sign in."""
-    code, out, _ = ctl("issue-invite", "--scope", "*", "--label", "recovery")
+    code, out, _ = ctl("issue-invite", "--scope", "*", "--label", "recovery", "--admin")
     assert code == 0 and out.startswith(f"{AUTH}/enroll#")
     dev, r = redeem(cfg, store, out)
     assert r.json() == {"approved": True}
@@ -54,6 +54,7 @@ def test_recovery_invite_end_to_end(ctl, cfg, store):
     opts = auth.post("/api/login/options").json()
     r = auth.post("/api/login/verify", json={"credential": dev.assertion(opts, AUTH), "rd": ""})
     assert r.status_code == 200 and "pkg_session" in r.headers["set-cookie"]
+    assert store.q("SELECT admin FROM accounts WHERE name='recovery'")[0]["admin"] == 1
     actions = {(a["actor"], a["action"]) for a in store.audit_log()}
     assert {("cli", "account.create"), ("cli", "invite.create")} <= actions
     assert any(a["action"] == "credential.enroll" and '"status": "approved"' in a["after"]
@@ -92,6 +93,18 @@ def test_default_limit_and_more_invites(ctl, cfg, store):
     inv = store.open_invites(acct["id"])[0]["id"]
     assert ctl("cancel-invite", str(inv))[0] == 0 and ctl("cancel-invite", str(inv))[0] == 2
     assert ctl("issue-invite", "--account", str(acct["id"]))[0] == 0
+
+
+def test_set_admin(ctl, store):
+    ctl("issue-invite", "--scope", "*", "--label", "Star")
+    acct = store.q("SELECT * FROM accounts WHERE name='Star'")[0]
+    assert acct["admin"] == 0                                    # "*" alone is not admin
+    assert ctl("set-admin", str(acct["id"]), "on")[0] == 0
+    assert store.account(acct["id"])["admin"] == 1
+    assert "ADMIN" in ctl("list-accounts")[1] and "admin: yes" in ctl("show-account", str(acct["id"]))[1]
+    assert ctl("set-admin", str(acct["id"]), "off")[0] == 0 and store.account(acct["id"])["admin"] == 0
+    assert ctl("issue-invite", "--account", str(acct["id"]), "--admin")[0] == 2
+    assert store.audit_log(action="account.admin")[0]["actor"] == "cli"
 
 
 def test_list_show_revoke(ctl, store):
@@ -142,8 +155,8 @@ def test_lint_exit_codes(ctl, env, store, cfg):
     middlewares = json.loads((FIXTURES / "traefik_middlewares.json").read_text())
     store.sync_services(parse_routers(routers, cfg.forwardauth_middleware),
                         [m for m in middlewares if m["type"] == "forwardauth"])
-    code, out, _ = ctl("lint")                                   # pk.test hosts: all admin-only
-    assert code == 1 and "admin-only" in out
+    code, out, _ = ctl("lint")                                   # pk.test hosts: all unscoped
+    assert code == 1 and "unscoped" in out
     clean = [{**r, "rule": "Host(`grafana.example.com`)"} for r in routers
              if r["name"] == "websecure-grafana@docker"]
     store.sync_services(parse_routers(clean, cfg.forwardauth_middleware),

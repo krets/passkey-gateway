@@ -154,7 +154,7 @@ class _Parser:
 
 def parse_rule(rule: str) -> list[dict] | None:
     """Hostnames a router rule can match, or None if that cannot be determined
-    (no host constraint, negated hosts, unknown syntax). None means admin-only."""
+    (no host constraint, negated hosts, unknown syntax). None means unscoped."""
     try:
         result = _Parser(_tokens(rule or "")).parse()
     except Unparsed:
@@ -214,7 +214,7 @@ class Finding:
 def lint(routers: list[Router], policy, cfg: Config,
          middlewares: list[dict] | None = None) -> list[Finding]:
     """Routers on public entrypoints that are neither gated nor public, gated
-    routers whose hosts match no scope (effectively admin-only), and a
+    routers whose hosts match no scope (effectively unscoped), and a
     forwardAuth middleware missing the headers that strip cookies.
 
     `policy` needs is_public(host) -> bool and scopes_for(host) -> set[str]."""
@@ -253,19 +253,19 @@ def lint(routers: list[Router], policy, cfg: Config,
             continue
         if r.hosts is None:
             findings.append(Finding("warning", "unparsed", r.name,
-                                    f"rule {r.rule!r} has no resolvable host; treated as admin-only"))
+                                    f"rule {r.rule!r} has no resolvable host; treated as unscoped"))
             continue
         for h in r.hosts:
             if h["kind"] == "regex":
                 if not policy.scopes_for_regex(h["value"]):
                     findings.append(Finding(
-                        "warning", "admin-only", r.name,
+                        "warning", "unscoped", r.name,
                         f"HostRegexp {h['value']} matches no scope's identical regex pattern; "
-                        "hosts it serves may be admin-only"))
+                        "hosts it serves may be unscoped"))
             elif h["value"] not in own and not policy.is_public(h["value"]) \
                     and not policy.scopes_for(h["value"]):
-                findings.append(Finding("warning", "admin-only", r.name,
-                                        f"{h['value']} matches no scope pattern (admin-only)"))
+                findings.append(Finding("warning", "unscoped", r.name,
+                                        f"{h['value']} matches no scope pattern; only '*' reaches it"))
     return findings
 
 

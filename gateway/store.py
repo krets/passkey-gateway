@@ -19,6 +19,7 @@ CREATE TABLE IF NOT EXISTS accounts (
     user_handle       BLOB NOT NULL,
     scopes            TEXT NOT NULL,
     max_passkeys      INTEGER NOT NULL,  -- active passkeys plus open invites
+    admin             INTEGER NOT NULL DEFAULT 0,  -- may open the admin panel (scopes do not)
     access_days       REAL,              -- NULL = indefinite
     access_expires_at INTEGER,           -- set on first approval
     revoked           INTEGER NOT NULL DEFAULT 0,
@@ -149,6 +150,7 @@ class Identity:
     credential_id: bytes
     scopes: set[str]
     account_id: int = 0
+    admin: bool = False
 
 
 # Schema v1 kept the person on the invite (one multi-use link per person).
@@ -169,6 +171,8 @@ INSERT INTO credentials (credential_id, public_key, sign_count, account_id, labe
                          status, aaguid, backed_up, created_at, approved_at, last_used_at)
     SELECT credential_id, public_key, sign_count, invite_id, label, pairing_code, status, aaguid,
            backed_up, created_at, approved_at, last_used_at FROM v1_credentials;
+-- v1 made every "*" holder an admin; keep that so nobody is locked out.
+UPDATE accounts SET admin = 1 WHERE ' ' || scopes || ' ' LIKE '% * %';
 DROP TABLE v1_credentials;
 DROP TABLE v1_invites;
 DELETE FROM challenges;
@@ -189,6 +193,11 @@ class Store:
 
     def _migrate(self) -> None:
         """Bring a v1 database (person = invite) to v2 (accounts + single-use invites)."""
+        acols = {r[1] for r in self.db.execute("PRAGMA table_info(accounts)")}
+        if acols and "admin" not in acols:
+            # Admin used to be implied by "*"; it is an explicit flag now.
+            self.db.execute("ALTER TABLE accounts ADD COLUMN admin INTEGER NOT NULL DEFAULT 0")
+            self.db.execute("UPDATE accounts SET admin = 1 WHERE ' ' || scopes || ' ' LIKE '% * %'")
         cols = {r[1] for r in self.db.execute("PRAGMA table_info(invites)")}
         if "name" not in cols:
             return
@@ -217,7 +226,7 @@ class Store:
     # ---- accounts ------------------------------------------------------
 
     def create_account(self, name: str, scopes: str, max_passkeys: int,
-                       access_days: float | None) -> int:
+                       access_days: float | None, admin: bool = False) -> int:
         name, scopes = name.strip(), normalize_scopes(scopes)
         if not name or not scopes:
             raise ValueError("Name and scopes are required.")
@@ -225,9 +234,9 @@ class Store:
             raise ValueError("The passkey limit must be at least 1.")
         with self.lock:
             cur = self.db.execute(
-                "INSERT INTO accounts (name, user_handle, scopes, max_passkeys, access_days, created_at)"
-                " VALUES (?,?,?,?,?,?)",
-                (name, secrets.token_bytes(16), scopes, max_passkeys, access_days, now()))
+                "INSERT INTO accounts (name, user_handle, scopes, max_passkeys, access_days, admin,"
+                " created_at) VALUES (?,?,?,?,?,?,?)",
+                (name, secrets.token_bytes(16), scopes, max_passkeys, access_days, int(admin), now()))
         return cur.lastrowid
 
     def account(self, account_id: int) -> sqlite3.Row | None:
@@ -235,6 +244,13 @@ class Store:
 
     def set_scopes(self, account_id: int, scopes: str) -> None:
         self.q("UPDATE accounts SET scopes=? WHERE id=?", normalize_scopes(scopes), account_id)
+
+    def set_admin(self, account_id: int, admin: bool) -> None:
+        self.q("UPDATE accounts SET admin=? WHERE id=?", int(admin), account_id)
+        if not admin:
+            # Their open admin panels close at once.
+            self.q("DELETE FROM admin_sessions WHERE kind='web' AND credential_id IN"
+                   " (SELECT credential_id FROM credentials WHERE account_id=?)", account_id)
 
     def set_max_passkeys(self, account_id: int, n: int) -> None:
         if n < 1:
@@ -373,7 +389,7 @@ class Store:
 
     def credential(self, credential_id: bytes) -> sqlite3.Row | None:
         return self.one(
-            "SELECT c.*, a.name, a.scopes, a.revoked AS account_revoked, a.access_expires_at"
+            "SELECT c.*, a.name, a.scopes, a.admin, a.revoked AS account_revoked, a.access_expires_at"
             " FROM credentials c JOIN accounts a ON a.id=c.account_id WHERE c.credential_id=?",
             credential_id)
 
@@ -512,7 +528,8 @@ class Store:
     def identity(self, token: str, idle: int) -> Identity | None:
         """Validate a session token; re-checks credential and account status every time."""
         row = self.one(
-            "SELECT s.*, c.status, c.label, c.account_id, a.name, a.scopes, a.revoked, a.access_expires_at"
+            "SELECT s.*, c.status, c.label, c.account_id, a.name, a.scopes, a.admin, a.revoked,"
+            " a.access_expires_at"
             " FROM sessions s JOIN credentials c ON c.credential_id=s.credential_id"
             " JOIN accounts a ON a.id=c.account_id WHERE s.id_hash=?", sha256(token))
         t = now()
@@ -526,7 +543,7 @@ class Store:
         if t - row["last_seen_at"] > 60:
             self.q("UPDATE sessions SET last_seen_at=? WHERE id_hash=?", t, row["id_hash"])
         return Identity(row["name"], row["label"], row["credential_id"],
-                        set(row["scopes"].split()), row["account_id"])
+                        set(row["scopes"].split()), row["account_id"], bool(row["admin"]))
 
     # ---- WebAuthn challenges ---------------------------------------------
 

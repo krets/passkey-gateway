@@ -6,9 +6,9 @@ Talks to the database directly and opens no network listener (the `lint`
 command makes one outbound request to the Traefik API when it is configured).
 Every change is written to the audit log with actor "cli".
 
-Lockout recovery: if no working passkey holds "*", run
+Lockout recovery: if no working passkey belongs to an admin account, run
 
-    gatewayctl issue-invite --scope '*' --label recovery --preapprove
+    gatewayctl issue-invite --scope '*' --label recovery --admin --preapprove
 
 and open the printed link on a device. --preapprove only matters when
 GATEWAY_REQUIRE_APPROVAL is on: the new passkey then skips the pairing-code step.
@@ -68,6 +68,8 @@ def parser() -> argparse.ArgumentParser:
                    help="how long the link stays usable (default 1d)")
     s.add_argument("--access", type=duration, default=None,
                    help="new person only: access period after first approval (default: indefinite)")
+    s.add_argument("--admin", action="store_true",
+                   help="new person only: may open the admin panel (scopes never grant it)")
     s.add_argument("--preapprove", action="store_true",
                    help="skip pairing approval even when GATEWAY_REQUIRE_APPROVAL is on (lockout recovery)")
 
@@ -76,6 +78,9 @@ def parser() -> argparse.ArgumentParser:
     s.add_argument("id", type=int)
     s = sub.add_parser("revoke-account", help="revoke a person, their passkeys, invites and sessions")
     s.add_argument("id", type=int)
+    s = sub.add_parser("set-admin", help="grant or remove the admin flag")
+    s.add_argument("id", type=int)
+    s.add_argument("state", choices=["on", "off"])
     s = sub.add_parser("cancel-invite", help="cancel an unused invite link")
     s.add_argument("id", type=int)
     s = sub.add_parser("revoke-sessions", help="sign devices out")
@@ -124,8 +129,9 @@ def main(argv: list[str] | None = None, env: dict[str, str] | None = None) -> in
     try:
         if args.cmd == "issue-invite":
             if args.account is not None:
-                if args.scope or args.max_passkeys or args.access:
-                    return fail("--scope, --max-passkeys and --access are for a new person (--label)")
+                if args.scope or args.max_passkeys or args.access or args.admin:
+                    return fail("--scope, --max-passkeys, --access and --admin are for a new person "
+                                "(--label); use set-admin for an existing account")
                 acct = store.account(args.account)
                 if acct is None:
                     return fail(f"no account {args.account}")
@@ -135,16 +141,17 @@ def main(argv: list[str] | None = None, env: dict[str, str] | None = None) -> in
                 scopes = normalize_scopes(" ".join(args.scope))
                 cap = cfg.default_max_passkeys if args.max_passkeys is None else args.max_passkeys
                 access_days = None if args.access is None else args.access / 86400
-                account_id = store.create_account(args.label, scopes, cap, access_days)
+                account_id = store.create_account(args.label, scopes, cap, access_days, args.admin)
                 audit("account.create", f"account {account_id} ({args.label})", after={
                     "name": args.label, "scopes": scopes, "max_passkeys": cap,
-                    "access_days": access_days})
+                    "access_days": access_days, "admin": args.admin})
                 acct = store.account(account_id)
             invite_id, token = store.create_invite(acct["id"], args.expires, "cli", args.preapprove)
             audit("invite.create", f"invite {invite_id} for account {acct['id']}", after={
                 "issued_by": "cli", "ttl_seconds": args.expires, "preapproved": args.preapprove})
             print(f"{cfg.auth_origin}/enroll#{token}", file=out)
-            print(f"invite {invite_id} for account {acct['id']} ({acct['name']}) [{acct['scopes']}],"
+            print(f"invite {invite_id} for account {acct['id']} ({acct['name']}) [{acct['scopes']}]"
+                  f"{' admin' if acct['admin'] else ''},"
                   f" one passkey, valid until {fmt(now() + args.expires)}"
                   + (", pre-approved" if args.preapprove else ""), file=sys.stderr)
 
@@ -153,8 +160,10 @@ def main(argv: list[str] | None = None, env: dict[str, str] | None = None) -> in
             for a in store.q("SELECT * FROM accounts ORDER BY id"):
                 active = sum(c["status"] != "revoked" for c in store.credentials_for(a["id"]))
                 rows.append([a["id"], a["name"], a["scopes"], f"{active}/{a['max_passkeys']}",
-                             len(store.open_invites(a["id"])), "revoked" if a["revoked"] else "active"])
-            print(table(rows, ["ID", "NAME", "SCOPES", "PASSKEYS", "OPEN INVITES", "STATE"]), file=out)
+                             len(store.open_invites(a["id"])), "yes" if a["admin"] else "",
+                             "revoked" if a["revoked"] else "active"])
+            print(table(rows, ["ID", "NAME", "SCOPES", "PASSKEYS", "OPEN INVITES", "ADMIN", "STATE"]),
+                  file=out)
 
         elif args.cmd == "show-account":
             a = store.account(args.id)
@@ -164,6 +173,7 @@ def main(argv: list[str] | None = None, env: dict[str, str] | None = None) -> in
             access = ("indefinite" if a["access_days"] is None else fmt(a["access_expires_at"])
                       if a["access_expires_at"] else f"{a['access_days']:g} days after approval")
             print(f"account {a['id']}: {a['name']}\n  scopes: {a['scopes']}\n"
+                  f"  admin: {'yes' if a['admin'] else 'no'}\n"
                   f"  state: {'revoked' if a['revoked'] else 'active'}\n"
                   f"  passkey slots: {used}/{cap} (open invites count)\n  access: {access}", file=out)
             rows = [[c["credential_id"].hex()[:16], c["label"] or "-", c["status"],
@@ -184,6 +194,16 @@ def main(argv: list[str] | None = None, env: dict[str, str] | None = None) -> in
             store.revoke_account(a["id"])
             audit("account.revoke", f"account {a['id']} ({a['name']})")
             print(f"revoked account {a['id']} ({a['name']})", file=out)
+
+        elif args.cmd == "set-admin":
+            a = store.account(args.id)
+            if a is None:
+                return fail(f"no account {args.id}")
+            on = args.state == "on"
+            store.set_admin(a["id"], on)
+            audit("account.admin", f"account {a['id']} ({a['name']})", {"admin": bool(a["admin"])},
+                  {"admin": on})
+            print(f"account {a['id']} ({a['name']}): admin {args.state}", file=out)
 
         elif args.cmd == "cancel-invite":
             inv = store.invite(args.id)

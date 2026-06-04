@@ -21,8 +21,8 @@ ADMIN = "https://admin.example.com"
 
 
 class Person:
-    def __init__(self, cfg, store, name: str, scopes: str, devices: int = 1):
-        self.account_id = store.create_account(name, scopes, 3, None)
+    def __init__(self, cfg, store, name: str, scopes: str, devices: int = 1, admin: bool = False):
+        self.account_id = store.create_account(name, scopes, 3, None, admin)
         self.cfg, self.store = cfg, store
         self.devices = [SoftAuthenticator(cfg.rp_id) for _ in range(devices)]
         auth = TestClient(public.create_app(cfg, store), base_url=AUTH)
@@ -68,7 +68,7 @@ def app(cfg, store):
 
 @pytest.fixture
 def boss(cfg, store):
-    return Person(cfg, store, "Boss", "*", devices=2)
+    return Person(cfg, store, "Boss", "*", devices=2, admin=True)
 
 
 @pytest.fixture
@@ -109,12 +109,46 @@ def test_normal_session_alone_never_grants_admin(boss, app):
     assert boss.store.q("SELECT COUNT(*) AS n FROM sessions")[0]["n"] >= 1
 
 
-def test_session_without_star_is_refused(cfg, store, app):
-    user = Person(cfg, store, "User", "grafana")
-    c = user.client(app)
+def test_non_admin_sessions_are_refused_even_with_star(cfg, store, app):
+    for name, scopes in (("User", "grafana"), ("Everything", "*")):
+        c = Person(cfg, store, name, scopes).client(app)
+        r = c.get("/")
+        assert r.status_code == 403 and "not an admin account" in r.text, name
+        assert c.post("/api/stepup/options").status_code == 403, name
+
+
+def test_admin_flag_needs_no_star(cfg, store, app):
+    ops = Person(cfg, store, "Ops", "grafana", admin=True)
+    c = ops.client(app)
+    assert step_up(c, ops.dev).status_code == 200
+    assert "<h1>People</h1>" in c.get("/").text
+
+
+def test_admin_flag_is_toggled_with_step_up_and_not_on_yourself(entered, store, cfg, boss, monkeypatch):
+    csrf = csrf_of(entered)
+    other = Person(cfg, store, "Deputy", "grafana")
+    r = entered.post(f"/accounts/{other.account_id}/admin",
+                     data={"csrf": csrf, "back": "/", "admin": "1"})
+    assert r.status_code == 303 and store.account(other.account_id)["admin"] == 1
+    entry = store.audit_log(action="account.admin")[0]
+    assert entry["before"] == '{"admin": false}' and entry["after"] == '{"admin": true}'
+    r = entered.post(f"/accounts/{boss.account_id}/admin",
+                     data={"csrf": csrf, "back": "/", "admin": "0"})
+    assert r.status_code == 400 and "own admin flag" in r.text
+    assert store.account(boss.account_id)["admin"] == 1
+    Clock(monkeypatch).advance(301)
+    r = entered.post(f"/accounts/{other.account_id}/admin",
+                     data={"csrf": csrf, "back": "/", "admin": "0"})
+    assert r.status_code == 403 and store.account(other.account_id)["admin"] == 1
+
+
+def test_removing_admin_closes_their_admin_session(store, cfg, app):
+    ops = Person(cfg, store, "Ops", "grafana", admin=True)
+    c = ops.client(app)
+    step_up(c, ops.dev)
+    assert c.get("/").status_code == 200
+    store.set_admin(ops.account_id, False)
     assert c.get("/").status_code == 403
-    opts = c.post("/api/stepup/options")
-    assert opts.status_code == 403
 
 
 def test_step_up_issues_strict_host_only_admin_cookie(boss, app):
@@ -241,6 +275,7 @@ def test_destructive_actions_require_fresh_step_up(entered, boss, monkeypatch):
         ("/public", {"op": "save", "pattern": "blog.example.com"}),
         ("/public/remove", {"pattern": "www.example.com"}),
         ("/accounts", {"name": "Root2", "scopes": "*", "max_passkeys": "1", "link_hours": "1"}),
+        ("/accounts", {"name": "Adm2", "scopes": "grafana", "admin": "1", "link_hours": "1"}),
         ("/sessions/revoke", {}),
         (f"/credentials/{boss.devices[1].cred_id.hex()}/revoke", {}),
         (f"/accounts/{boss.account_id}/scopes", {"scopes": "x"}),
@@ -298,7 +333,7 @@ def test_csrf_and_origin_enforced(entered, store):
 
 def test_admin_rate_limit_is_tighter(cfg, store):
     cfg.admin_rate_limit_per_minute = 3
-    boss = Person(cfg, store, "Boss", "*")
+    boss = Person(cfg, store, "Boss", "*", admin=True)
     c = boss.client(admin.create_app(cfg, store, "web"))
     codes = [c.post("/api/stepup/options").status_code for _ in range(4)]
     assert codes == [200, 200, 200, 429]

@@ -55,7 +55,7 @@ Scopes and the public list live in the database:
 | `**.media.example.com` | one or more labels below the suffix |
 | `^…$` | anchored regex on the whole host, case-insensitive; unanchored or invalid regex is rejected on save |
 
-A host can match several scopes; a person is allowed if their account holds any of them, or `*` (all-access, no patterns). A gated host matching no pattern is default-deny for everyone but `*`, so a new container is admin-only until it is given a scope. The host map cannot be spoofed by a misconfigured container, unlike a per-service scope header.
+A host can match several scopes; a person is allowed if their account holds any of them, or `*` (all-access, no patterns). A gated host matching no pattern is default-deny for everyone but `*`, so a new container is unscoped (reachable only with `*`) until it is given a scope. The host map cannot be spoofed by a misconfigured container, unlike a per-service scope header.
 
 Patterns are compiled into an in-memory policy (exact-host dict, wildcard suffix dicts, regex list) and cached. The cache is invalidated by local writes immediately and by writes from other processes (the CLI) through SQLite's `data_version` plus a `policy_rev` counter that every policy write bumps; the hot path costs one `PRAGMA data_version` per request.
 
@@ -90,7 +90,7 @@ A person is an **account**: name, scopes, access period (days after first approv
 3. The gateway verifies the attestation, re-checks the invite and limit in the same transaction, stores the credential and marks the invite used.
 4. By default the passkey is approved at once. With `GATEWAY_REQUIRE_APPROVAL=true` it is `pending` and shows a pairing code, which the admin compares before approving; invites issued with `gatewayctl issue-invite --preapprove` skip that step (lockout recovery). The first approval on an account starts its access period.
 
-**Self-revoke.** On the same page a person can revoke any of their other passkeys (pending or approved), after the same session-bound confirmation. The passkey behind the current session is refused, server-side, so nobody can lock themselves out by accident and a stolen session cannot remove the passkey it came from; that one is revoked from another passkey or by the admin. Revocation deletes the passkey's sessions at once and frees its slot. This works even with self-service invites turned off. Signed in, the auth host's landing page links to this page, and to the admin panel when the account holds `*`.
+**Self-revoke.** On the same page a person can revoke any of their other passkeys (pending or approved), after the same session-bound confirmation. The passkey behind the current session is refused, server-side, so nobody can lock themselves out by accident and a stolen session cannot remove the passkey it came from; that one is revoked from another passkey or by the admin. Revocation deletes the passkey's sessions at once and frees its slot. This works even with self-service invites turned off. Signed in, the auth host's landing page links to this page, and to the admin panel when the account is an admin.
 
 The short, single-use link is what makes approval optional: a leaked link yields at most one passkey, only until it expires, only within the account's limit, and every enrollment is audited (`credential.enroll`, with who issued the invite).
 
@@ -111,9 +111,10 @@ The short, single-use link is what makes approval optional: a leaked link yields
 The admin UI is served on `GATEWAY_ADMIN_HOST`. There is no separate admin account: one passkey per person.
 
 - Admin routes authorize inside the app and fail closed even if the Traefik middleware is missing from the admin router. Requests for any other `Host` get 404.
-- Entering admin requires a valid normal session whose account holds `*`, then a fresh WebAuthn assertion with `userVerification: "required"` from **that session's credential** (the assertion is restricted to it by `allowCredentials` and checked server-side), with the admin host as expected origin. The step-up challenge is bound to the parent session.
+- Admin is an explicit **flag on the account**, independent of scopes: `*` grants every service but never the admin panel, and an admin needs no particular scope. Accounts that held `*` before the flag existed are given it on upgrade, so nobody is locked out. An admin cannot remove their own flag from the web UI; removing it closes that account's open admin sessions.
+- Entering admin requires a valid normal session whose account has the admin flag, then a fresh WebAuthn assertion with `userVerification: "required"` from **that session's credential** (the assertion is restricted to it by `allowCredentials` and checked server-side), with the admin host as expected origin. The step-up challenge is bound to the parent session.
 - Success issues an **admin session**: cookie `GATEWAY_ADMIN_COOKIE_NAME`, host-only (no `Domain`), `Secure; HttpOnly; SameSite=Strict; Path=/`; stored hashed; bound to the parent session and credential and deleted with either (foreign keys and explicit revocation); 15 min idle, 1 h absolute (`ADMIN_IDLE_MINUTES`, `ADMIN_MAX_MINUTES`). The normal session cookie alone never grants admin, and the admin cookie is never accepted on another host.
-- **Step-up:** creating a `*` account (or a new invite for one), approving a passkey on a `*` account, changing an account's scopes, adding or removing scope patterns, changing the public list, rejecting or revoking passkeys, revoking people, revoking sessions and deleting revoked records require an assertion within `ADMIN_STEPUP_SECONDS` (default 300). The browser runs the step-up automatically when the window has lapsed; the server enforces it regardless.
+- **Step-up:** creating an admin or `*` account (or a new invite for one), approving a passkey on such an account, granting or removing the admin flag, changing an account's scopes, adding or removing scope patterns, changing the public list, rejecting or revoking passkeys, revoking people, revoking sessions and deleting revoked records require an assertion within `ADMIN_STEPUP_SECONDS` (default 300). The browser runs the step-up automatically when the window has lapsed; the server enforces it regardless.
 - **CSRF and Origin:** every state-changing request carries a per-admin-session CSRF token (form field or `X-CSRF-Token`) and must come from the admin origin. Because admin pages send `Referrer-Policy: no-referrer`, browsers send `Origin: null` even on same-origin POSTs (observed in Chromium); `null` is accepted only together with the browser-set `Sec-Fetch-Site: same-origin`. Any other or missing Origin is refused.
 - **Rate limits:** admin actions, step-up and the LAN password share a per-IP limit (`GATEWAY_ADMIN_RATE_LIMIT_PER_MINUTE`, default 10) that must be lower than the login limit (default 20).
 - **Headers:** strict CSP (`default-src 'none'; script-src 'self'; style-src 'self'; frame-ancestors 'none'; form-action 'self'; base-uri 'none'`), `X-Frame-Options: DENY`, `Cache-Control: no-store`, `Referrer-Policy: no-referrer`, `X-Content-Type-Options: nosniff`. No inline script or style anywhere; the auth host pages use the same policy.
@@ -126,7 +127,7 @@ Pages: people (the dashboard: a sortable table of accounts by status, name, last
 
 ### CLI
 
-`gatewayctl` (`docker compose exec gateway gatewayctl ...`) talks to the database directly, opens no listener and audits as actor `cli`: `issue-invite` (new person, or `--account ID` for one more passkey), `list-accounts`, `show-account`, `revoke-account`, `cancel-invite`, `revoke-sessions`, `scopes list|add|remove`, `public list|add|remove`, `lint` (exit 1 on findings), `audit [--since] [--json]`.
+`gatewayctl` (`docker compose exec gateway gatewayctl ...`) talks to the database directly, opens no listener and audits as actor `cli`: `issue-invite` (new person, optionally `--admin`, or `--account ID` for one more passkey), `set-admin ID on|off`, `list-accounts`, `show-account`, `revoke-account`, `cancel-invite`, `revoke-sessions`, `scopes list|add|remove`, `public list|add|remove`, `lint` (exit 1 on findings), `audit [--since] [--json]`.
 
 ### Audit log
 
@@ -136,12 +137,12 @@ Every admin, LAN and CLI change records timestamp, actor (account name/passkey l
 
 The gateway polls `TRAEFIK_API_URL` (`/api/http/routers`, `/api/http/middlewares`, following pagination) every `TRAEFIK_POLL_SECONDS`. The API is served on Traefik's internal `traefik` entrypoint, which is not published and never routed on `websecure`.
 
-Router rules are parsed into hosts: `Host(...)` (including multi-argument v2 style), `HostRegexp(...)`, `||`, `&&` with non-host matchers, parentheses and negated non-host matchers. A rule whose hosts cannot be determined (no host matcher, a negated host, `Host || PathPrefix`, v2 `HostRegexp` syntax, …) is stored as `unparsed` and treated as admin-only. Each router is stored with name, hosts, provider, entrypoints, middlewares, Traefik status, whether the gateway middleware is attached, `first_seen` and `last_seen`; routers that disappear are marked stale, never deleted. Note that the API reports entrypoint-level middlewares on each router, and a router without explicit entrypoints appears once per entrypoint (`<entrypoint>-<name>`).
+Router rules are parsed into hosts: `Host(...)` (including multi-argument v2 style), `HostRegexp(...)`, `||`, `&&` with non-host matchers, parentheses and negated non-host matchers. A rule whose hosts cannot be determined (no host matcher, a negated host, `Host || PathPrefix`, v2 `HostRegexp` syntax, …) is stored as `unparsed` and treated as unscoped. Each router is stored with name, hosts, provider, entrypoints, middlewares, Traefik status, whether the gateway middleware is attached, `first_seen` and `last_seen`; routers that disappear are marked stale, never deleted. Note that the API reports entrypoint-level middlewares on each router, and a router without explicit entrypoints appears once per entrypoint (`<entrypoint>-<name>`).
 
 Lint findings:
 
 - **ungated** (error): a router on a public entrypoint (`TRAEFIK_PUBLIC_ENTRYPOINTS`) without the gateway middleware whose hosts are not all public.
-- **admin-only** (warning): a gated router host that matches no scope pattern; a `HostRegexp` counts as covered only by an identical regex pattern.
+- **unscoped** (warning): a gated router host that matches no scope pattern; a `HostRegexp` counts as covered only by an identical regex pattern.
 - **unparsed** (warning): a gated router whose hosts cannot be determined.
 - **middleware-missing / middleware-headers** (error): the forwardAuth middleware does not exist, or its `authResponseHeaders` lack `Cookie`, `X-Gateway-User` or `X-Gateway-Scopes`.
 
@@ -153,7 +154,7 @@ SQLite. Secrets (invite tokens, session and admin session IDs, challenge keys) a
 
 | Table | Key fields | Notes |
 | --- | --- | --- |
-| accounts | id, name, user\_handle, scopes, max\_passkeys, access\_days, access\_expires\_at, revoked | The person. |
+| accounts | id, name, user\_handle, scopes, max\_passkeys, admin, access\_days, access\_expires\_at, revoked | The person. |
 | invites | id, account\_id, token\_hash, expires\_at, preapproved, created\_by (admin / cli / self), used\_at, cancelled | Single-use enrollment links. |
 | credentials | credential\_id, public\_key, sign\_count, account\_id, invite\_id, label, pairing\_code, status (pending / approved / revoked), aaguid, backed\_up, created\_at, approved\_at, last\_used\_at | One per device or passkey provider. |
 | sessions | id\_hash, credential\_id, created\_at, last\_seen\_at, expires\_at | Deleted on logout, expiry or revocation. |
@@ -173,12 +174,12 @@ SQLite. Secrets (invite tokens, session and admin session IDs, challenge keys) a
 | Session expired | Login redirect | One passkey tap |
 | Credential revoked by admin | Sessions and admin sessions deleted, login refused; its slot is freed | New invite on the same account if access should return |
 | Passkey provider or hardware key lost | Cannot log in on that device | Revoke it; the person invites a replacement from another passkey, or the admin issues one |
-| Every `*` passkey lost | Admin UI unreachable over 443 | `gatewayctl issue-invite --scope '*' --preapprove`, or the LAN admin |
+| Every admin passkey lost | Admin UI unreachable over 443 | `gatewayctl issue-invite --scope '*' --label recovery --admin`, or the LAN admin |
 | Gateway restarted mid-login | Ceremony completes (challenges are in the DB) | — |
 | Traefik API unreachable | Discovery shows "failing"; authorization unaffected | Fix the API endpoint |
 | Gateway down or unhealthy | Traefik drops the `passkey-auth` middleware, so every router on :443 returns 404; nothing passes | Restart. The health check (1 s start interval) brings it back within seconds |
 
-Keep at least two `*` passkeys (for example a synced passkey and a hardware key).
+Keep at least two admin passkeys (for example a synced passkey and a hardware key).
 
 ## Multiple gateways
 

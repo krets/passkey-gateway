@@ -1,7 +1,7 @@
 """Admin UI. Two transports share the same pages and actions:
 
 web  GATEWAY_ADMIN_HOST over 443, through Traefik. Requires a valid normal
-     session whose account holds "*", then a fresh user-verifying assertion from
+     session whose account carries the admin flag, then a fresh user-verifying assertion from
      that session's passkey, which issues a separate short-lived admin session
      (host-only cookie, bound to the parent session and credential). Destructive
      actions need another assertion within ADMIN_STEPUP_SECONDS.
@@ -152,6 +152,11 @@ def has_star(scopes: str) -> bool:
     return "*" in (scopes or "").replace(",", " ").split()
 
 
+def privileged(acct) -> bool:
+    """Accounts whose changes need a fresh step-up: admins and all-access holders."""
+    return bool(acct["admin"]) or has_star(acct["scopes"])
+
+
 @dataclass
 class Ctx:
     """An authorized admin request."""
@@ -163,6 +168,7 @@ class Ctx:
     ip: str
     user_agent: str
     window: int
+    account_id: int = 0
 
     @property
     def fresh(self) -> bool:
@@ -238,14 +244,14 @@ def create_app(cfg: Config, store: Store, mode: str = "web") -> Starlette:
                 return RedirectResponse(f"{cfg.auth_origin}/?rd={quote(target, safe='')}", 302,
                                         headers=headers)
             return deny(401, "Authentication required")
-        if "*" not in ident.scopes:
-            return html(f"<div class=card><h1>No admin access</h1><p>{escape(ident.name)} does not "
-                        "hold the <code>*</code> scope.</p></div>", 403, narrow=True, scripts=())
+        if not ident.admin:
+            return html(f"<div class=card><h1>No admin access</h1><p>{escape(ident.name)} is not "
+                        "an admin account.</p></div>", 403, narrow=True, scripts=())
         adm = store.admin_session(token, "web", cfg.admin_idle, parent, ident.credential_id)
         if adm is None:
             return enter_page(ident) if is_get else deny(401, "Confirm with your passkey first")
         return Ctx("web", actor_of(ident), adm["csrf"], token, adm["stepup_at"], ip(request),
-                   request.headers.get("user-agent", ""), cfg.stepup_window)
+                   request.headers.get("user-agent", ""), cfg.stepup_window, ident.account_id)
 
     def audit(ctx: Ctx, action: str, target: str | None = None, before=None, after=None) -> None:
         store.audit(ctx.actor, action, target, before, after, ctx.ip, ctx.user_agent)
@@ -355,7 +361,7 @@ Confirm with your passkey to open the admin panel.</p>
 
     def passkey_rows(ctx: Ctx, p: dict) -> str:
         back = f"/#account-{p['id']}"
-        star = has_star(p["account"]["scopes"])
+        star = privileged(p["account"])
         rows = []
         for c in p["creds"]:
             cid = f"/credentials/{c['credential_id'].hex()}"
@@ -390,7 +396,7 @@ Confirm with your passkey to open the admin panel.</p>
     def person_detail(ctx: Ctx, p: dict) -> str:
         acct, back, open_links = p["account"], f"/#account-{p['id']}", p["invites"]
         base = f"/accounts/{acct['id']}"
-        star = has_star(acct["scopes"])
+        star = privileged(acct)
         meta = (f"<p class=muted>scopes <code>{escape(acct['scopes'])}</code> · access {fmt_access(acct)} · "
                 f"passkeys {p['active_keys']} of {acct['max_passkeys']}"
                 f"{f' + {len(open_links)} open invite' if open_links else ''}"
@@ -407,6 +413,9 @@ Confirm with your passkey to open the admin panel.</p>
 {form(ctx, f"{base}/passkeys", f"<input name=max_passkeys type=number min=1 value={acct['max_passkeys']}>"
       "<button class=small>Set passkey limit</button>", back=back)}
 {button(ctx, f"{base}/invite", "New invite link", back=back, stepup=star)}
+{form(ctx, f"{base}/admin", f"<input type=hidden name=admin value={'0' if acct['admin'] else '1'}>"
+      f"<button class=small>{'Remove admin' if acct['admin'] else 'Make admin'}</button>", back=back,
+      stepup="1", confirm=None if acct["admin"] else f"Let {acct['name']} open the admin panel?")}
 {button(ctx, f"{base}/sessions/revoke", "Revoke sessions", back=back, stepup=True)}
 {button(ctx, f"{base}/revoke", "Revoke all", back=back, danger=True, stepup=True,
         confirm=f"Revoke {acct['name']}, their passkeys and open invites?")}"""
@@ -432,7 +441,7 @@ Confirm with your passkey to open the admin panel.</p>
             links = (f" <span class=muted title='open invite links'>+{len(p['invites'])}</span>"
                      if p["invites"] and p["status"] != "invited" else "")
             rows.append(f"""<tr class=person id=account-{p['id']} data-expand=detail-{p['id']}>
-<td class=twisty><span>▸</span></td><td><strong>{escape(p['name'])}</strong></td><td>{flag}</td>
+<td class=twisty><span>▸</span></td><td><strong>{escape(p['name'])}</strong>{" <span class='pill admin'>admin</span>" if acct['admin'] else ''}</td><td>{flag}</td>
 <td class=muted>{escape(acct['scopes'])}</td><td>{p['active_keys']}/{acct['max_passkeys']}{links}</td>
 <td title='{fmt_time(p['last_login'])}'>{ago(p['last_login'])}</td><td>{p['sessions']}</td></tr>
 <tr class=detail id=detail-{p['id']} hidden><td colspan=7>{person_detail(ctx, p)}</td></tr>""")
@@ -443,7 +452,7 @@ Confirm with your passkey to open the admin panel.</p>
             items = "".join(f"""<tr><td><a href='#account-{p['id']}'>{escape(p['name'])}</a></td>
 <td>{escape(c['label'] or '—')}</td><td><span class=pcode>{escape(c['pairing_code'])}</span></td>
 <td class=row>{button(ctx, f"/credentials/{c['credential_id'].hex()}/approve", "Approve", back="/",
-                      stepup=has_star(p['account']['scopes']))}
+                      stepup=privileged(p['account']))}
 {button(ctx, f"/credentials/{c['credential_id'].hex()}/reject", "Reject", back="/", danger=True,
         stepup=True)}</td></tr>""" for p, c in pending)
             waiting = (f"<div class='card mb attention'><strong>Waiting for approval</strong>"
@@ -456,6 +465,7 @@ Confirm with your passkey to open the admin panel.</p>
   <div><label>Passkey limit</label><input name=max_passkeys type=number min=1 value={cfg.default_max_passkeys}></div>
   <div><label>Link valid (hours)</label><input name=link_hours type=number min=0.1 step=any value=24></div>
   <div><label>Access after approval (days)</label><input name=access_days type=number min=0.01 step=any placeholder="blank = indefinite"></div>
+  <div><label><input type=checkbox name=admin value=1> Admin</label><span class=muted>may open this panel (scopes, even <code>*</code>, do not grant it)</span></div>
 </div><p class=muted>Scopes: {escape(hint)}. The link enrolls one passkey; once signed in, the
 person can add more up to the limit from their own page.</p><button>Create invite</button>""",
                    back="/", cls="", stepup="star")
@@ -480,7 +490,7 @@ person can add more up to the limit from their own page.</p><button>Create invit
             hosts = None if r["hosts"] is None else json.loads(r["hosts"])
             pills = [("gated", "gated") if r["gated"] else ("ungated", "ungated")]
             if hosts is None:
-                pills.append(("unparsed", "unparsed · admin-only"))
+                pills.append(("unparsed", "unparsed · unscoped"))
             if r["stale"]:
                 pills.append(("stale", "stale"))
             host_cells = []
@@ -489,11 +499,11 @@ person can add more up to the limit from their own page.</p><button>Create invit
                     note = "gateway"
                 elif h["kind"] == "regex":
                     sc = policy.scopes_for_regex(h["value"])
-                    note = ", ".join(sorted(sc)) or "admin-only"
+                    note = ", ".join(sorted(sc)) or "unscoped"
                 elif policy.is_public(h["value"]):
                     note = "<span class=public>public</span>"
                 else:
-                    note = ", ".join(sorted(policy.scopes_for(h["value"]))) or "admin-only"
+                    note = ", ".join(sorted(policy.scopes_for(h["value"]))) or "unscoped"
                 host_cells.append(f"<code>{escape(h['value'])}</code> → {note}")
             rows.append(f"""<tr><td>{escape(r['name'])}</td>
 <td>{'<br>'.join(host_cells) or f"<code>{escape(r['rule'])}</code>"}</td>
@@ -531,10 +541,10 @@ more labels · <code>^regex$</code> anchored regex (whole host, case-insensitive
     "<button class='small danger'>Remove</button>", back='/scopes', stepup='1')}</td></tr>"""
                        for r in store.scope_patterns())
         return f"""<h1>Scopes</h1>{PATTERN_HELP}
-<p class=muted>A gated host that matches no pattern is admin-only (<code>*</code>).
+<p class=muted>A gated host that matches no pattern is unscoped: only <code>*</code> reaches it.
 <code>*</code> itself is built in and needs no patterns.</p>
 <div class=card><table><tr><th>Scope</th><th>Pattern</th><th>Kind</th><th></th></tr>
-{rows or "<tr><td colspan=4 class=muted>No scope patterns yet: every gated host is admin-only.</td></tr>"}</table></div>
+{rows or "<tr><td colspan=4 class=muted>No scope patterns yet: every gated host is unscoped (only <code>*</code> reaches it).</td></tr>"}</table></div>
 <h2>Add a pattern</h2>{pattern_form(ctx, '/scopes', '/scopes', fields or {}, True, matches)}"""
 
     def public_list(ctx: Ctx, request: Request, fields: dict | None = None, matches: str = "") -> str:
@@ -658,10 +668,12 @@ are still stripped before the backend.</p>
         if ttl < 60:
             raise ValueError("The link must stay valid for at least a minute.")
         access_days = parse_days(f.get("access_days"))
-        account_id = store.create_account(name, scopes, max_passkeys, access_days)
+        is_admin = bool(f.get("admin"))
+        account_id = store.create_account(name, scopes, max_passkeys, access_days, is_admin)
         invite_id, token = store.create_invite(account_id, ttl, "admin")
         audit(ctx, "account.create", f"account {account_id} ({name})", after={
-            "name": name, "scopes": scopes, "max_passkeys": max_passkeys, "access_days": access_days})
+            "name": name, "scopes": scopes, "max_passkeys": max_passkeys, "access_days": access_days,
+            "admin": is_admin})
         audit(ctx, "invite.create", f"invite {invite_id} for account {account_id}",
               after={"issued_by": "admin", "ttl_seconds": ttl})
         return link_flash(name, token, ttl)
@@ -687,6 +699,15 @@ are still stripped before the backend.</p>
             raise ValueError("A person needs at least one scope; revoke them instead.")
         store.set_scopes(acct["id"], scopes)
         audit(ctx, "account.scopes", acct_target(acct), {"scopes": acct["scopes"]}, {"scopes": scopes})
+
+    def set_admin(ctx, params, f, request):
+        acct = account_or_fail(params["id"])
+        on = f.get("admin") == "1"
+        if not on and ctx.account_id == acct["id"]:
+            raise ValueError("You cannot remove your own admin flag; another admin (or the LAN "
+                             "admin, or gatewayctl) can.")
+        store.set_admin(acct["id"], on)
+        audit(ctx, "account.admin", acct_target(acct), {"admin": bool(acct["admin"])}, {"admin": on})
 
     def set_access(ctx, params, f, request):
         acct = account_or_fail(params["id"])
@@ -788,14 +809,14 @@ are still stripped before the backend.</p>
 
     def star_account(params, f) -> bool:
         acct = store.account(params["id"])
-        return acct is not None and has_star(acct["scopes"])
+        return acct is not None and privileged(acct)
 
     def star_credential(params, f) -> bool:
         try:
             cred = store.credential(bytes.fromhex(params["cid"]))
         except ValueError:
             return True
-        return cred is None or has_star(cred["scopes"])
+        return cred is None or privileged(cred)
 
     def saving(params, f) -> bool:
         return f.get("op") != "preview"
@@ -853,7 +874,7 @@ are still stripped before the backend.</p>
         ident, parent = principal(request)
         if ident is None:
             return json_err("Your session has ended. Sign in again.", 401)
-        if "*" not in ident.scopes:
+        if not ident.admin:
             return json_err("This passkey cannot open the admin panel.", 403)
         token = cookie_value(raw_cookies(request), cookie_name)
         adm = store.admin_session(token, "web", cfg.admin_idle, parent, ident.credential_id)
@@ -926,10 +947,12 @@ are still stripped before the backend.</p>
         Route("/invites", old_invites),
         Route("/static/{name}", static),
         Route("/logout", logout, methods=["POST"]),
-        Route("/accounts", action(create_account, stepup=lambda p, f: has_star(str(f.get("scopes", "")))),
+        Route("/accounts", action(create_account, stepup=lambda p, f: has_star(str(f.get("scopes", "")))
+                                  or bool(f.get("admin"))),
               methods=["POST"]),
         Route("/accounts/{id:int}/invite", action(new_invite, stepup=star_account), methods=["POST"]),
         Route("/accounts/{id:int}/scopes", action(set_scopes, stepup=True), methods=["POST"]),
+        Route("/accounts/{id:int}/admin", action(set_admin, stepup=True), methods=["POST"]),
         Route("/accounts/{id:int}/access", action(set_access), methods=["POST"]),
         Route("/accounts/{id:int}/passkeys", action(set_passkeys), methods=["POST"]),
         Route("/accounts/{id:int}/revoke", action(revoke_account, stepup=True), methods=["POST"]),

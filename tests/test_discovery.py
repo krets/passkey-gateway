@@ -106,7 +106,7 @@ def test_lint_fixture(dev_cfg, dev_policy):
     # Routers without explicit entrypoints also landed on the ungated :8000.
     assert found["ungated"] == {"grafana@docker", "leaky@docker", "media@docker", "multi@docker",
                                 "n8n@docker", "secret@docker", "weird@docker"}
-    assert found["admin-only"] == {"websecure-secret@docker", "websecure-multi@docker",
+    assert found["unscoped"] == {"websecure-secret@docker", "websecure-multi@docker",
                                    "websecure-media@docker"}
     assert found["unparsed"] == {"websecure-weird@docker"}
     assert "middleware-headers" not in found and "middleware-missing" not in found
@@ -203,4 +203,4 @@ def test_lint_regex_router_covered_by_identical_regex_scope(dev_cfg, dev_policy)
     rx = r"^[a-z]+\.media\.pk\.test$"
     policy = Policy({**dev_policy.scopes, "media": [compile_pattern(rx)]}, dev_policy.public)
     found = by_kind(lint(parse_routers(ROUTERS, dev_cfg.forwardauth_middleware), policy, dev_cfg))
-    assert "websecure-media@docker" not in found["admin-only"]
+    assert "websecure-media@docker" not in found["unscoped"]

@@ -70,7 +70,7 @@ def admin(browser) -> Page:
     return page
 
 
-def invite(admin: Page, name: str, scopes: str, **fields) -> str:
+def invite(admin: Page, name: str, scopes: str, is_admin: bool = False, **fields) -> str:
     admin.goto(ADMIN)
     admin.get_by_text("New invite", exact=True).click()
     form = admin.locator("form[action='/accounts']")
@@ -80,6 +80,8 @@ def invite(admin: Page, name: str, scopes: str, **fields) -> str:
         field = form.locator(f"input[name={k}]")
         field.evaluate("el => el.removeAttribute('min')")  # allow sub-minute test periods
         field.fill(str(v))
+    if is_admin:
+        form.locator("input[name=admin]").check()
     form.get_by_role("button", name="Create invite").click()
     return admin.locator("#newlink").inner_text()
 
@@ -121,7 +123,7 @@ def test_full_lifecycle(browser, admin):
     expect(phone.locator("body")).to_contain_text(f"X-Gateway-User: {name}")
     expect(phone.locator("body")).to_contain_text("X-Gateway-Scopes: grafana")
 
-    # Out-of-scope and unmapped (admin-only) hosts are refused.
+    # Out-of-scope and unmapped (unscoped) hosts are refused.
     assert phone.goto("https://n8n.pk.test/").status == 403
     assert phone.goto("https://secret.pk.test/").status == 403
     # Public host passes without a session check.
@@ -267,7 +269,7 @@ def test_login_survives_gateway_restart(browser, admin):
 
 def test_admin_over_443_with_passkey_step_up(browser, admin):
     root = f"Root-{int(time.time())}"
-    link = invite(admin, root, "*")
+    link = invite(admin, root, "grafana", is_admin=True)   # admin without "*"
     page = device(browser)
     enroll(page, link, "Root laptop")
 
@@ -307,7 +309,7 @@ def test_admin_over_443_with_passkey_step_up(browser, admin):
 
 
 def test_admin_host_refuses_non_admin_sessions(browser, admin):
-    link = invite(admin, "Hal", "grafana")
+    link = invite(admin, "Hal", "*")                      # all services, but not an admin
     page = device(browser)
     enroll(page, link, "Hal phone")
     sign_in(page, "https://admin.pk.test/")
@@ -323,7 +325,7 @@ def gatewayctl(*args: str) -> subprocess.CompletedProcess:
 def test_cli_recovery_invite(browser):
     """Lockout recovery: no admin UI needed, the passkey works straight after enrollment."""
     label = f"recovery-{int(time.time())}"
-    r = gatewayctl("issue-invite", "--scope", "*", "--label", label)
+    r = gatewayctl("issue-invite", "--scope", "*", "--label", label, "--admin")
     assert r.returncode == 0, r.stderr
     link = r.stdout.strip()
     assert link.startswith("https://auth.pk.test/enroll#")

@@ -20,9 +20,9 @@ AUTH = "https://auth.example.com"
 class Member:
     """A person signed in on the auth host with a real (soft) passkey."""
 
-    def __init__(self, cfg, store, name="Pat", scopes="grafana", cap=2):
+    def __init__(self, cfg, store, name="Pat", scopes="grafana", cap=2, admin=False):
         self.cfg, self.store = cfg, store
-        self.account_id = store.create_account(name, scopes, cap, None)
+        self.account_id = store.create_account(name, scopes, cap, None, admin)
         _, token = store.create_invite(self.account_id, 600, "admin")
         self.passkey, r = self.redeem(token)
         assert r.json() == {"approved": True}, r.text
@@ -177,6 +177,7 @@ def test_v1_database_is_migrated(tmp_path):
     accounts = {a["id"]: a for a in s.q("SELECT * FROM accounts")}
     assert accounts[7]["name"] == "Old Al" and accounts[7]["max_passkeys"] == 3
     assert accounts[8]["revoked"] == 1 and accounts[8]["access_expires_at"] == 99
+    assert accounts[7]["admin"] == 0 and accounts[8]["admin"] == 1   # "*" used to mean admin
     cred = s.credential(b"\xaa")
     assert cred["account_id"] == 7 and cred["status"] == "approved" and cred["label"] == "phone"
     # Al's link still had slots and time left: it survives as one open invite; Gil's does not.
@@ -247,8 +248,21 @@ def test_landing_page_links(cfg, store):
     m = Member(cfg, store)
     page = m.c.get("/").text
     assert "href=/account" in page and "Admin panel" not in page and "id=go" not in page
-    root = Member(cfg, store, name="Root", scopes="*")
-    page = root.c.get("/").text
+    star = Member(cfg, store, name="Star", scopes="*")              # all services, not admin
+    assert "Admin panel" not in star.c.get("/").text
+    ops = Member(cfg, store, name="Ops", scopes="grafana", admin=True)
+    page = ops.c.get("/").text
     assert "href=/account" in page and f"href='{cfg.admin_origin}/'" in page
     anon = TestClient(public.create_app(cfg, store), base_url=AUTH).get("/").text
     assert "id=go" in anon and "/account" not in anon
+
+
+def test_v2_database_gets_admin_flag_from_star(tmp_path):
+    path = str(tmp_path / "v2.db")
+    s = Store(path)
+    s.create_account("Root", "*", 2, None)
+    s.create_account("User", "grafana", 2, None)
+    s.db.executescript("ALTER TABLE accounts DROP COLUMN admin;")   # as before the flag existed
+    s.db.close()
+    flags = {a["name"]: a["admin"] for a in Store(path).q("SELECT * FROM accounts")}
+    assert flags == {"Root": 1, "User": 0}

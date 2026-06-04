@@ -24,7 +24,8 @@ function needsStepUp(form) {
   if (rule === undefined) return false;
   if (rule === 'star') {
     const scopes = (form.querySelector('[name=scopes]') || {}).value || '';
-    return scopes.split(/[\s,]+/).includes('*');
+    const admin = form.querySelector('[name=admin][type=checkbox]');
+    return scopes.split(/[\s,]+/).includes('*') || Boolean(admin && admin.checked);
   }
   if (rule === 'save') return form.dataset.op !== 'preview';
   return true;

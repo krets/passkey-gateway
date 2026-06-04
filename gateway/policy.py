@@ -112,7 +112,7 @@ class Policy:
                 or any(p.matches(host) for p in self._public_other))
 
     def scopes_for(self, host: str) -> set[str]:
-        """Every scope with a pattern matching `host` (empty: admin-only)."""
+        """Every scope with a pattern matching `host` (empty: unscoped)."""
         found = set(self._exact.get(host, ()))
         _, _, parent = host.partition(".")
         if parent:
