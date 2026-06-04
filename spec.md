@@ -90,6 +90,8 @@ A person is an **account**: name, scopes, access period (days after first approv
 3. The gateway verifies the attestation, re-checks the invite and limit in the same transaction, stores the credential and marks the invite used.
 4. By default the passkey is approved at once. With `GATEWAY_REQUIRE_APPROVAL=true` it is `pending` and shows a pairing code, which the admin compares before approving; invites issued with `gatewayctl issue-invite --preapprove` skip that step (lockout recovery). The first approval on an account starts its access period.
 
+**Self-revoke.** On the same page a person can revoke any of their other passkeys (pending or approved), after the same session-bound confirmation. The passkey behind the current session is refused, server-side, so nobody can lock themselves out by accident and a stolen session cannot remove the passkey it came from; that one is revoked from another passkey or by the admin. Revocation deletes the passkey's sessions at once and frees its slot. This works even with self-service invites turned off. Signed in, the auth host's landing page links to this page, and to the admin panel when the account holds `*`.
+
 The short, single-use link is what makes approval optional: a leaked link yields at most one passkey, only until it expires, only within the account's limit, and every enrollment is audited (`credential.enroll`, with who issued the invite).
 
 ## Login and sessions

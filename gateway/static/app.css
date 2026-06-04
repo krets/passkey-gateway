@@ -64,3 +64,5 @@ table.devices { margin-top: 6px; }
 .attention table { margin-top: 8px; }
 details > summary { cursor: pointer; font-weight: 600; }
 details.newinvite[open] > summary { margin-bottom: 8px; }
+a.btn { display:inline-block; text-decoration:none; color:inherit; }
+a.btn.primary { background:var(--accent); border-color:var(--accent); color:#fff; }

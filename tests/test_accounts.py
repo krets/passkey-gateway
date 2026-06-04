@@ -24,12 +24,12 @@ class Member:
         self.cfg, self.store = cfg, store
         self.account_id = store.create_account(name, scopes, cap, None)
         _, token = store.create_invite(self.account_id, 600, "admin")
-        self.dev, r = self.redeem(token)
+        self.passkey, r = self.redeem(token)
         assert r.json() == {"approved": True}, r.text
         self.c = TestClient(public.create_app(cfg, store), base_url=AUTH,
                             headers={"Origin": AUTH}, follow_redirects=False)
         opts = self.c.post("/api/login/options").json()
-        r = self.c.post("/api/login/verify", json={"credential": self.dev.assertion(opts, AUTH), "rd": ""})
+        r = self.c.post("/api/login/verify", json={"credential": self.passkey.assertion(opts, AUTH), "rd": ""})
         assert r.status_code == 200, r.text
 
     def redeem(self, token: str, cfg=None):
@@ -47,7 +47,7 @@ class Member:
             return opts
         options = {**opts.json(), "allowCredentials": []} if dev else opts.json()  # a hostile client
         return self.c.post("/api/account/invite",
-                           json={"credential": (dev or self.dev).assertion(options, AUTH, uv=uv)})
+                           json={"credential": (dev or self.passkey).assertion(options, AUTH, uv=uv)})
 
 
 def test_self_service_invite_adds_a_second_passkey(cfg, store):
@@ -78,7 +78,7 @@ def test_self_invite_needs_the_sessions_own_passkey_with_uv(cfg, store):
     m = Member(cfg, store, cap=3)
     assert m.self_invite(uv=False).status_code == 403
     other = Member(cfg, store, name="Other")               # a real passkey, but not this session's
-    r = m.self_invite(dev=other.dev)
+    r = m.self_invite(dev=other.passkey)
     assert r.status_code == 403 and "signed in with" in r.json()["error"]
     assert store.open_invites(m.account_id) == []
 
@@ -96,7 +96,8 @@ def test_self_invites_can_be_turned_off(env, store):
     cfg = from_env({**env, "GATEWAY_SELF_INVITES": "false"})
     m = Member(cfg, store)
     assert "Ask the admin" in m.c.get("/account").text
-    assert m.c.post("/api/account/options").status_code == 403
+    r = m.self_invite()
+    assert r.status_code == 403 and "turned off" in r.json()["error"]
 
 
 def test_cancel_own_invite_only(cfg, store):
@@ -186,3 +187,68 @@ def test_v1_database_is_migrated(tmp_path):
     assert s.q("SELECT COUNT(*) AS n FROM sessions")[0]["n"] == 0
     assert s.q("PRAGMA foreign_key_check") == []
     Store(path)                                                # idempotent on the next start
+
+
+def revoke_own(m: Member, cid: bytes, dev=None):
+    opts = m.c.post("/api/account/options")
+    assert opts.status_code == 200, opts.text
+    return m.c.post(f"/api/account/credentials/{cid.hex()}/revoke",
+                    json={"credential": (dev or m.passkey).assertion(opts.json(), AUTH)})
+
+
+def test_self_revoke_other_passkey(cfg, store):
+    m = Member(cfg, store)
+    link = m.self_invite().json()["link"]
+    laptop, _ = m.redeem(link.split("#", 1)[1])
+    laptop_session = store.create_session(laptop.cred_id, cfg.session_max)
+    page = m.c.get("/account").text
+    assert f"data-revoke={laptop.cred_id.hex()}" in page            # others can be revoked
+    assert f"data-revoke={m.passkey.cred_id.hex()}" not in page         # the current one cannot
+
+    r = revoke_own(m, laptop.cred_id)
+    assert r.json() == {"ok": True}
+    assert store.credential(laptop.cred_id)["status"] == "revoked"
+    assert store.identity(laptop_session, cfg.session_idle) is None  # its sessions die at once
+    entry = store.audit_log(action="credential.revoke")[0]
+    assert entry["actor"].startswith("Pat/") and '"by": "self"' in entry["after"]
+    assert store.slots(m.account_id) == (1, 2)                       # the slot is free again
+    assert revoke_own(m, laptop.cred_id).status_code == 409
+
+
+def test_self_revoke_refuses_current_passkey(cfg, store):
+    m = Member(cfg, store)
+    r = revoke_own(m, m.passkey.cred_id)
+    assert r.status_code == 403 and "signed in with" in r.json()["error"]
+    assert store.credential(m.passkey.cred_id)["status"] == "approved"
+
+
+def test_self_revoke_only_own_and_needs_confirmation(cfg, store):
+    m = Member(cfg, store)
+    other = Member(cfg, store, name="Other")
+    assert revoke_own(m, other.passkey.cred_id).status_code == 404
+    assert store.credential(other.passkey.cred_id)["status"] == "approved"
+    second = enroll(store, m.account_id, "tablet")
+    # No valid assertion: refused.
+    r = m.c.post(f"/api/account/credentials/{second.hex()}/revoke", json={})
+    assert r.status_code in (400, 403) and store.credential(second)["status"] == "approved"
+    r = m.c.post(f"/api/account/credentials/{second.hex()}/revoke",
+                 headers={"Origin": "https://evil.example.org"}, json={})
+    assert r.status_code == 403
+
+
+def test_self_revoke_works_with_self_invites_off(env, store):
+    cfg = from_env({**env, "GATEWAY_SELF_INVITES": "false"})
+    m = Member(cfg, store)
+    second = enroll(store, m.account_id, "tablet")
+    assert revoke_own(m, second).json() == {"ok": True}
+
+
+def test_landing_page_links(cfg, store):
+    m = Member(cfg, store)
+    page = m.c.get("/").text
+    assert "href=/account" in page and "Admin panel" not in page and "id=go" not in page
+    root = Member(cfg, store, name="Root", scopes="*")
+    page = root.c.get("/").text
+    assert "href=/account" in page and f"href='{cfg.admin_origin}/'" in page
+    anon = TestClient(public.create_app(cfg, store), base_url=AUTH).get("/").text
+    assert "id=go" in anon and "/account" not in anon

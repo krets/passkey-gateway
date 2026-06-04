@@ -141,6 +141,21 @@ def test_full_lifecycle(browser, admin):
     expect(phone.locator("body")).to_contain_text("2 of 2 passkey slots used")
     expect(phone.locator("#add")).to_have_count(0)
 
+    # The landing page points a signed-in person at their passkeys (no admin link without *).
+    phone.goto("https://auth.pk.test/")
+    expect(phone.get_by_role("link", name="Your passkeys")).to_be_visible()
+    expect(phone.get_by_role("link", name="Admin panel")).to_have_count(0)
+
+    # Self-revoke: the phone removes the laptop, but never itself.
+    phone.goto("https://auth.pk.test/account")
+    phone.once("dialog", lambda d: d.accept())
+    expect(phone.locator("tr", has_text="Alice phone").get_by_role("button", name="Revoke")).to_have_count(0)
+    phone.locator("tr", has_text="Alice laptop").get_by_role("button", name="Revoke").click()
+    expect(phone.locator("body")).to_contain_text("1 of 2 passkey slots used")
+    laptop.context.clear_cookies()
+    sign_in(laptop, "https://grafana.pk.test/")
+    expect(laptop.locator("#err")).to_contain_text("no longer has access")
+
     # Storage purge: one passkey tap restores access.
     phone.context.clear_cookies()
     sign_in(phone, "https://grafana.pk.test/")
@@ -319,6 +334,9 @@ def test_cli_recovery_invite(browser):
     expect(page.locator("#ready")).to_be_visible()
 
     sign_in(page, "https://admin.pk.test/")
+    expect(page).to_have_url("https://admin.pk.test/")
+    page.goto("https://auth.pk.test/")                        # landing page offers the admin link
+    page.get_by_role("link", name="Admin panel").click()
     expect(page).to_have_url("https://admin.pk.test/")
     page.click("#enter")
     expect(page.get_by_role("heading", name="People")).to_be_visible()

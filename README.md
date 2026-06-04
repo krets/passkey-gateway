@@ -165,8 +165,11 @@ Manager, 1Password) is one passkey however many devices it syncs to.
 A signed-in person can open `https://$GATEWAY_AUTH_HOST/account`, confirm with their
 passkey, and get a one-time link (valid `GATEWAY_SELF_INVITE_MINUTES`, default 15) to
 enroll another passkey on their own account, with the same scopes and never beyond the
-limit. Revoking a passkey frees its slot, so a person who lost a device can be given a
-new invite on the same account. Set `GATEWAY_SELF_INVITES=false` to turn this off.
+limit. The same page lets them revoke any of their other passkeys (a lost phone, an old
+laptop), again after a passkey confirmation; the passkey they are signed in with cannot
+revoke itself. Revoking frees the slot for a replacement. `GATEWAY_SELF_INVITES=false`
+turns off self-service invites; self-revoke stays available. Signed in, the auth host's
+landing page links to this page, and to the admin panel for accounts holding `*`.
 
 New passkeys work as soon as they are enrolled. Set `GATEWAY_REQUIRE_APPROVAL=true` to
 hold each one as pending until an admin compares its pairing code and approves it.

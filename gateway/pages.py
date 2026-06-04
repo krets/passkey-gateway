@@ -51,16 +51,19 @@ def page(title: str, body: str, *, narrow: bool = False, scripts: tuple[str, ...
             f"<body><main class='{'narrow' if narrow else ''}'>{body}</main></body></html>")
 
 
-def login_page(site: str, signed_in_as: str | None) -> str:
-    who = ""
+def login_page(site: str, signed_in_as: str | None, admin_url: str | None = None) -> str:
     if signed_in_as:
-        who = (f"<p class=muted>Signed in as {escape(signed_in_as)}. "
-               "<a href=/account>Your passkeys</a></p>"
-               "<form method=post action=/logout><button>Sign out</button></form><br>")
+        admin = f"<a class=btn href='{escape(admin_url)}'>Admin panel</a>" if admin_url else ""
+        return page(site, f"""
+<div class=card>
+  <h1>{escape(site)}</h1>
+  <p>Signed in as <strong>{escape(signed_in_as)}</strong>.</p>
+  <div class='row mt'><a class='btn primary' href=/account>Your passkeys</a>{admin}
+    <form method=post action=/logout><button>Sign out</button></form></div>
+</div>""", narrow=True)
     return page(f"Sign in · {site}", f"""
 <div class=card>
   <h1>{escape(site)}</h1>
-  {who}
   <button id=go class=primary>Sign in with passkey</button>
   <div id=pending hidden><p class=muted>This passkey is waiting for approval. Give the admin this code:</p>
     <div class=code id=pcode></div></div>
@@ -102,13 +105,17 @@ def account_page(site: str, acct, ident, creds, invites, used: int, cap: int, bl
     for c in creds:
         if c["status"] == "revoked":
             continue
-        here = " <span class='pill ok'>this one</span>" if c["credential_id"] == ident.credential_id else ""
+        current = c["credential_id"] == ident.credential_id
+        here = " <span class='pill ok'>signed in with this one</span>" if current else ""
         state = "" if c["status"] == "approved" else " <span class='pill pending'>waiting for approval</span>"
-        rows.append(f"<tr><td>{escape(c['label'] or 'passkey')}{here}{state}</td>"
+        name = escape(c["label"] or "passkey")
+        remove = ("" if current else f"<button class='small danger' data-revoke={c['credential_id'].hex()} "
+                  f"data-name='{name}'>Revoke</button>")
+        rows.append(f"<tr><td>{name}{here}{state}</td>"
                     f"<td>{'synced' if c['backed_up'] else 'this device only'}</td>"
-                    f"<td>{_when(c['last_used_at'])}</td></tr>")
+                    f"<td>{_when(c['last_used_at'])}</td><td>{remove}</td></tr>")
     open_rows = "".join(
-        f"<tr><td>invite link</td><td>expires {_when(i['expires_at'])}</td>"
+        f"<tr><td>invite link</td><td>expires {_when(i['expires_at'])}</td><td></td>"
         f"<td><button class='small danger' data-cancel={i['id']}>Cancel</button></td></tr>"
         for i in invites)
     approval = " The admin then approves it with the code it shows." if require_approval else ""
@@ -120,7 +127,9 @@ Open it on the new device (or send it to yourself) and create the passkey there.
 <div class=card>
   <h1>Your passkeys</h1>
   <p class=muted>Signed in as <strong>{escape(acct['name'])}</strong> · {used} of {cap} passkey slots used</p>
-  <table><tr><th>Passkey</th><th>Kind</th><th>Last sign-in</th></tr>{''.join(rows)}{open_rows}</table>
+  <p class=muted>Lost a device? Revoke its passkey here. The passkey you are signed in with
+  can only be revoked from another one.</p>
+  <table><tr><th>Passkey</th><th>Kind</th><th>Last sign-in</th><th></th></tr>{''.join(rows)}{open_rows}</table>
   <div class=mt>{add}</div>
   <div id=newinvite hidden>
     <p>Open this link on the new device. It works once, for {ttl_minutes} minutes:</p>

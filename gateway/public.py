@@ -194,7 +194,8 @@ def create_app(cfg: Config, store: Store) -> Starlette:
         rd = request.query_params.get("rd", "")
         if ident and rd:
             return RedirectResponse(safe_redirect(rd), 302, headers=headers)
-        return page(pages.login_page(site, ident.name if ident else None))
+        admin = cfg.admin_origin + "/" if ident and cfg.admin_host and "*" in ident.scopes else None
+        return page(pages.login_page(site, ident.name if ident else None, admin))
 
     async def enroll(request: Request) -> Response:
         return page(pages.enroll_page(site))
@@ -369,8 +370,6 @@ def create_app(cfg: Config, store: Store) -> Starlette:
         if isinstance(g, Response):
             return g
         ident, token, _ = g
-        if not cfg.self_invites:
-            return err("Self-service invites are turned off here.", 403)
         opts = generate_authentication_options(
             rp_id=cfg.rp_id, user_verification=UserVerificationRequirement.REQUIRED,
             allow_credentials=[PublicKeyCredentialDescriptor(id=ident.credential_id)])
@@ -380,15 +379,9 @@ def create_app(cfg: Config, store: Store) -> Starlette:
                         httponly=True, secure=cfg.secure_cookies, samesite="strict")
         return resp
 
-    async def self_invite(request: Request) -> Response:
-        """Issue an invite for one more passkey on the caller's own account, after a
-        fresh user-verifying assertion from the passkey behind this session."""
-        g = await self_guard(request)
-        if isinstance(g, Response):
-            return g
-        ident, token, body = g
-        if not cfg.self_invites:
-            return err("Self-service invites are turned off here.", 403)
+    def confirm(request: Request, ident, token: str, body: dict) -> Response | None:
+        """Check a fresh user-verifying assertion from the passkey behind this session
+        (challenge from /api/account/options, bound to the session). None when valid."""
         state = store.pop_challenge(request.cookies.get(SELF_COOKIE), "self", binding=sha256(token))
         if state is None:
             return err("Confirmation timed out. Try again.")
@@ -408,17 +401,63 @@ def create_app(cfg: Config, store: Store) -> Starlette:
         except Exception as e:
             return err(f"Passkey check failed: {e}", 403)
         store.record_login(raw_id, result.new_sign_count)
+        return None
+
+    def self_actor(ident) -> str:
+        return f"{ident.name}/{ident.label or 'passkey'} (account {ident.account_id})"
+
+    async def self_invite(request: Request) -> Response:
+        """Issue an invite for one more passkey on the caller's own account, after a
+        fresh user-verifying assertion from the passkey behind this session."""
+        g = await self_guard(request)
+        if isinstance(g, Response):
+            return g
+        ident, token, body = g
+        if not cfg.self_invites:
+            return err("Self-service invites are turned off here.", 403)
+        refused = confirm(request, ident, token, body)
+        if refused is not None:
+            return refused
         try:
             invite_id, invite_token = store.create_invite(ident.account_id, cfg.self_invite_ttl, "self")
         except ValueError as e:
             return err(str(e), 403)
-        store.audit(f"{ident.name}/{ident.label or 'passkey'} (account {ident.account_id})",
+        store.audit(self_actor(ident),
                     "invite.create", f"invite {invite_id} for account {ident.account_id}",
                     after={"issued_by": "self", "ttl_seconds": cfg.self_invite_ttl},
                     ip=client_ip(request, cfg.trusted_proxies),
                     user_agent=request.headers.get("user-agent", ""))
         return JSONResponse({"link": f"{cfg.auth_origin}/enroll#{invite_token}",
                              "expires_at": time.time() + cfg.self_invite_ttl})
+
+    async def self_revoke(request: Request) -> Response:
+        """Revoke one of the caller's own passkeys, never the one this session uses."""
+        g = await self_guard(request)
+        if isinstance(g, Response):
+            return g
+        ident, token, body = g
+        try:
+            cid = bytes.fromhex(request.path_params["cid"])
+        except ValueError:
+            return err("No such passkey.", 404)
+        cred = store.credential(cid)
+        if cred is None or cred["account_id"] != ident.account_id:
+            return err("No such passkey.", 404)
+        if cid == ident.credential_id:
+            return err("You cannot revoke the passkey you are signed in with. "
+                       "Sign in with another passkey to remove this one.", 403)
+        if cred["status"] == "revoked":
+            return err("That passkey is already revoked.", 409)
+        refused = confirm(request, ident, token, body)
+        if refused is not None:
+            return refused
+        store.revoke(cid)
+        store.audit(self_actor(ident), "credential.revoke",
+                    f"credential {cred['label'] or cid.hex()[:12]} of {cred['name']}",
+                    {"status": cred["status"]}, {"status": "revoked", "by": "self"},
+                    ip=client_ip(request, cfg.trusted_proxies),
+                    user_agent=request.headers.get("user-agent", ""))
+        return JSONResponse({"ok": True})
 
     async def self_cancel(request: Request) -> Response:
         g = await self_guard(request)
@@ -429,7 +468,7 @@ def create_app(cfg: Config, store: Store) -> Starlette:
         if inv is None or inv["account_id"] != ident.account_id:
             return err("No such invite.", 404)
         if store.cancel_invite(inv["id"]):
-            store.audit(f"{ident.name}/{ident.label or 'passkey'} (account {ident.account_id})",
+            store.audit(self_actor(ident),
                         "invite.cancel", f"invite {inv['id']} for account {ident.account_id}",
                         ip=client_ip(request, cfg.trusted_proxies),
                         user_agent=request.headers.get("user-agent", ""))
@@ -440,6 +479,7 @@ def create_app(cfg: Config, store: Store) -> Starlette:
         Route("/api/account/options", self_options, methods=["POST"]),
         Route("/api/account/invite", self_invite, methods=["POST"]),
         Route("/api/account/invites/{id:int}/cancel", self_cancel, methods=["POST"]),
+        Route("/api/account/credentials/{cid}/revoke", self_revoke, methods=["POST"]),
         Route("/verify", verify),
         Route("/", index),
         Route("/enroll", enroll),
