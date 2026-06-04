@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import secrets
 import sqlite3
 import threading
@@ -46,6 +47,24 @@ CREATE TABLE IF NOT EXISTS sessions (
     expires_at    INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS sessions_cred ON sessions(credential_id);
+CREATE TABLE IF NOT EXISTS meta (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+-- Routers discovered from the Traefik API. Never consulted by forwardAuth.
+CREATE TABLE IF NOT EXISTS services (
+    name        TEXT PRIMARY KEY,
+    provider    TEXT NOT NULL,
+    rule        TEXT NOT NULL,
+    hosts       TEXT,                 -- JSON [{kind, value}], NULL = unparsed
+    entrypoints TEXT NOT NULL,        -- JSON list
+    middlewares TEXT NOT NULL,        -- JSON list
+    status      TEXT NOT NULL,        -- Traefik's router status
+    gated       INTEGER NOT NULL,     -- the gateway forwardAuth middleware is attached
+    stale       INTEGER NOT NULL DEFAULT 0,   -- gone from Traefik since last_seen
+    first_seen  INTEGER NOT NULL,
+    last_seen   INTEGER NOT NULL
+);
 """
 
 
@@ -222,6 +241,57 @@ class Store:
             self.q("UPDATE sessions SET last_seen_at=? WHERE id_hash=?", t, row["id_hash"])
         return Identity(row["name"], row["label"], row["credential_id"],
                         set(row["scopes"].split()))
+
+    # ---- meta / discovery ------------------------------------------------
+
+    def get_meta(self, key: str, default=None):
+        row = self.one("SELECT value FROM meta WHERE key=?", key)
+        return json.loads(row["value"]) if row else default
+
+    def set_meta(self, key: str, value) -> None:
+        self.q("INSERT INTO meta (key, value) VALUES (?, ?)"
+               " ON CONFLICT(key) DO UPDATE SET value=excluded.value", key, json.dumps(value))
+
+    def sync_services(self, routers: list, forwardauth_middlewares: list[dict]) -> None:
+        """Upsert every router seen in this poll; mark the rest stale, never delete."""
+        t = now()
+        with self.lock:
+            self.db.execute("BEGIN IMMEDIATE")
+            try:
+                for r in routers:
+                    self.db.execute(
+                        "INSERT INTO services (name, provider, rule, hosts, entrypoints, middlewares,"
+                        " status, gated, stale, first_seen, last_seen) VALUES (?,?,?,?,?,?,?,?,0,?,?)"
+                        " ON CONFLICT(name) DO UPDATE SET provider=excluded.provider,"
+                        " rule=excluded.rule, hosts=excluded.hosts, entrypoints=excluded.entrypoints,"
+                        " middlewares=excluded.middlewares, status=excluded.status,"
+                        " gated=excluded.gated, stale=0, last_seen=excluded.last_seen",
+                        (r.name, r.provider, r.rule, None if r.hosts is None else json.dumps(r.hosts),
+                         json.dumps(r.entrypoints), json.dumps(r.middlewares), r.status,
+                         int(r.gated), t, t))
+                self.db.execute("UPDATE services SET stale=1 WHERE last_seen < ?", (t,))
+                self.db.execute("COMMIT")
+            except Exception:
+                self.db.execute("ROLLBACK")
+                raise
+        status = self.get_meta("discovery", {})
+        self.set_meta("discovery", {"ok": True, "error": None, "attempt_at": t, "ok_at": t,
+                                    "routers": len(routers), "since_error": status.get("error")})
+        self.set_meta("forwardauth_middlewares", forwardauth_middlewares)
+
+    def discovery_failed(self, error: str) -> None:
+        status = self.get_meta("discovery", {})
+        self.set_meta("discovery", {**status, "ok": False, "error": error, "attempt_at": now()})
+
+    def routers(self, include_stale: bool = False) -> list:
+        from .discovery import Router
+        rows = self.q("SELECT * FROM services" + ("" if include_stale else " WHERE stale=0")
+                      + " ORDER BY name")
+        return [Router(name=r["name"], provider=r["provider"], rule=r["rule"],
+                       hosts=None if r["hosts"] is None else json.loads(r["hosts"]),
+                       entrypoints=json.loads(r["entrypoints"]),
+                       middlewares=json.loads(r["middlewares"]), status=r["status"],
+                       gated=bool(r["gated"])) for r in rows]
 
     def purge_expired(self) -> None:
         self.q("DELETE FROM sessions WHERE expires_at <= ?", now())

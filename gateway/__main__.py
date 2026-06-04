@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import logging
 import signal
 
 import uvicorn
 
 from . import admin, public
 from .config import load
+from .discovery import Discovery
 from .store import Store
 
 
@@ -26,6 +28,7 @@ async def purge_loop(store: Store) -> None:
 
 
 async def main() -> None:
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s:     %(name)s: %(message)s")
     cfg = load()
     store = Store(cfg.db_path)
     servers = [Server(uvicorn.Config(public.create_app(cfg, store), host=cfg.listen[0],
@@ -37,9 +40,12 @@ async def main() -> None:
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGINT, signal.SIGTERM):
         loop.add_signal_handler(sig, lambda: [setattr(s, "should_exit", True) for s in servers])
-    purger = asyncio.create_task(purge_loop(store))
+    tasks = [asyncio.create_task(purge_loop(store))]
+    if cfg.traefik_api_url:
+        tasks.append(asyncio.create_task(Discovery(cfg, store).run()))
     await asyncio.gather(*(s.serve() for s in servers))
-    purger.cancel()
+    for t in tasks:
+        t.cancel()
 
 
 if __name__ == "__main__":

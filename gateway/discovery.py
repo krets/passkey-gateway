@@ -1,0 +1,316 @@
+"""Traefik discovery and lint.
+
+A background task polls the Traefik API (internal entrypoint only) and records
+every router in the store. Nothing here is on the forwardAuth hot path: a dead
+or misconfigured Traefik API is logged and shown in the admin UI, and has no
+effect on authorization.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import re
+import urllib.request
+from dataclasses import dataclass, field
+
+from .config import Config
+
+log = logging.getLogger("gateway.discovery")
+
+HOST_MATCHERS = {"Host", "HostHeader"}
+REQUIRED_AUTH_RESPONSE_HEADERS = ("Cookie", "X-Gateway-User", "X-Gateway-Scopes")
+
+
+# ---- rule parsing ------------------------------------------------------------
+
+class Unparsed(Exception):
+    pass
+
+
+ANY = "any"  # the rule places no constraint on the host
+
+
+TOKEN_RE = re.compile(r"""\s*(?:
+    (?P<op>&&|\|\||!|\(|\)|,)
+  | (?P<ident>[A-Za-z][A-Za-z0-9]*)
+  | `(?P<bt>[^`]*)`
+  | "(?P<dq>(?:[^"\\]|\\.)*)"
+)""", re.X)
+
+
+def _tokens(rule: str) -> list[tuple[str, str]]:
+    out, pos = [], 0
+    rule = rule.strip()
+    while pos < len(rule):
+        m = TOKEN_RE.match(rule, pos)
+        if not m or m.end() == pos:
+            raise Unparsed(f"unexpected input at {pos}")
+        pos = m.end()
+        if m.group("op"):
+            out.append(("op", m.group("op")))
+        elif m.group("ident"):
+            out.append(("ident", m.group("ident")))
+        elif m.group("bt") is not None:
+            out.append(("str", m.group("bt")))
+        elif m.group("dq") is not None:
+            out.append(("str", json.loads(f'"{m.group("dq")}"')))
+        else:  # trailing whitespace
+            break
+    return out
+
+
+class _Parser:
+    """expr := and ('||' and)* ; and := unary ('&&' unary)* ;
+    unary := '!' unary | '(' expr ')' | Matcher '(' [str (',' str)*] ')'
+
+    Each node evaluates to ANY or a frozenset of (kind, value) host specs."""
+
+    def __init__(self, tokens):
+        self.t, self.i = tokens, 0
+
+    def peek(self, value=None):
+        if self.i >= len(self.t):
+            return None
+        tok = self.t[self.i]
+        return tok if value is None or tok[1] == value else None
+
+    def take(self, value=None):
+        tok = self.peek(value)
+        if tok is None:
+            raise Unparsed(f"expected {value or 'token'}")
+        self.i += 1
+        return tok
+
+    def parse(self):
+        result = self.expr()
+        if self.i != len(self.t):
+            raise Unparsed("trailing tokens")
+        return result
+
+    def expr(self):
+        left = self.and_()
+        while self.peek("||"):
+            self.take()
+            right = self.and_()
+            left = ANY if ANY in (left, right) else left | right
+        return left
+
+    def and_(self):
+        left = self.unary()
+        while self.peek("&&"):
+            self.take()
+            right = self.unary()
+            if left == ANY:
+                left = right
+            elif right != ANY:
+                if any(k != "exact" for k, _ in left | right):
+                    raise Unparsed("HostRegexp combined with && cannot be resolved")
+                left = left & right
+        return left
+
+    def unary(self):
+        if self.peek("!"):
+            self.take()
+            inner = self.unary()
+            if inner != ANY:
+                raise Unparsed("negated host matcher")
+            return ANY
+        if self.peek("("):
+            self.take()
+            inner = self.expr()
+            self.take(")")
+            return inner
+        kind, name = self.take()
+        if kind != "ident":
+            raise Unparsed("expected matcher")
+        self.take("(")
+        args = []
+        while not self.peek(")"):
+            k, v = self.take()
+            if k != "str":
+                raise Unparsed("expected string argument")
+            args.append(v)
+            if self.peek(","):
+                self.take()
+        self.take(")")
+        if name in HOST_MATCHERS:
+            if not args:
+                raise Unparsed("empty Host()")
+            return frozenset(("exact", a.lower()) for a in args)
+        if name == "HostRegexp":
+            if len(args) != 1 or "{" in args[0]:
+                raise Unparsed("v2-style HostRegexp")
+            try:
+                re.compile(args[0])
+            except re.error as e:
+                raise Unparsed(f"bad regex: {e}") from None
+            return frozenset({("regex", args[0])})
+        if name == "HostSNI":
+            raise Unparsed("TCP matcher")
+        return ANY
+
+
+def parse_rule(rule: str) -> list[dict] | None:
+    """Hostnames a router rule can match, or None if that cannot be determined
+    (no host constraint, negated hosts, unknown syntax). None means admin-only."""
+    try:
+        result = _Parser(_tokens(rule or "")).parse()
+    except Unparsed:
+        return None
+    if result == ANY:
+        return None
+    return [{"kind": k, "value": v} for k, v in sorted(result)]
+
+
+# ---- routers -----------------------------------------------------------------
+
+def middleware_matches(name: str, wanted: str) -> bool:
+    if name == wanted:
+        return True
+    return "@" not in wanted and name.split("@")[0] == wanted
+
+
+@dataclass
+class Router:
+    name: str
+    provider: str
+    rule: str
+    hosts: list[dict] | None
+    entrypoints: list[str] = field(default_factory=list)
+    middlewares: list[str] = field(default_factory=list)
+    status: str = "enabled"
+    gated: bool = False
+
+    @property
+    def unparsed(self) -> bool:
+        return self.hosts is None
+
+
+def parse_router(raw: dict, forwardauth: str) -> Router:
+    mws = list(raw.get("middlewares") or [])
+    return Router(
+        name=raw.get("name", "?"), provider=raw.get("provider", ""), rule=raw.get("rule", ""),
+        hosts=parse_rule(raw.get("rule", "")), entrypoints=list(raw.get("entryPoints") or []),
+        middlewares=mws, status=raw.get("status", ""),
+        gated=any(middleware_matches(m, forwardauth) for m in mws))
+
+
+def parse_routers(raw: list[dict], forwardauth: str) -> list[Router]:
+    return [parse_router(r, forwardauth) for r in raw if r.get("provider") != "internal"]
+
+
+# ---- lint --------------------------------------------------------------------
+
+@dataclass
+class Finding:
+    severity: str  # "error" | "warning"
+    kind: str
+    router: str
+    message: str
+
+
+def lint(routers: list[Router], policy, cfg: Config,
+         middlewares: list[dict] | None = None) -> list[Finding]:
+    """Routers on public entrypoints that are neither gated nor public, gated
+    routers whose hosts match no scope (effectively admin-only), and a
+    forwardAuth middleware missing the headers that strip cookies.
+
+    `policy` needs is_public(host) -> bool and scopes_for(host) -> set[str]."""
+    findings: list[Finding] = []
+    own = {cfg.auth_host, cfg.admin_host} - {""}
+    public_eps = set(cfg.public_entrypoints)
+
+    if middlewares is not None:
+        mw = next((m for m in middlewares
+                   if middleware_matches(m.get("name", ""), cfg.forwardauth_middleware)), None)
+        if mw is None:
+            findings.append(Finding("error", "middleware-missing", cfg.forwardauth_middleware,
+                                    "the forwardAuth middleware is not defined in Traefik"))
+        else:
+            have = {h.lower() for h in (mw.get("forwardAuth") or {}).get("authResponseHeaders") or []}
+            missing = [h for h in REQUIRED_AUTH_RESPONSE_HEADERS if h.lower() not in have]
+            if missing:
+                findings.append(Finding(
+                    "error", "middleware-headers", mw["name"],
+                    f"authResponseHeaders lacks {', '.join(missing)}: backends would receive "
+                    "gateway cookies or spoofable identity headers"))
+
+    for r in routers:
+        if r.status == "disabled" or not public_eps.intersection(r.entrypoints):
+            continue
+        if service_is_gateway_host(r.hosts, cfg):
+            continue
+        all_public = (r.hosts is not None and bool(r.hosts)
+                      and all(h["kind"] == "exact" and policy.is_public(h["value"]) for h in r.hosts))
+        if not r.gated:
+            if not all_public:
+                findings.append(Finding(
+                    "error", "ungated", r.name,
+                    f"on public entrypoint(s) {', '.join(sorted(public_eps & set(r.entrypoints)))} "
+                    "without the gateway middleware and not on the public list"))
+            continue
+        if r.hosts is None:
+            findings.append(Finding("warning", "unparsed", r.name,
+                                    f"rule {r.rule!r} has no resolvable host; treated as admin-only"))
+            continue
+        for h in r.hosts:
+            if h["kind"] == "regex":
+                if not policy.scopes_for_regex(h["value"]):
+                    findings.append(Finding(
+                        "warning", "admin-only", r.name,
+                        f"HostRegexp {h['value']} matches no scope's identical regex pattern; "
+                        "hosts it serves may be admin-only"))
+            elif h["value"] not in own and not policy.is_public(h["value"]) \
+                    and not policy.scopes_for(h["value"]):
+                findings.append(Finding("warning", "admin-only", r.name,
+                                        f"{h['value']} matches no scope pattern (admin-only)"))
+    return findings
+
+
+# ---- polling -----------------------------------------------------------------
+
+def fetch_all(url: str, timeout: float = 5.0) -> list[dict]:
+    """GET a Traefik API list endpoint, following X-Next-Page pagination."""
+    items, page = [], 1
+    while True:
+        sep = "&" if "?" in url else "?"
+        with urllib.request.urlopen(f"{url}{sep}page={page}&per_page=100", timeout=timeout) as resp:
+            data = json.loads(resp.read().decode())
+            nxt = resp.headers.get("X-Next-Page", "")
+        if not isinstance(data, list):
+            raise ValueError("unexpected Traefik API response")
+        items.extend(data)
+        if not nxt.isdigit() or int(nxt) <= page:
+            return items
+        page = int(nxt)
+
+
+class Discovery:
+    def __init__(self, cfg: Config, store):
+        self.cfg, self.store = cfg, store
+
+    def poll_once(self) -> bool:
+        base = self.cfg.traefik_api_url
+        try:
+            routers = fetch_all(f"{base}/api/http/routers")
+            middlewares = fetch_all(f"{base}/api/http/middlewares")
+        except Exception as e:  # noqa: BLE001 - any failure is reported, never raised
+            log.warning("Traefik discovery failed: %s", e)
+            self.store.discovery_failed(str(e))
+            return False
+        parsed = parse_routers(routers, self.cfg.forwardauth_middleware)
+        self.store.sync_services(parsed, [m for m in middlewares
+                                          if m.get("type") == "forwardauth"])
+        return True
+
+    async def run(self) -> None:
+        while True:
+            await asyncio.to_thread(self.poll_once)
+            await asyncio.sleep(self.cfg.traefik_poll_seconds)
+
+
+def service_is_gateway_host(hosts: list[dict] | None, cfg: Config) -> bool:
+    own = {cfg.auth_host, cfg.admin_host} - {""}
+    return bool(hosts) and all(h["kind"] == "exact" and h["value"] in own for h in hosts)

@@ -21,6 +21,12 @@ services:
       - --entrypoints.web.http.redirections.entrypoint.to=websecure
       - --entrypoints.web.http.redirections.entrypoint.scheme=https
       - --entrypoints.websecure.address=:443
+      # Discovery API for the gateway, served only on the internal "traefik"
+      # entrypoint (:8080), which is not published. Never route it on websecure.
+      - --api=true
+      - --api.insecure=true
+      - --api.dashboard=false
+      - --entrypoints.traefik.address=:8080
       # Default-closed: every router on :443 goes through the gateway.
       - --entrypoints.websecure.http.middlewares=passkey-auth@docker
       - --entrypoints.websecure.http.tls.certresolver=le
@@ -58,6 +64,8 @@ services:
       GATEWAY_COOKIE_NAME: ${GATEWAY_COOKIE_NAME:-pkg_session}
       GATEWAY_ADMIN_COOKIE_NAME: ${GATEWAY_ADMIN_COOKIE_NAME:-pkg_admin}
       GATEWAY_FORWARDAUTH_MIDDLEWARE: ${GATEWAY_FORWARDAUTH_MIDDLEWARE:-passkey-auth@docker}
+      TRAEFIK_API_URL: ${TRAEFIK_API_URL:-http://traefik:8080}
+      TRAEFIK_POLL_SECONDS: ${TRAEFIK_POLL_SECONDS:-60}
       ADMIN_LAN_ENABLED: ${ADMIN_LAN_ENABLED:-true}
       ADMIN_PASSWORD: ${ADMIN_PASSWORD:-}
     volumes:

@@ -13,6 +13,13 @@ services:
       - --entrypoints.websecure.address=:443
       - --entrypoints.websecure.http.middlewares=passkey-auth@docker
       - --entrypoints.websecure.http.tls=true
+      # Discovery API: internal entrypoint only, never published, no dashboard.
+      - --api=true
+      - --api.insecure=true
+      - --api.dashboard=false
+      - --entrypoints.traefik.address=:8080
+      # A second public-facing entrypoint without the gate, to exercise lint.
+      - --entrypoints.plain.address=:8000
     ports: ["127.0.0.1:8443:443"]
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock:ro
@@ -31,6 +38,9 @@ services:
       GATEWAY_DB: /data/gateway.db
       GATEWAY_RATE_LIMIT_PER_MINUTE: "1000"   # the e2e suite logs in from one IP
       ADMIN_PASSWORD: devpass
+      TRAEFIK_API_URL: http://traefik:8080
+      TRAEFIK_POLL_SECONDS: "5"
+      TRAEFIK_PUBLIC_ENTRYPOINTS: websecure,plain
     volumes:
       - ./config.toml:/config/config.toml:ro
     ports: ["127.0.0.1:8081:8081"]
@@ -58,6 +68,28 @@ services:
   secret:
     image: traefik/whoami
     labels: [traefik.enable=true, "traefik.http.routers.secret.rule=Host(`secret.pk.test`)"]
+    networks: [pkdev]
+  # Discovery/lint fixtures: regex, OR-combined, unparseable and ungated routers.
+  media:
+    image: traefik/whoami
+    labels: [traefik.enable=true, "traefik.http.routers.media.rule=HostRegexp(`^[a-z]+\\.media\\.pk\\.test$`)"]
+    networks: [pkdev]
+  multi:
+    image: traefik/whoami
+    labels: [traefik.enable=true, "traefik.http.routers.multi.rule=Host(`a.pk.test`) || Host(`b.pk.test`)"]
+    networks: [pkdev]
+  weird:
+    image: traefik/whoami
+    labels: [traefik.enable=true, "traefik.http.routers.weird.rule=PathPrefix(`/weird`)"]
+    networks: [pkdev]
+  leaky:
+    image: traefik/whoami
+    labels:
+      - traefik.enable=true
+      - traefik.http.routers.leaky.rule=Host(`leaky.pk.test`)
+      - traefik.http.routers.leaky.entrypoints=plain
+      - traefik.http.routers.leaky.middlewares=nocache@docker
+      - traefik.http.middlewares.nocache.headers.customresponseheaders.Cache-Control=no-store
     networks: [pkdev]
 
 networks:

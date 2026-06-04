@@ -15,6 +15,8 @@ from starlette.routing import Route
 
 from . import pages
 from .config import Config
+from .discovery import lint
+from .policy import ConfigPolicy
 from .public import RateLimit, client_ip
 from .store import Store, now
 
@@ -115,6 +117,23 @@ def create_app(cfg: Config, store: Store) -> Starlette:
   {controls}
 </div>""")
 
+        disc = store.get_meta("discovery")
+        if not cfg.traefik_api_url:
+            disc_html = "<p class=muted>Discovery is off (TRAEFIK_API_URL is not set).</p>"
+        elif disc is None:
+            disc_html = "<p class=muted>Waiting for the first poll.</p>"
+        else:
+            state = ("<span class='pill approved'>ok</span>" if disc["ok"] else
+                     f"<span class='pill revoked'>failing</span> {escape(disc.get('error') or '')}")
+            findings = lint(store.routers(), ConfigPolicy(cfg), cfg,
+                            store.get_meta("forwardauth_middlewares"))
+            rows = "".join(f"<tr><td><span class='pill {'revoked' if f.severity == 'error' else 'pending'}'>"
+                           f"{f.severity}</span></td><td>{escape(f.router)}</td><td>{escape(f.message)}</td></tr>"
+                           for f in findings) or "<tr><td colspan=3 class=muted>No findings.</td></tr>"
+            disc_html = (f"<p>Traefik API: {state} · last success {fmt_time(disc.get('ok_at'))}"
+                         f" · {disc.get('routers', 0)} routers</p>"
+                         f"<table><tr><th></th><th>Router</th><th>Finding</th></tr>{rows}</table>")
+
         scope_names = sorted(set(cfg.host_scopes.values()))
         hint = ", ".join(scope_names) + (", " if scope_names else "") + "* (everything)"
         body = f"""
@@ -123,6 +142,8 @@ def create_app(cfg: Config, store: Store) -> Starlette:
 {flash}
 <h2>Waiting for approval</h2>
 <div class=card><table><tr><th>Person</th><th>Device</th><th>Pairing code</th><th>Created</th><th></th></tr>{pending_rows}</table></div>
+<h2>Traefik</h2>
+<div class=card>{disc_html}</div>
 <h2>New invite</h2>
 <form class=card method=post action=/invites>
   <div class=grid>

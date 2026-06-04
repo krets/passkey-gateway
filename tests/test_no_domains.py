@@ -9,7 +9,7 @@ import subprocess
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 
-TLDS = ("com|net|org|io|dev|app|ai|co|me|us|uk|de|nl|fr|ca|au|ch|eu|info|biz|xyz|cloud|"
+TLDS = ("com|net|org|io|dev|app|ai|co|me|us|uk|de|nl|fr|ca|au|ch|eu|biz|xyz|cloud|"
         "tech|site|online|lan|home|local|internal|cc|tv|gg")
 DOMAIN_RE = re.compile(
     rf"(?<![\w.-])((?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+(?:{TLDS}))(?![\w-])", re.I)
