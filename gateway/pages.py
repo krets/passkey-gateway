@@ -133,8 +133,8 @@ Open it on the new device (or send it to yourself) and create the passkey there.
   <div class=mt>{add}</div>
   <div id=newinvite hidden>
     <p>Open this link on the new device. It works once, for {ttl_minutes} minutes:</p>
-    <div class=link id=newlink></div><br>
-    <button class=small id=copy type=button>Copy</button>
+    <div class=linkrow><div class=link id=newlink></div>
+    <button class=small id=copy type=button>Copy</button></div>
   </div>
   <div id=err class=err></div>
   <p class=mt><a href="/">Back</a></p>

@@ -20,6 +20,12 @@ import pytest
 from playwright.sync_api import Page, expect, sync_playwright
 
 ADMIN = "http://127.0.0.1:8081"
+RUN = f"{int(time.time()) % 100000}"
+
+
+def uniq(name: str) -> str:
+    """Names are unique per gateway and the dev stack keeps its DB between runs."""
+    return f"{name}-{RUN}"
 ROOT = pathlib.Path(__file__).parent.parent
 CERTS = ROOT / "deploy/dev/certs"
 COMPOSE = ["docker", "compose", "-f", str(ROOT / "deploy/dev/compose.yaml")]
@@ -105,6 +111,12 @@ def person_detail(admin: Page, name: str):
     return detail
 
 
+def menu_item(admin: Page, name: str, item: str) -> None:
+    """Open a person's ⋮ menu and choose `item`."""
+    admin.get_by_role("button", name=f"Actions for {name}").click()
+    admin.locator(".menu:popover-open").get_by_role("button", name=item).click()
+
+
 def sign_in(page: Page, url: str) -> None:
     page.goto(url)
     expect(page).to_have_url(re.compile(r"^https://auth\.pk\.test/\?rd="))
@@ -166,8 +178,12 @@ def test_full_lifecycle(browser, admin):
     # Scope change applies to the live session.
     detail = person_detail(admin, name)
     expect(detail).to_contain_text("Alice laptop")
-    detail.locator("input[name=scopes]").fill("grafana n8n")
-    detail.get_by_role("button", name="Set scopes").click()
+    menu_item(admin, name, "Edit scopes…")
+    dialog = admin.locator("dialog#edit")
+    expect(dialog.locator("input[name=scopes]")).to_have_value("grafana")   # starts from the current value
+    dialog.get_by_role("checkbox", name="n8n").check()
+    expect(dialog.locator("input[name=scopes]")).to_have_value("grafana n8n")
+    dialog.get_by_role("button", name="Save").click()
     # Back on the dashboard, the same person's row is reopened (#account-N).
     expect(admin).to_have_url(re.compile(r"/#account-\d+$"))
     expect(detail).to_be_visible()
@@ -182,7 +198,7 @@ def test_full_lifecycle(browser, admin):
 
 
 def test_open_redirect_blocked(browser, admin):
-    link = invite(admin, "Bob", "grafana")
+    link = invite(admin, uniq("Bob"), "grafana")
     page = device(browser)
     enroll(page, link, "Bob laptop")
     page.goto("https://auth.pk.test/?rd=https://evil.example/")
@@ -191,7 +207,7 @@ def test_open_redirect_blocked(browser, admin):
 
 
 def test_access_period_expires(browser, admin):
-    link = invite(admin, "Carol", "grafana", access_days=0.00002)  # ~2 seconds
+    link = invite(admin, uniq("Carol"), "grafana", access_days=0.00002)  # ~2 seconds
     page = device(browser)
     enroll(page, link, "Carol tablet")
     page.wait_for_timeout(2500)
@@ -200,7 +216,7 @@ def test_access_period_expires(browser, admin):
 
 
 def test_invite_links_are_single_use(browser, admin):
-    link = invite(admin, "Dave", "grafana", max_passkeys=3)
+    link = invite(admin, uniq("Dave"), "grafana", max_passkeys=3)
     enroll(device(browser), link, "Dave one")
     second = device(browser)
     second.goto(link)
@@ -209,7 +225,7 @@ def test_invite_links_are_single_use(browser, admin):
 
 
 def test_backends_never_see_gateway_cookies_or_spoofed_identity(browser, admin):
-    link = invite(admin, "Erin", "grafana")
+    link = invite(admin, uniq("Erin"), "grafana")
     page = device(browser)
     enroll(page, link, "Erin laptop")
     sign_in(page, "https://grafana.pk.test/")
@@ -227,7 +243,7 @@ def test_backends_never_see_gateway_cookies_or_spoofed_identity(browser, admin):
     body = page.locator("body").inner_text()
     assert "keep=1" in body
     assert "pkg_session" not in body and "pkg_admin" not in body
-    assert "X-Gateway-User: Erin" in body and "X-Gateway-Scopes: grafana" in body
+    assert f"X-Gateway-User: {uniq('Erin')}" in body and "X-Gateway-Scopes: grafana" in body
     assert "spoofed" not in body and "X-Gateway-Scopes: *" not in body
 
     # Public host: same stripping, and no identity headers at all.
@@ -250,7 +266,7 @@ def restart_gateway(page: Page) -> None:
 
 
 def test_login_survives_gateway_restart(browser, admin):
-    link = invite(admin, "Gina", "grafana")
+    link = invite(admin, uniq("Gina"), "grafana")
     page = device(browser)
     enroll(page, link, "Gina phone")
     page.goto("https://auth.pk.test/")
@@ -309,7 +325,7 @@ def test_admin_over_443_with_passkey_step_up(browser, admin):
 
 
 def test_admin_host_refuses_non_admin_sessions(browser, admin):
-    link = invite(admin, "Hal", "*")                      # all services, but not an admin
+    link = invite(admin, uniq("Hal"), "*")                      # all services, but not an admin
     page = device(browser)
     enroll(page, link, "Hal phone")
     sign_in(page, "https://admin.pk.test/")

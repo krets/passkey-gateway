@@ -3,15 +3,18 @@
 @media (prefers-color-scheme: dark) { :root { --fg:#e8e8ea; --muted:#99a; --bg:#15161a;
   --card:#1e2026; --line:#33363e; --accent:#7b9cff; --ok:#5cc28a; --warn:#e0a54a; --bad:#ff7b72; } }
 * { box-sizing: border-box; }
+html:has(main > nav) { scrollbar-gutter: stable; }  /* admin pages, whose rows expand */
 body { margin:0; font:15px/1.5 system-ui, sans-serif; color:var(--fg); background:var(--bg); }
 main { max-width: 980px; margin: 0 auto; padding: 32px 16px; }
 main.narrow { max-width: 420px; padding-top: 12vh; }
 h1 { font-size: 22px; margin: 0 0 16px; } h2 { font-size: 17px; margin: 28px 0 10px; }
 .card { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:20px; }
+.card > :first-child { margin-top:0; } .card > :last-child { margin-bottom:0; }
 button, .btn { font:inherit; padding:8px 14px; border-radius:7px; border:1px solid var(--line);
   background:var(--card); color:var(--fg); cursor:pointer; }
 button.primary { background:var(--accent); border-color:var(--accent); color:#fff; width:100%; padding:11px; }
 button.small { padding:3px 9px; font-size:13px; }
+button.primary.auto { width:auto; padding:8px 18px; }
 button.danger { color:var(--bad); }
 input, select { font:inherit; padding:7px 9px; border-radius:7px; border:1px solid var(--line);
   background:var(--bg); color:var(--fg); width:100%; }
@@ -67,3 +70,76 @@ details.newinvite[open] > summary { margin-bottom: 8px; }
 a.btn { display:inline-block; text-decoration:none; color:inherit; }
 a.btn.primary { background:var(--accent); border-color:var(--accent); color:#fff; }
 .pill.admin { color: var(--accent); border-color: var(--accent); margin-left: 6px; }
+
+/* People table: fixed columns so long names or expanding a row never move them. */
+table.people { table-layout: fixed; }
+table.people col.c-twisty { width: 34px; } table.people col.c-status { width: 150px; }
+table.people col.c-scopes { width: 150px; } table.people col.c-keys { width: 82px; }
+table.people col.c-login { width: 112px; } table.people col.c-sessions { width: 82px; }
+table.people col.c-actions { width: 44px; }
+table.people .c-name, table.people .c-scopes { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+table.people .c-keys, table.people .c-sessions, .num { text-align: right; font-variant-numeric: tabular-nums; }
+table.people .c-actions { text-align: right; padding-left: 0; padding-right: 4px; }
+table.people .c-twisty { padding-left: 4px; padding-right: 0; }
+table.people tr.detail > td { white-space: normal; }
+.sub { font-size: 12px; color: var(--muted); margin-top: 2px; white-space: nowrap; }
+.sr { position:absolute; width:1px; height:1px; overflow:hidden; clip-path: inset(50%); white-space:nowrap; }
+.card.flush { padding: 8px 12px; }
+button.twisty { padding: 2px 6px; border-color: transparent; background: none; color: var(--muted);
+  font-size: 13px; line-height: 1; transition: transform .15s; }
+button.twisty:hover, button.twisty:focus-visible { border-color: var(--line); color: var(--fg); }
+tr.open button.twisty { transform: rotate(90deg); }
+.pill.all { color: var(--ok); }
+.unknown { color: var(--warn); text-decoration: underline dotted; cursor: help; }
+tr.person.hl td { animation: hl 2.5s ease-out; }
+@keyframes hl { from { background: color-mix(in srgb, var(--accent) 28%, transparent); } }
+
+/* Passkeys of one person, inside the expanded row */
+table.devices th.acts, table.devices td.acts { text-align: right; }
+table.devices td.acts .row { justify-content: flex-end; }
+
+/* The ⋮ menu */
+.kebab { padding: 2px 9px; border-color: transparent; background: none; font-size: 16px; line-height: 1.2; }
+.kebab:hover, .kebab:focus-visible { border-color: var(--line); }
+.menu { position: fixed; inset: auto; margin: 0; padding: 4px; min-width: 190px; color: var(--fg);
+  border: 1px solid var(--line); border-radius: 8px; background: var(--card); box-shadow: 0 8px 24px #0006; }
+.menu form { display: block; }
+.menu button { display: block; width: 100%; text-align: left; border: 0; border-radius: 5px;
+  padding: 6px 10px; font-size: 14px; background: none; }
+.menu button:hover, .menu button:focus-visible { background: color-mix(in srgb, var(--accent) 12%, transparent); }
+.menu hr { border: 0; border-top: 1px solid var(--line); margin: 4px 0; }
+
+/* Edit dialog */
+dialog#edit { width: min(420px, calc(100vw - 32px)); padding: 20px; color: var(--fg); background: var(--card);
+  border: 1px solid var(--line); border-radius: 10px; }
+dialog#edit::backdrop { background: #0006; }
+dialog#edit h2 { margin: 0 0 6px; }
+dialog#edit .row.end { justify-content: flex-end; margin-top: 14px; }
+.scope-pick { display: flex; flex-wrap: wrap; gap: 6px; margin: 8px 0 2px; }
+.scope-pick:empty { display: none; }
+label.chip { display: inline-flex; align-items: center; gap: 5px; margin: 0; padding: 2px 10px 2px 7px;
+  border: 1px solid var(--line); border-radius: 99px; font-size: 13px; color: var(--fg); cursor: pointer; }
+label.chip input { width: auto; margin: 0; }
+label.chip:has(input:checked) { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 12%, transparent); }
+
+/* New invite form */
+label.check { display: flex; align-items: baseline; gap: 8px; color: var(--fg); font-size: 14px; margin: 14px 0 4px; }
+label.check input { width: auto; margin: 0; }
+.linkrow { display: flex; gap: 8px; align-items: center; }
+.linkrow .link { flex: 1; }
+.warnflash { border-color: var(--warn); color: var(--warn); }
+.dangerzone { border-color: color-mix(in srgb, var(--bad) 45%, var(--line)); }
+.dangerzone .row.between { margin: 0; flex-wrap: nowrap; gap: 16px; }
+.dangerzone p { margin: 0; }
+
+@media (max-width: 600px) {
+  table.people { table-layout: auto; } table.people col { width: auto !important; }
+  table.people .c-scopes, table.people .c-login, table.people .c-sessions { display: none; }
+  table.people .c-name { white-space: normal; overflow-wrap: anywhere; }
+  table.people th, table.people td { padding: 7px 4px; }
+  table.people .sub { white-space: normal; }
+  .card.flush { padding: 4px 6px; }
+  table.devices th:nth-child(3), table.devices td:nth-child(3) { display: none; }
+  .dangerzone .row.between { flex-wrap: wrap; }
+}
+

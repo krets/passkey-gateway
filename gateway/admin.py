@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import hmac
 import json
+import math
 import re
 import time
 from dataclasses import dataclass
@@ -51,8 +52,11 @@ STATUS_RANK = {"pending": 0, "invited": 1, "active": 2, "expired": 3, "lapsed": 
                "revoked": 6}
 STATUS_LABEL = {"pending": "pending", "invited": "invited", "expired": "access expired",
                 "lapsed": "invite expired", "nokey": "passkeys revoked", "revoked": "revoked"}
-SORT_KEYS = ("status", "name", "login", "sessions")
-BACK_RE = re.compile(r"^/(\?sort=(status|name|login|sessions)&dir=(asc|desc))?(#account-\d+)?$")
+SORT_KEYS = ("status", "name", "scopes", "passkeys", "login", "sessions")
+BACK_RE = re.compile(r"^/(\?sort=(" + "|".join(SORT_KEYS) + r")&dir=(asc|desc))?(#account-\d+)?$")
+# POST paths whose form lives on a page: on an error that page is re-rendered with
+# the submitted values, so nothing typed is lost.
+FORM_PAGES = {"/accounts": "/", "/scopes": "/scopes", "/public": "/public"}
 
 
 def fmt_time(ts: int | None) -> str:
@@ -71,6 +75,61 @@ def fmt_access(acct) -> str:
     if acct["access_expires_at"] <= now():
         return f"<span class='pill expired'>expired {fmt_time(acct['access_expires_at'])}</span>"
     return f"until {fmt_time(acct['access_expires_at'])}"
+
+
+def access_text(acct) -> str:
+    """fmt_access as plain text, for tooltips and the edit dialog."""
+    return re.sub(r"<[^>]+>", "", fmt_access(acct))
+
+
+def access_prefill(acct) -> str:
+    """The days to show in the Access dialog, so saving it untouched keeps the
+    current expiry (to within a quarter hour) rather than clearing it."""
+    days, exp = acct["access_days"], acct["access_expires_at"]
+    if days is None:
+        return ""
+    if exp is not None and exp > now():
+        return f"{math.ceil((exp - now()) / DAY * 100) / 100:g}"
+    return f"{days:g}"  # not started yet, or expired (saving renews it)
+
+
+def left(seconds: int) -> str:
+    """Compact time remaining: 58m, 20h, 6d."""
+    if seconds < 3600:
+        return f"{max(1, seconds // 60)}m"
+    if seconds < 2 * DAY:
+        return f"{seconds // 3600}h"
+    return f"{seconds // DAY}d"
+
+
+def expiry_note(acct, invites) -> str:
+    """The line under a person's status: when their invite link and access run out."""
+    if acct["revoked"]:
+        return ""
+    t, notes = now(), []
+    if invites:
+        soonest = min(i["expires_at"] for i in invites)
+        notes.append(f"<span title='Invite link expires {fmt_time(soonest)}'>link {left(soonest - t)}</span>")
+    exp = acct["access_expires_at"]
+    if exp is not None and exp > t:
+        notes.append(f"<span title='Access ends {fmt_time(exp)}'>access {left(exp - t)} left</span>")
+    elif exp is None and acct["access_days"] is not None:
+        notes.append(f"<span title='Access runs {acct['access_days']:g} days from first approval'>"
+                     f"access {acct['access_days']:g}d</span>")
+    return f"<div class=sub>{' · '.join(notes)}</div>" if notes else ""
+
+
+def scopes_html(scopes: str, known) -> str:
+    """Scopes for display: "*" as an "all" pill, names without host patterns flagged."""
+    out = []
+    for name in (scopes or "").split():
+        if name == "*":
+            out.append("<span class='pill all' title='* : every gated host'>all</span>")
+        elif name in known:
+            out.append(escape(name))
+        else:
+            out.append(f"<span class=unknown title='No host pattern uses this scope'>{escape(name)}</span>")
+    return " ".join(out)
 
 
 def days_since(ts: int | None) -> int | None:
@@ -133,6 +192,10 @@ def sort_people(people: list[dict], key: str, direction: str) -> list[dict]:
         keyfn = name
     elif key == "sessions":
         keyfn = lambda p: (p["sessions"], name(p))  # noqa: E731
+    elif key == "passkeys":
+        keyfn = lambda p: (p["active_keys"], name(p))  # noqa: E731
+    elif key == "scopes":  # "*" (all) sorts first
+        keyfn = lambda p: (p["scopes"] != "*", p["scopes"], name(p))  # noqa: E731
     else:
         keyfn = lambda p: (STATUS_RANK[p["status"]], p["stale_days"], name(p))  # noqa: E731
     return sorted(people, key=keyfn, reverse=direction == "desc")
@@ -352,7 +415,7 @@ Confirm with your passkey to open the admin panel.</p>
             status = person_status(acct, cs, links)
             people.append({
                 "account": acct, "creds": cs, "invites": links, "id": acct["id"],
-                "name": acct["name"], "status": status, "last_login": last_login,
+                "name": acct["name"], "scopes": acct["scopes"], "status": status, "last_login": last_login,
                 "active_keys": sum(c["status"] != "revoked" for c in cs),
                 "sessions": sum(c["sessions"] for c in cs),
                 "stale_ref": stale_ref if status == "active" else None,
@@ -371,8 +434,9 @@ Confirm with your passkey to open the admin panel.</p>
                 acts = (button(ctx, f"{cid}/approve", "Approve", back=back, stepup=star)
                         + button(ctx, f"{cid}/reject", "Reject", back=back, danger=True, stepup=True))
             elif c["status"] == "approved":
-                flag = stale_badge(c["last_used_at"] or c["approved_at"])
-                acts = (button(ctx, f"{cid}/sessions/revoke", "Revoke sessions", back=back, stepup=True)
+                flag = stale_badge(c["last_used_at"] or c["approved_at"]) or "<span class=muted>active</span>"
+                acts = (button(ctx, f"{cid}/sessions/revoke", "Revoke sessions", back=back, stepup=True,
+                               confirm="Sign out every session of this passkey?")
                         + button(ctx, f"{cid}/revoke", "Revoke passkey", back=back, danger=True,
                                  stepup=True, confirm="Revoke this passkey? It cannot be re-enabled."))
             else:
@@ -381,70 +445,115 @@ Confirm with your passkey to open the admin panel.</p>
                               confirm="Delete this revoked passkey record?")
             rows.append(f"""<tr><td>{escape(c['label'] or '—')}</td><td>{flag}</td>
 <td>{'synced' if c['backed_up'] else 'device-bound'}</td>
-<td title='{fmt_time(c['last_used_at'])}'>{ago(c['last_used_at'])}</td><td>{c['sessions']}</td>
-<td class=row>{acts}</td></tr>""")
+<td title='{fmt_time(c['last_used_at'])}'>{ago(c['last_used_at'])}</td><td class=num>{c['sessions']}</td>
+<td class=acts><div class=row>{acts}</div></td></tr>""")
         for i in p["invites"]:
-            rows.append(f"""<tr><td class=muted>invite link</td><td><span class='pill invited'>open</span></td>
-<td class=muted>by {escape(i['created_by'])}</td><td title='{fmt_time(i['expires_at'])}'>expires
-{fmt_time(i['expires_at'])}</td><td></td>
-<td class=row>{button(ctx, f"/invites/{i['id']}/cancel", "Cancel invite", back=back)}</td></tr>""")
+            rows.append(f"""<tr><td class=muted>invite link</td>
+<td><span class='pill invited'>open</span><div class=sub title='Expires {fmt_time(i['expires_at'])}'>link {left(i['expires_at'] - now())} left</div></td>
+<td class=muted>by {escape(i['created_by'])}</td><td class=muted>—</td><td class='num muted'>—</td>
+<td class=acts><div class=row>{button(ctx, f"/invites/{i['id']}/cancel", "Cancel invite", back=back)}</div></td></tr>""")
         if not rows:
             return "<p class=muted>No passkeys and no open invite.</p>"
         return ("<table class=devices><tr><th>Passkey</th><th>Status</th><th>Type</th><th>Last login</th>"
-                f"<th>Sessions</th><th></th></tr>{''.join(rows)}</table>")
+                f"<th class=num>Sessions</th><th class=acts>Actions</th></tr>{''.join(rows)}</table>")
 
-    def person_detail(ctx: Ctx, p: dict) -> str:
-        acct, back, open_links = p["account"], f"/#account-{p['id']}", p["invites"]
-        base = f"/accounts/{acct['id']}"
-        star = privileged(acct)
-        meta = (f"<p class=muted>scopes <code>{escape(acct['scopes'])}</code> · access {fmt_access(acct)} · "
+    def person_detail(p: dict, known) -> str:
+        acct, open_links = p["account"], p["invites"]
+        meta = (f"<p class=muted>scopes {scopes_html(acct['scopes'], known)} · access {fmt_access(acct)} · "
                 f"passkeys {p['active_keys']} of {acct['max_passkeys']}"
                 f"{f' + {len(open_links)} open invite' if open_links else ''}"
                 f" · since {fmt_time(acct['created_at'])}</p>")
-        if acct["revoked"]:
-            controls = button(ctx, f"{base}/delete", "Delete person", back="/", danger=True,
-                              stepup=True, confirm=f"Delete {acct['name']} and all their passkey records?")
-        else:
-            controls = f"""
-{form(ctx, f"{base}/scopes", f"<input name=scopes value='{escape(acct['scopes'])}' size=22>"
-      "<button class=small>Set scopes</button>", back=back, stepup="1")}
-{form(ctx, f"{base}/access", "<input name=days placeholder='days (blank = forever)' size=16>"
-      "<button class=small>Set access</button>", back=back)}
-{form(ctx, f"{base}/passkeys", f"<input name=max_passkeys type=number min=1 value={acct['max_passkeys']}>"
-      "<button class=small>Set passkey limit</button>", back=back)}
-{button(ctx, f"{base}/invite", "New invite link", back=back, stepup=star)}
-{form(ctx, f"{base}/admin", f"<input type=hidden name=admin value={'0' if acct['admin'] else '1'}>"
-      f"<button class=small>{'Remove admin' if acct['admin'] else 'Make admin'}</button>", back=back,
-      stepup="1", confirm=None if acct["admin"] else f"Let {acct['name']} open the admin panel?")}
-{button(ctx, f"{base}/sessions/revoke", "Revoke sessions", back=back, stepup=True)}
-{button(ctx, f"{base}/revoke", "Revoke all", back=back, danger=True, stepup=True,
-        confirm=f"Revoke {acct['name']}, their passkeys and open invites?")}"""
-        return f"{meta}{passkey_rows(ctx, p)}<div class='row mt'>{controls}</div>"
+        return meta
 
-    def dashboard(ctx: Ctx, request: Request) -> str:
+    def person_menu(ctx: Ctx, p: dict) -> str:
+        """The ⋮ menu of person-level actions. The three "…" items open the shared
+        edit dialog; the rest are plain POST forms."""
+        acct, back, base = p["account"], f"/#account-{p['id']}", f"/accounts/{p['id']}"
+        name = acct["name"]
+
+        def item(action: str, label: str, *, danger: bool = False, stepup: bool = False,
+                 confirm: str | None = None, extra: str = "") -> str:
+            cls = " class=danger" if danger else ""
+            return form(ctx, action, f"{extra}<button{cls}>{escape(label)}</button>", back=back, cls="",
+                        stepup="1" if stepup else None, confirm=confirm)
+
+        if acct["revoked"]:
+            items = item(f"{base}/delete", "Delete person", danger=True, stepup=True,
+                         confirm=f"Delete {name} and all their passkey records?")
+        else:
+            items = f"""<button type=button data-edit=scopes>Edit scopes…</button>
+<button type=button data-edit=access>Access…</button>
+<button type=button data-edit=max>Passkey limit…</button><hr>
+{item(f"{base}/invite", "New invite link", stepup=privileged(acct))}
+{item(f"{base}/admin", "Remove admin" if acct["admin"] else "Make admin", stepup=True,
+      confirm=None if acct["admin"] else f"Let {name} open the admin panel?",
+      extra=f"<input type=hidden name=admin value={'0' if acct['admin'] else '1'}>")}
+{item(f"{base}/sessions/revoke", "Revoke sessions", stepup=True,
+      confirm=f"Sign {name} out on every device?")}<hr>
+{item(f"{base}/revoke", "Revoke all", danger=True, stepup=True,
+      confirm=f"Revoke {name}, their passkeys and open invites?")}"""
+        mid = f"menu-{p['id']}"
+        return (f"<button type=button class=kebab popovertarget={mid} "
+                f"aria-label='Actions for {escape(name)}'>⋮</button>"
+                f"<div id={mid} popover class=menu>{items}</div>")
+
+    def scope_picker(target: str) -> str:
+        """Checkboxes for the known scopes, kept in sync with the text input `target`."""
+        boxes = "".join(f"<label class=chip><input type=checkbox value='{escape(n)}'>{escape(n)}</label>"
+                        for n in policies.get().scope_names)
+        boxes += "<label class='chip all'><input type=checkbox value='*'>all (*)</label>"
+        return f"<div class=scope-pick data-for={target}>{boxes}</div>"
+
+    def edit_dialog(ctx: Ctx) -> str:
+        return f"""<dialog id=edit aria-labelledby=edit-title><form method=post>{hidden(ctx, '/')}
+<h2 id=edit-title></h2>
+<label for=edit-input id=edit-label></label><input id=edit-input autocomplete=off>
+<div id=edit-pick>{scope_picker('edit-input')}</div>
+<p class=muted id=edit-hint></p>
+<div class='row end'><button type=submit formmethod=dialog formnovalidate value=cancel>Cancel</button>
+<button class='primary auto'>Save</button></div></form></dialog>"""
+
+    def dashboard(ctx: Ctx, request: Request, fields: dict | None = None) -> str:
         qp = request.query_params
         key = qp.get("sort") if qp.get("sort") in SORT_KEYS else "status"
         direction = qp.get("dir") if qp.get("dir") in ("asc", "desc") else "asc"
         people = sort_people(load_people(), key, direction)
+        known = set(policies.get().scope_names)
 
-        def th(k: str, label: str) -> str:
-            first = "desc" if k in ("login", "sessions") else "asc"
+        def th(k: str, label: str, cls: str) -> str:
+            first = "desc" if k in ("passkeys", "login", "sessions") else "asc"
             nxt = ("desc" if direction == "asc" else "asc") if k == key else first
             arrow = (" ▲" if direction == "asc" else " ▼") if k == key else ""
-            return f"<th><a href='/?sort={k}&dir={nxt}'>{label}{arrow}</a></th>"
+            sort = f" aria-sort={'ascending' if direction == 'asc' else 'descending'}" if k == key else ""
+            return f"<th class={cls}{sort}><a href='/?sort={k}&dir={nxt}'>{label}{arrow}</a></th>"
 
+        # Names are unique now, but older databases may hold duplicates: tell them apart.
+        seen: dict[str, int] = {}
+        for p in people:
+            seen[p["name"].casefold()] = seen.get(p["name"].casefold(), 0) + 1
         rows = []
         for p in people:
-            acct = p["account"]
+            acct, pid = p["account"], p["id"]
+            dup = f" <span class=muted>#{pid}</span>" if seen[p["name"].casefold()] > 1 else ""
             flag = (f"<span class='pill {p['status']}'>{STATUS_LABEL[p['status']]}</span>"
                     if p["status"] != "active" else stale_badge(p["stale_ref"]))
             links = (f" <span class=muted title='open invite links'>+{len(p['invites'])}</span>"
                      if p["invites"] and p["status"] != "invited" else "")
-            rows.append(f"""<tr class=person id=account-{p['id']} data-expand=detail-{p['id']}>
-<td class=twisty><span>▸</span></td><td><strong>{escape(p['name'])}</strong>{" <span class='pill admin'>admin</span>" if acct['admin'] else ''}</td><td>{flag}</td>
-<td class=muted>{escape(acct['scopes'])}</td><td>{p['active_keys']}/{acct['max_passkeys']}{links}</td>
-<td title='{fmt_time(p['last_login'])}'>{ago(p['last_login'])}</td><td>{p['sessions']}</td></tr>
-<tr class=detail id=detail-{p['id']} hidden><td colspan=7>{person_detail(ctx, p)}</td></tr>""")
+            admin_pill = " <span class='pill admin'>admin</span>" if acct["admin"] else ""
+            data = {"id": pid, "name": acct["name"], "scopes": acct["scopes"],
+                    "days": access_prefill(acct), "access": access_text(acct), "max": acct["max_passkeys"]}
+            attrs = " ".join(f"data-{k}='{escape(str(v))}'" for k, v in data.items())
+            rows.append(f"""<tr class=person id=account-{pid} data-expand=detail-{pid} {attrs}>
+<td class=c-twisty><button type=button class=twisty aria-expanded=false aria-controls=detail-{pid}
+ aria-label='Passkeys of {escape(acct['name'])}'>▸</button></td>
+<td class=c-name title='{escape(acct['name'])}'><strong>{escape(p['name'])}</strong>{dup}{admin_pill}</td>
+<td class=c-status>{flag}{expiry_note(acct, p['invites'])}</td>
+<td class=c-scopes>{scopes_html(acct['scopes'], known)}</td>
+<td class=c-keys>{p['active_keys']}/{acct['max_passkeys']}{links}</td>
+<td class=c-login title='{fmt_time(p['last_login'])}'>{ago(p['last_login'])}</td>
+<td class=c-sessions>{p['sessions']}</td>
+<td class=c-actions>{person_menu(ctx, p)}</td></tr>
+<tr class=detail id=detail-{pid} hidden><td colspan=8>{person_detail(p, known)}{passkey_rows(ctx, p)}</td></tr>""")
 
         pending = [(p, c) for p in people for c in p["creds"] if c["status"] == "pending"]
         waiting = ""
@@ -458,30 +567,49 @@ Confirm with your passkey to open the admin panel.</p>
             waiting = (f"<div class='card mb attention'><strong>Waiting for approval</strong>"
                        f"<table>{items}</table></div>")
 
-        hint = ", ".join(policies.get().scope_names + ["* (everything)"])
+        f = fields or {}
+
+        def val(k: str, default: str = "") -> str:
+            return escape(str(f.get(k, default)))
+
         new = form(ctx, "/accounts", f"""<div class=grid>
-  <div><label>Name</label><input name=name required placeholder="Alice"></div>
-  <div><label>Scopes</label><input name=scopes required placeholder="grafana n8n"></div>
-  <div><label>Passkey limit</label><input name=max_passkeys type=number min=1 value={cfg.default_max_passkeys}></div>
-  <div><label>Link valid (hours)</label><input name=link_hours type=number min=0.1 step=any value=24></div>
-  <div><label>Access after approval (days)</label><input name=access_days type=number min=0.01 step=any placeholder="blank = indefinite"></div>
-  <div><label><input type=checkbox name=admin value=1> Admin</label><span class=muted>may open this panel (scopes, even <code>*</code>, do not grant it)</span></div>
-</div><p class=muted>Scopes: {escape(hint)}. The link enrolls one passkey; once signed in, the
-person can add more up to the limit from their own page.</p><button>Create invite</button>""",
+  <div><label for=ni-name>Name</label><input id=ni-name name=name required placeholder="Alice" value='{val('name')}'></div>
+  <div><label for=ni-scopes>Scopes</label><input id=ni-scopes name=scopes required placeholder="grafana n8n"
+    value='{val('scopes')}' autocomplete=off></div>
+  <div><label for=ni-max>Passkey limit</label><input id=ni-max name=max_passkeys type=number min=1
+    value='{val('max_passkeys', str(cfg.default_max_passkeys))}'></div>
+  <div><label for=ni-link>Link valid (hours)</label><input id=ni-link name=link_hours type=number min=0.1
+    step=any value='{val('link_hours', '24')}'></div>
+  <div><label for=ni-days>Access after approval (days)</label><input id=ni-days name=access_days
+    type=number min=0.01 step=any placeholder="blank = indefinite" value='{val('access_days')}'></div>
+</div>
+{scope_picker('ni-scopes')}
+<label class=check><input type=checkbox name=admin value=1{' checked' if f.get('admin') else ''}> Admin
+  <span class=muted>may open this panel (scopes, even <code>*</code>, do not grant it)</span></label>
+<p class=muted>The link enrolls one passkey; once signed in, the person can add more up to the limit
+from their own page.</p><button class='primary auto'>Create invite</button>""",
                    back="/", cls="", stepup="star")
+        table = (f"""<table class=people><colgroup><col class=c-twisty><col class=c-name><col class=c-status>
+<col class=c-scopes><col class=c-keys><col class=c-login><col class=c-sessions><col class=c-actions></colgroup>
+<thead><tr><th class=c-twisty></th>{th('name', 'Name', 'c-name')}{th('status', 'Status', 'c-status')}
+{th('scopes', 'Scopes', 'c-scopes')}{th('passkeys', 'Passkeys', 'c-keys')}{th('login', 'Last login', 'c-login')}
+{th('sessions', 'Sessions', 'c-sessions')}<th class=c-actions><span class=sr>Actions</span></th></tr></thead>
+<tbody>{''.join(rows)}</tbody></table>"""
+                 if rows else "<p class=muted>No people yet.</p>")
         revoke_all = button(ctx, "/sessions/revoke", "Revoke every session", back="/",
                             danger=True, stepup=True, confirm="Sign every device out, including this one?")
-        table = (f"""<table class=people><tr><th></th>{th('name', 'Name')}{th('status', 'Status')}
-<th>Scopes</th><th>Passkeys</th>{th('login', 'Last login')}{th('sessions', 'Sessions')}</tr>{''.join(rows)}</table>"""
-                 if rows else "<p class=muted>No people yet.</p>")
-        return f"""<div class='row between'><h1>People</h1>{revoke_all}</div>
+        return f"""<h1>People</h1>
 {waiting}
-<details class='card mb newinvite'><summary>New invite</summary>{new}</details>
-<div class=card>{table}</div>
+<details class='card mb newinvite'{' open' if fields else ''}><summary>New invite</summary>{new}</details>
+<div class='card flush'>{table}</div>
+{edit_dialog(ctx)}
 <h2>Traefik</h2>
-<div class=card>{discovery_section()}</div>"""
+<div class=card>{discovery_section()}</div>
+<h2>Danger zone</h2>
+<div class='card dangerzone'><div class='row between'><p>Sign every person out on every device,
+including this browser. Passkeys stay valid; everyone signs in again.</p>{revoke_all}</div></div>"""
 
-    def services(ctx: Ctx, request: Request) -> str:
+    def services(ctx: Ctx, request: Request, fields: dict | None = None) -> str:
         show_stale = request.query_params.get("stale") == "1"
         policy = policies.get()
         rows = []
@@ -559,7 +687,7 @@ are still stripped before the backend.</p>
 {rows or "<tr><td colspan=3 class=muted>Nothing is public.</td></tr>"}</table></div>
 <h2>Add to the public list</h2>{pattern_form(ctx, '/public', '/public', fields or {}, False, matches)}"""
 
-    def audit_page(ctx: Ctx, request: Request) -> str:
+    def audit_page(ctx: Ctx, request: Request, fields: dict | None = None) -> str:
         qp = request.query_params
         hours = qp.get("hours", "")
         since = now() - int(float(hours) * 3600) if hours.replace(".", "", 1).isdigit() else None
@@ -611,15 +739,22 @@ are still stripped before the backend.</p>
             back = str(form_data.get("back", "/"))
             back = back if back in PAGES or BACK_RE.match(back) else "/"
             page_path = back.split("#")[0].split("?")[0]
+
+            def refused(text: str, status: int) -> Response:
+                kept = None
+                if FORM_PAGES.get(request.url.path) == page_path:
+                    kept = {k: str(v) for k, v in form_data.items() if k not in ("csrf", "back", "op")}
+                return chrome(ctx, page_path, RENDER[page_path](ctx, request, fields=kept),
+                              flash(text, error=True), status)
+
             need = stepup(request.path_params, form_data) if callable(stepup) else stepup
             if need and not ctx.fresh:
-                return chrome(ctx, page_path, RENDER[page_path](ctx, request), flash(
-                    "This action needs a fresh passkey confirmation. Submit it again and confirm "
-                    "when your browser asks.", error=True), 403)
+                return refused("This action needs a fresh passkey confirmation. Submit it again and "
+                               "confirm when your browser asks.", 403)
             try:
                 result = fn(ctx, request.path_params, form_data, request)
             except (ValueError, TypeError) as e:
-                return chrome(ctx, page_path, RENDER[page_path](ctx, request), flash(str(e), error=True), 400)
+                return refused(str(e), 400)
             if isinstance(result, Response):
                 return result
             if isinstance(result, str):
@@ -627,16 +762,27 @@ are still stripped before the backend.</p>
             return RedirectResponse(back, 303, headers=headers)
         return handler
 
-    def flash(text: str, error: bool = False) -> str:
-        return f"<div class='card flash {'err' if error else ''}'>{escape(text)}</div>"
+    def flash(text: str, error: bool = False, warn: bool = False, account: int | None = None) -> str:
+        cls = "err" if error else "warnflash" if warn else ""
+        mark = f" data-account={account}" if account else ""
+        return f"<div class='card flash {cls}'{mark}>{escape(text)}</div>"
 
-    def link_flash(name: str, token: str, ttl: int) -> str:
+    def unknown_scope_warning(scopes: str, account: int) -> str:
+        known = set(policies.get().scope_names)
+        unknown = [s for s in scopes.split() if s != "*" and s not in known]
+        if not unknown:
+            return ""
+        return flash(f"Saved, but no host pattern uses {', '.join(unknown)} yet, so "
+                     f"{'it grants' if len(unknown) == 1 else 'they grant'} nothing. Add patterns "
+                     "on the Scopes page, or fix the spelling.", warn=True, account=account)
+
+    def link_flash(name: str, token: str, ttl: int, account: int) -> str:
         link = f"{cfg.auth_origin}/enroll#{token}"
-        return f"""<div class='card flash'>
+        return f"""<div class='card flash' data-account={account}>
 <p>Invite link for <strong>{escape(name)}</strong>: it enrolls one passkey and works until
 {fmt_time(now() + ttl)}. It is shown once, so copy it now:</p>
-<div class=link id=newlink>{escape(link)}</div><br>
-<button class=small data-copy=newlink type=button>Copy</button></div>"""
+<div class=linkrow><div class=link id=newlink>{escape(link)}</div>
+<button class=small data-copy=newlink type=button>Copy</button></div></div>"""
 
     def account_or_fail(account_id: int):
         acct = store.account(account_id)
@@ -676,7 +822,7 @@ are still stripped before the backend.</p>
             "admin": is_admin})
         audit(ctx, "invite.create", f"invite {invite_id} for account {account_id}",
               after={"issued_by": "admin", "ttl_seconds": ttl})
-        return link_flash(name, token, ttl)
+        return link_flash(name, token, ttl, account_id) + unknown_scope_warning(scopes, account_id)
 
     def new_invite(ctx, params, f, request):
         acct = account_or_fail(params["id"])
@@ -684,7 +830,7 @@ are still stripped before the backend.</p>
         invite_id, token = store.create_invite(acct["id"], ttl, "admin")
         audit(ctx, "invite.create", f"invite {invite_id} for account {acct['id']}",
               after={"issued_by": "admin", "ttl_seconds": ttl})
-        return link_flash(acct["name"], token, ttl)
+        return link_flash(acct["name"], token, ttl, acct["id"])
 
     def cancel_invite(ctx, params, f, request):
         inv = store.invite(params["id"])
@@ -699,6 +845,7 @@ are still stripped before the backend.</p>
             raise ValueError("A person needs at least one scope; revoke them instead.")
         store.set_scopes(acct["id"], scopes)
         audit(ctx, "account.scopes", acct_target(acct), {"scopes": acct["scopes"]}, {"scopes": scopes})
+        return unknown_scope_warning(scopes, acct["id"]) or None
 
     def set_admin(ctx, params, f, request):
         acct = account_or_fail(params["id"])

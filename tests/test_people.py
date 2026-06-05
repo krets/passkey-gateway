@@ -169,3 +169,71 @@ def test_admin_module_has_no_inline_style_in_people_table(entered, store, cfg):
     page = entered.get("/").text
     assert " style=" not in page and "<script>" not in page and "onclick" not in page
     assert admin.STALE_AFTER_DAYS == 30
+
+
+def test_star_absorbs_other_scopes():
+    from gateway.store import normalize_scopes
+    assert normalize_scopes("* grafana n8n") == "*"
+    assert normalize_scopes("n8n, grafana grafana") == "grafana n8n"
+
+
+def test_names_are_unique(store):
+    store.create_account("Lisa", "grafana", 1, None)
+    with pytest.raises(ValueError, match="already a person called"):
+        store.create_account("lisa ", "grafana", 1, None)
+
+
+def test_access_before_first_approval_still_starts_at_approval(store, cfg):
+    acct = store.create_account("Later", "grafana", 2, 7)
+    store.set_access(acct, 3)
+    assert store.account(acct)["access_expires_at"] is None
+    enroll(store, acct)
+    assert store.account(acct)["access_expires_at"] == pytest.approx(time.time() + 3 * DAY, abs=5)
+    store.set_access(acct, 1)                                   # started: counts from now
+    assert store.account(acct)["access_expires_at"] == pytest.approx(time.time() + DAY, abs=5)
+
+
+def test_row_carries_current_values_for_the_edit_dialog(entered, store, cfg):
+    acct = store.create_account("Penny", "grafana", 4, 7)
+    store.create_invite(acct, 3600, "admin")
+    page = entered.get("/").text
+    row = row_of(page, "Penny")
+    assert "data-scopes='grafana'" in row and "data-days='7'" in row and "data-max='4'" in row
+    assert "link 59m" in row or "link 1h" in row or "link 60m" in row
+    assert "access 7d" in row
+    assert "Actions for Penny" in row and "<dialog id=edit" in page
+    enroll(store, acct)
+    row = row_of(entered.get("/").text, "Penny")
+    assert re.search(r"data-days='(6\.99|7)'", row) and re.search(r"access [67]d left", row)
+
+
+def test_star_shows_as_all_and_unknown_scopes_warn(entered, store):
+    csrf = csrf_of(entered)
+    r = entered.post("/accounts", data={"csrf": csrf, "back": "/", "name": "Typo",
+                                        "scopes": "nope grafana", "link_hours": "1"})
+    assert r.status_code == 200 and "no host pattern uses nope" in r.text
+    row = row_of(r.text, "Typo")
+    assert "class=unknown" in row and "nope" in row
+    acct = account_of(store, "Typo")
+    r = entered.post(f"/accounts/{acct}/scopes", data={"csrf": csrf, "back": f"/#account-{acct}",
+                                                       "scopes": "* grafana"})
+    assert r.status_code == 303 and store.account(acct)["scopes"] == "*"
+    assert "<span class='pill all'" in row_of(entered.get("/").text, "Typo")
+
+
+def test_rejected_invite_keeps_what_was_typed(entered, store):
+    store.create_account("Lisa", "grafana", 1, None)
+    r = entered.post("/accounts", data={"csrf": csrf_of(entered), "back": "/", "name": "Lisa",
+                                        "scopes": "grafana", "max_passkeys": "4", "link_hours": "48",
+                                        "admin": "1"})
+    assert r.status_code == 400 and "already a person called Lisa" in r.text
+    assert "<details class='card mb newinvite' open>" in r.text
+    assert "value='4'" in r.text and "value='48'" in r.text and "value=1 checked" in r.text
+
+
+def test_sort_by_scopes_and_passkeys():
+    rows = [dict(person("a"), scopes="grafana", active_keys=1),
+            dict(person("b"), scopes="*", active_keys=3),
+            dict(person("c"), scopes="n8n", active_keys=2)]
+    assert names(sort_people(rows, "scopes", "asc")) == ["b", "a", "c"]
+    assert names(sort_people(rows, "passkeys", "desc")) == ["b", "c", "a"]

@@ -233,6 +233,9 @@ class Store:
         if max_passkeys < 1:
             raise ValueError("The passkey limit must be at least 1.")
         with self.lock:
+            taken = {r[0].casefold() for r in self.db.execute("SELECT name FROM accounts")}
+            if name.casefold() in taken:
+                raise ValueError(f"There is already a person called {name}; pick a distinct name.")
             cur = self.db.execute(
                 "INSERT INTO accounts (name, user_handle, scopes, max_passkeys, access_days, admin,"
                 " created_at) VALUES (?,?,?,?,?,?,?)",
@@ -258,8 +261,11 @@ class Store:
         self.q("UPDATE accounts SET max_passkeys=? WHERE id=?", n, account_id)
 
     def set_access(self, account_id: int, days: float | None) -> None:
-        """Reset access to `days` from now, or indefinite."""
-        expires = None if days is None else now() + int(days * 86400)
+        """Reset access to `days` from now, or indefinite. Before the account's first
+        approval the period still starts at that approval."""
+        started = self.one("SELECT 1 FROM credentials WHERE account_id=? AND approved_at IS NOT NULL",
+                           account_id)
+        expires = None if days is None or not started else now() + int(days * 86400)
         self.q("UPDATE accounts SET access_days=?, access_expires_at=? WHERE id=?",
                days, expires, account_id)
 
@@ -762,4 +768,6 @@ def invite_open(inv) -> bool:
 
 
 def normalize_scopes(scopes: str) -> str:
-    return " ".join(sorted({s for s in scopes.replace(",", " ").split() if s}))
+    """Sorted, de-duplicated scope names; "*" already covers every other scope."""
+    names = {s for s in scopes.replace(",", " ").split() if s}
+    return "*" if "*" in names else " ".join(sorted(names))
