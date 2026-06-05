@@ -209,7 +209,8 @@ def main(argv: list[str] | None = None, env: dict[str, str] | None = None) -> in
             inv = store.invite(args.id)
             if inv is None or not store.cancel_invite(inv["id"]):
                 return fail(f"invite {args.id} is not open")
-            audit("invite.cancel", f"invite {inv['id']} for account {inv['account_id']}")
+            audit("invite.cancel", f"invite {inv['id']} for account {inv['account_id']}",
+                  {"status": "open"}, {"status": "cancelled"})
             print(f"cancelled invite {inv['id']}", file=out)
 
         elif args.cmd == "revoke-sessions":

@@ -322,7 +322,7 @@ def create_app(cfg: Config, store: Store) -> Starlette:
                            "status": "approved" if approved else "pending",
                            "label": str(body.get("label") or "").strip()[:60]},
                     ip=client_ip(request, cfg.trusted_proxies),
-                    user_agent=request.headers.get("user-agent", ""))
+                    user_agent=request.headers.get("user-agent", ""), account_id=invite["account_id"])
         if approved:
             return JSONResponse({"approved": True})
         return JSONResponse({"pairing_code": code})
@@ -428,7 +428,7 @@ def create_app(cfg: Config, store: Store) -> Starlette:
                     "invite.create", f"invite {invite_id} for account {ident.account_id}",
                     after={"issued_by": "self", "ttl_seconds": cfg.self_invite_ttl},
                     ip=client_ip(request, cfg.trusted_proxies),
-                    user_agent=request.headers.get("user-agent", ""))
+                    user_agent=request.headers.get("user-agent", ""), account_id=ident.account_id)
         return JSONResponse({"link": f"{cfg.auth_origin}/enroll#{invite_token}",
                              "expires_at": time.time() + cfg.self_invite_ttl})
 
@@ -458,7 +458,7 @@ def create_app(cfg: Config, store: Store) -> Starlette:
                     f"credential {cred['label'] or cid.hex()[:12]} of {cred['name']}",
                     {"status": cred["status"]}, {"status": "revoked", "by": "self"},
                     ip=client_ip(request, cfg.trusted_proxies),
-                    user_agent=request.headers.get("user-agent", ""))
+                    user_agent=request.headers.get("user-agent", ""), account_id=ident.account_id)
         return JSONResponse({"ok": True})
 
     async def self_cancel(request: Request) -> Response:
@@ -472,8 +472,9 @@ def create_app(cfg: Config, store: Store) -> Starlette:
         if store.cancel_invite(inv["id"]):
             store.audit(self_actor(ident),
                         "invite.cancel", f"invite {inv['id']} for account {ident.account_id}",
+                        {"status": "open"}, {"status": "cancelled", "by": "self"},
                         ip=client_ip(request, cfg.trusted_proxies),
-                        user_agent=request.headers.get("user-agent", ""))
+                        user_agent=request.headers.get("user-agent", ""), account_id=ident.account_id)
         return JSONResponse({"ok": True})
 
     return Starlette(routes=[

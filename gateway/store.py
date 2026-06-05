@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import json
+import re
 import secrets
 import sqlite3
 import threading
@@ -35,6 +36,7 @@ CREATE TABLE IF NOT EXISTS invites (
     created_by  TEXT NOT NULL,               -- admin, cli or self
     used_at     INTEGER,
     cancelled   INTEGER NOT NULL DEFAULT 0,
+    cancelled_at INTEGER,                    -- withdrawn by an admin or the person (not expired)
     created_at  INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS invites_account ON invites(account_id);
@@ -74,7 +76,8 @@ CREATE TABLE IF NOT EXISTS admin_sessions (
     created_at    INTEGER NOT NULL,
     last_seen_at  INTEGER NOT NULL,
     expires_at    INTEGER NOT NULL,
-    stepup_at     INTEGER NOT NULL    -- last user-verifying assertion
+    stepup_at     INTEGER NOT NULL,   -- last user-verifying assertion
+    flash         TEXT                -- JSON message for the next page after a redirect
 );
 CREATE INDEX IF NOT EXISTS admin_sessions_parent ON admin_sessions(parent_hash);
 CREATE TABLE IF NOT EXISTS audit (
@@ -86,7 +89,8 @@ CREATE TABLE IF NOT EXISTS audit (
     before     TEXT,                  -- JSON
     after      TEXT,                  -- JSON
     ip         TEXT,
-    user_agent TEXT
+    user_agent TEXT,
+    account_id INTEGER                -- the person the entry is about, if any (not a foreign key)
 );
 CREATE INDEX IF NOT EXISTS audit_at ON audit(at);
 -- In-flight WebAuthn ceremonies. Single use: deleted when consumed.
@@ -188,6 +192,7 @@ class Store:
         self._migrate()
         self.db.execute("PRAGMA foreign_keys=ON")
         self.db.executescript(SCHEMA)
+        self._upgrade()
         self.lock = threading.Lock()
         self.policy_local_rev = 0
 
@@ -214,6 +219,36 @@ class Store:
         bad = self.db.execute("PRAGMA foreign_key_check").fetchall()
         if bad:
             raise SystemExit(f"Database migration left dangling references: {bad[:5]}")
+
+    def _upgrade(self) -> None:
+        """Columns added since v2, and one-off data fixes. Idempotent."""
+        def cols(table: str) -> set[str]:
+            return {r[1] for r in self.db.execute(f"PRAGMA table_info({table})")}
+
+        if "cancelled_at" not in cols("invites"):
+            self.db.execute("ALTER TABLE invites ADD COLUMN cancelled_at INTEGER")
+            self.db.execute("UPDATE invites SET cancelled_at=created_at WHERE cancelled=1")
+        if "flash" not in cols("admin_sessions"):
+            self.db.execute("ALTER TABLE admin_sessions ADD COLUMN flash TEXT")
+        if "account_id" not in cols("audit"):
+            self.db.execute("ALTER TABLE audit ADD COLUMN account_id INTEGER")
+            self._backfill_audit_accounts()
+        self.db.execute("CREATE INDEX IF NOT EXISTS audit_account ON audit(account_id)")
+        # "*" covers every other scope; older writes could store "* grafana".
+        self.db.execute("UPDATE accounts SET scopes='*' WHERE scopes != '*'"
+                        " AND ' ' || scopes || ' ' LIKE '% * %'")
+
+    def _backfill_audit_accounts(self) -> None:
+        """Tie existing audit entries to a person, from their target or actor text."""
+        names = {r[0]: r[1] for r in self.db.execute("SELECT name, id FROM accounts")}
+        for row_id, target, actor in self.db.execute("SELECT id, target, actor FROM audit").fetchall():
+            m = (re.search(r"\baccount (\d+)\b", target or "")
+                 or re.search(r"\(account (\d+)\)$", actor or ""))
+            account = int(m.group(1)) if m else None
+            if account is None and (m := re.match(r"credential .* of (.+)$", target or "")):
+                account = names.get(m.group(1))
+            if account is not None:
+                self.db.execute("UPDATE audit SET account_id=? WHERE id=?", (account, row_id))
 
     def q(self, sql: str, *args) -> list[sqlite3.Row]:
         with self.lock:
@@ -260,34 +295,49 @@ class Store:
             raise ValueError("The passkey limit must be at least 1.")
         self.q("UPDATE accounts SET max_passkeys=? WHERE id=?", n, account_id)
 
-    def set_access(self, account_id: int, days: float | None) -> None:
-        """Reset access to `days` from now, or indefinite. Before the account's first
-        approval the period still starts at that approval."""
-        started = self.one("SELECT 1 FROM credentials WHERE account_id=? AND approved_at IS NOT NULL",
-                           account_id)
-        expires = None if days is None or not started else now() + int(days * 86400)
+    def approved_ever(self, account_id: int) -> bool:
+        """Whether any passkey of this account has been approved (its access period started)."""
+        return bool(self.one("SELECT 1 FROM accounts a WHERE id=? AND (access_expires_at IS NOT NULL"
+                             " OR EXISTS (SELECT 1 FROM credentials WHERE account_id=a.id"
+                             " AND approved_at IS NOT NULL))", account_id))
+
+    ACCESS_MODES = ("after_approval", "from_now", "none")
+
+    def set_access(self, account_id: int, mode: str, days: float | None = None) -> None:
+        """after_approval: `days` from the first approval, which must still be ahead.
+        from_now: `days` from now. none: no expiry."""
+        if mode not in self.ACCESS_MODES:
+            raise ValueError("Choose when access ends.")
+        if mode == "none":
+            days = None
+        elif days is None:
+            raise ValueError("Enter a number of days.")
+        if mode == "after_approval" and self.approved_ever(account_id):
+            raise ValueError("Already approved, so access can no longer start at the first "
+                             "approval. Choose From now instead.")
+        expires = now() + int(days * 86400) if mode == "from_now" else None
         self.q("UPDATE accounts SET access_days=?, access_expires_at=? WHERE id=?",
                days, expires, account_id)
 
     def revoke_account(self, account_id: int) -> None:
         with self.lock:
             self.db.execute("UPDATE accounts SET revoked=1 WHERE id=?", (account_id,))
-            self.db.execute("UPDATE invites SET cancelled=1 WHERE account_id=? AND used_at IS NULL",
-                            (account_id,))
+            self.db.execute("UPDATE invites SET cancelled=1, cancelled_at=? WHERE account_id=?"
+                            " AND used_at IS NULL AND cancelled=0", (now(), account_id))
             self.db.execute("UPDATE credentials SET status='revoked' WHERE account_id=?", (account_id,))
             self.db.execute("DELETE FROM sessions WHERE credential_id IN"
                             " (SELECT credential_id FROM credentials WHERE account_id=?)", (account_id,))
             self.db.execute("DELETE FROM admin_sessions WHERE credential_id IN"
                             " (SELECT credential_id FROM credentials WHERE account_id=?)", (account_id,))
 
-    def delete_revoked_account(self, account_id: int) -> int:
-        """Remove a revoked person, their invites and passkey records. Returns passkeys deleted."""
+    def delete_account(self, account_id: int) -> int:
+        """Remove a person, their invites and passkey records. Returns passkeys deleted.
+        The caller decides who may be deleted (inactive people only, in the admin UI)."""
         with self.lock:
             self.db.execute("BEGIN IMMEDIATE")
             try:
-                row = self.db.execute("SELECT revoked FROM accounts WHERE id=?", (account_id,)).fetchone()
-                if row is None or not row["revoked"]:
-                    raise ValueError("Only revoked people can be deleted; revoke them first.")
+                if self.db.execute("SELECT 1 FROM accounts WHERE id=?", (account_id,)).fetchone() is None:
+                    raise ValueError("No such person.")
                 # Sessions and admin sessions go with their credentials (ON DELETE CASCADE).
                 n = self.db.execute("DELETE FROM credentials WHERE account_id=?", (account_id,)).rowcount
                 self.db.execute("DELETE FROM challenges WHERE invite_id IN"
@@ -358,8 +408,8 @@ class Store:
                       " AND expires_at > ? ORDER BY created_at", account_id, now())
 
     def cancel_invite(self, invite_id: int) -> bool:
-        return bool(self.q("UPDATE invites SET cancelled=1 WHERE id=? AND used_at IS NULL"
-                           " AND cancelled=0 RETURNING id", invite_id))
+        return bool(self.q("UPDATE invites SET cancelled=1, cancelled_at=? WHERE id=?"
+                           " AND used_at IS NULL AND cancelled=0 RETURNING id", now(), invite_id))
 
     # ---- credentials ---------------------------------------------------
 
@@ -475,7 +525,8 @@ class Store:
         """Returns (cookie token, CSRF token)."""
         token, csrf = secrets.token_urlsafe(32), secrets.token_urlsafe(24)
         t = now()
-        self.q("INSERT INTO admin_sessions VALUES (?,?,?,?,?,?,?,?,?)",
+        self.q("INSERT INTO admin_sessions (id_hash, kind, parent_hash, credential_id, csrf,"
+               " created_at, last_seen_at, expires_at, stepup_at) VALUES (?,?,?,?,?,?,?,?,?)",
                sha256(token), kind, sha256(parent_token) if parent_token else None,
                credential_id, csrf, t, t, t + max_age, t)
         return token, csrf
@@ -505,21 +556,40 @@ class Store:
     def admin_stepped_up(self, token: str) -> None:
         self.q("UPDATE admin_sessions SET stepup_at=? WHERE id_hash=?", now(), sha256(token))
 
+    def set_flash(self, token: str, value: dict) -> None:
+        self.q("UPDATE admin_sessions SET flash=? WHERE id_hash=?", json.dumps(value), sha256(token))
+
+    def pop_flash(self, token: str) -> dict | None:
+        with self.lock:
+            row = self.db.execute("SELECT flash FROM admin_sessions WHERE id_hash=?",
+                                  (sha256(token),)).fetchone()
+            if row is None or row["flash"] is None:
+                return None
+            self.db.execute("UPDATE admin_sessions SET flash=NULL WHERE id_hash=?", (sha256(token),))
+        return json.loads(row["flash"])
+
     def delete_admin_session(self, token: str) -> None:
         self.q("DELETE FROM admin_sessions WHERE id_hash=?", sha256(token))
 
     # ---- audit -----------------------------------------------------------
 
     def audit(self, actor: str, action: str, target: str | None = None, before=None, after=None,
-              ip: str | None = None, user_agent: str | None = None) -> None:
+              ip: str | None = None, user_agent: str | None = None, *,
+              account_id: int | None = None) -> None:
+        """Record an action. `account_id` is the person it concerns, for their activity list."""
         enc = lambda v: None if v is None else json.dumps(v, sort_keys=True, default=str)  # noqa: E731
-        self.q("INSERT INTO audit (at, actor, action, target, before, after, ip, user_agent)"
-               " VALUES (?,?,?,?,?,?,?,?)", now(), actor, action, target, enc(before), enc(after),
-               ip, (user_agent or "")[:300] or None)
+        if account_id is None and (m := re.search(r"\baccount (\d+)\b", target or "")):
+            account_id = int(m.group(1))
+        self.q("INSERT INTO audit (at, actor, action, target, before, after, ip, user_agent, account_id)"
+               " VALUES (?,?,?,?,?,?,?,?,?)", now(), actor, action, target, enc(before), enc(after),
+               ip, (user_agent or "")[:300] or None, account_id)
 
     def audit_log(self, *, since: int | None = None, actor: str = "", action: str = "",
-                  limit: int = 500) -> list[sqlite3.Row]:
+                  person: int | None = None, limit: int = 500) -> list[sqlite3.Row]:
         sql, args = "SELECT * FROM audit WHERE 1=1", []
+        if person is not None:
+            sql += " AND account_id = ?"
+            args.append(person)
         if since:
             sql += " AND at >= ?"
             args.append(since)

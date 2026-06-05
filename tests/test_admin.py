@@ -396,7 +396,8 @@ def test_account_lifecycle_through_admin(entered, store, boss):
                         data={"csrf": csrf, "back": "/"}).status_code == 303
     assert len(store.open_invites(acct["id"])) == 1
     assert entered.post(f"/accounts/{acct['id']}/access",
-                        data={"csrf": csrf, "back": "/", "days": "30"}).status_code == 303
+                        data={"csrf": csrf, "back": "/", "mode": "after_approval", "days": "30"}
+                        ).status_code == 303
     assert store.account(acct["id"])["access_days"] == 30
     assert entered.post(f"/accounts/{acct['id']}/revoke",
                         data={"csrf": csrf, "back": "/"}).status_code == 303

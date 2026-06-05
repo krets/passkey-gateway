@@ -81,7 +81,13 @@ def invite(admin: Page, name: str, scopes: str, is_admin: bool = False, **fields
     admin.get_by_text("New invite", exact=True).click()
     form = admin.locator("form[action='/accounts']")
     form.locator("input[name=name]").fill(name)
-    form.locator("input[name=scopes]").fill(scopes)
+    for scope in scopes.split():
+        chip = form.locator(f"input[name=scope][value='{scope}']")
+        if chip.count():
+            chip.check()
+        else:
+            form.locator("details.other summary").click()
+            form.locator("input[name=scopes_other]").fill(scope)
     for k, v in fields.items():
         field = form.locator(f"input[name={k}]")
         field.evaluate("el => el.removeAttribute('min')")  # allow sub-minute test periods
@@ -100,15 +106,12 @@ def enroll(page: Page, link: str, label: str) -> None:
     expect(page.locator("#ready")).to_be_visible()
 
 
-def person_detail(admin: Page, name: str):
-    """Open a person's row in the people table and return its detail row."""
+def person_page(admin: Page, name: str) -> None:
+    """Open a person's page from the people list (filtered to them)."""
     admin.goto(ADMIN)
-    row = admin.locator("tr.person").filter(
-        has=admin.locator("strong", has_text=re.compile(f"^{re.escape(name)}$")))
-    row.click()
-    detail = row.locator("xpath=following-sibling::tr[1]")
-    expect(detail).to_be_visible()
-    return detail
+    admin.locator("#filter").fill(name)
+    admin.locator("td.c-name > a", has_text=re.compile(f"^{re.escape(name)}$")).click()
+    expect(admin.get_by_role("heading", name=name, exact=True)).to_be_visible()
 
 
 def menu_item(admin: Page, name: str, item: str) -> None:
@@ -176,23 +179,22 @@ def test_full_lifecycle(browser, admin):
     expect(phone).to_have_url("https://grafana.pk.test/")
 
     # Scope change applies to the live session.
-    detail = person_detail(admin, name)
-    expect(detail).to_contain_text("Alice laptop")
-    menu_item(admin, name, "Edit scopes…")
+    person_page(admin, name)
+    expect(admin.locator("table.devices")).to_contain_text("Alice laptop")
+    menu_item(admin, name, "Edit…")
     dialog = admin.locator("dialog#edit")
-    expect(dialog.locator("input[name=scopes]")).to_have_value("grafana")   # starts from the current value
+    expect(dialog.get_by_role("checkbox", name="grafana")).to_be_checked()   # starts from the current value
     dialog.get_by_role("checkbox", name="n8n").check()
-    expect(dialog.locator("input[name=scopes]")).to_have_value("grafana n8n")
     dialog.get_by_role("button", name="Save").click()
-    # Back on the dashboard, the same person's row is reopened (#account-N).
-    expect(admin).to_have_url(re.compile(r"/#account-\d+$"))
-    expect(detail).to_be_visible()
-    expect(detail).to_contain_text("scopes grafana n8n")
+    # Back on the same person page, with a flash.
+    expect(admin).to_have_url(re.compile(r"/people/\d+(\?|$)"))
+    expect(admin.locator(".flash")).to_contain_text("Saved " + name + ": scopes grafana n8n.")
+    expect(admin.locator("dl.summary")).to_contain_text("grafana n8n")
     assert phone.goto("https://n8n.pk.test/").status == 200
 
     # Revocation is immediate: the session dies and login is refused.
-    phone_row = person_detail(admin, name).locator("tr", has_text="Alice phone")
-    phone_row.get_by_role("button", name="Revoke passkey").click()
+    admin.locator("tr", has_text="Alice phone").get_by_role("button", name="Revoke passkey").click()
+    expect(admin.locator(".flash")).to_contain_text("Revoked the passkey Alice phone")
     sign_in(phone, "https://grafana.pk.test/")
     expect(phone.locator("#err")).to_contain_text("no longer has access")
 
@@ -369,3 +371,29 @@ def test_cli_lint_flags_dev_stack():
     r = gatewayctl("lint")
     assert r.returncode == 1
     assert "leaky@docker" in r.stdout and "ungated" in r.stdout
+
+
+def test_people_list_sections_filter_and_cancel(browser, admin):
+    name = uniq("Jürgen-Lite")
+    invite(admin, name, "grafana *", link_hours=1)       # ticking all (*) drops the rest
+    admin.goto(ADMIN)
+    admin.locator("#filter").fill("jurgen-lite")           # diacritic-insensitive
+    row = admin.locator("tr.person:not([hidden])", has=admin.locator("td.c-name > a", has_text=name))
+    expect(row).to_have_count(1)
+    expect(row.locator("td.c-scopes")).to_have_text("all")
+    expect(row.locator("td.c-expires")).to_have_class(re.compile(r"\bsoon\b"))
+    expect(admin.locator("#sec-invited .count")).not_to_have_text("· 0")
+    expect(admin).to_have_url(re.compile(r"\?q=jurgen-lite$"))
+    admin.reload()
+    expect(admin.locator("#filter")).to_have_value("jurgen-lite")
+    expect(row).to_have_count(1)
+
+    row.locator("td.c-name > a").click()
+    expect(admin.get_by_role("heading", name=name)).to_be_visible()
+    admin.get_by_role("button", name="Cancel invite").click()
+    expect(admin.locator(".flash")).to_contain_text("Cancelled an invite link")
+    expect(admin.locator(".state")).to_have_text("inactive · invite cancelled")
+    admin.get_by_role("link", name="← People").click()
+    expect(admin).to_have_url(re.compile(r"\?q=jurgen-lite$"))
+    expect(row.locator(".reason")).to_have_text(" · invite cancelled")
+    expect(admin.locator("#sec-inactive")).not_to_have_class(re.compile("collapsed"))  # match: opened
