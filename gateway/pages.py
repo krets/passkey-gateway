@@ -40,7 +40,7 @@ def security_headers(style_origin: str = "", *, no_store: bool = True) -> dict[s
 
 
 def page(title: str, body: str, *, narrow: bool = False, scripts: tuple[str, ...] = (),
-         asset_base: str = "", meta: dict[str, str] | None = None) -> str:
+         asset_base: str = "", meta: dict[str, str] | None = None, header: str = "") -> str:
     js = "".join(f"<script src='{asset_base}/static/{s}' defer></script>" for s in scripts)
     metas = "".join(f"<meta name={k} content='{escape(v)}'>" for k, v in (meta or {}).items())
     return (f"<!doctype html><html lang=en><head><meta charset=utf-8>"
@@ -48,19 +48,28 @@ def page(title: str, body: str, *, narrow: bool = False, scripts: tuple[str, ...
             f"<meta name=referrer content=no-referrer>{metas}"
             f"<title>{escape(title)}</title>"
             f"<link rel=stylesheet href='{asset_base}/static/app.css'>{js}</head>"
-            f"<body><main class='{'narrow' if narrow else ''}'>{body}</main></body></html>")
+            f"<body>{header}<main class='{'narrow' if narrow else ''}'>{body}</main></body></html>")
+
+
+def topbar(site: str, admin_url: str | None, current: str = "") -> str:
+    """The bar across the top of the signed-in pages on the auth host."""
+    def link(href: str, label: str) -> str:
+        on = " class=on aria-current=page" if href == current else ""
+        return f"<a href='{escape(href)}'{on}>{label}</a>"
+    admin = link(admin_url, "Admin panel") if admin_url else ""
+    return f"""<header class=topbar><a class=brand href=/>{escape(site)}</a><span class=spacer></span>
+{link("/account", "Your passkeys")}{admin}
+<form method=post action=/logout><button class=linkish>Sign out</button></form></header>"""
 
 
 def login_page(site: str, signed_in_as: str | None, admin_url: str | None = None) -> str:
     if signed_in_as:
-        admin = f"<a class=btn href='{escape(admin_url)}'>Admin panel</a>" if admin_url else ""
         return page(site, f"""
 <div class=card>
-  <h1>{escape(site)}</h1>
-  <p>Signed in as <strong>{escape(signed_in_as)}</strong>.</p>
-  <div class='row mt'><a class='btn primary' href=/account>Your passkeys</a>{admin}
-    <form method=post action=/logout><button>Sign out</button></form></div>
-</div>""", narrow=True)
+  <h1>You're signed in</h1>
+  <p>Signed in as <strong>{escape(signed_in_as)}</strong>. Your services will let you straight
+  in from this browser.</p>
+</div>""", narrow=True, header=topbar(site, admin_url))
     return page(f"Sign in · {site}", f"""
 <div class=card>
   <h1>{escape(site)}</h1>
@@ -100,7 +109,7 @@ def _when(ts) -> str:
 
 
 def account_page(site: str, acct, ident, creds, invites, used: int, cap: int, blocked: str,
-                 ttl_minutes: int, require_approval: bool) -> str:
+                 ttl_minutes: int, require_approval: bool, admin_url: str | None = None) -> str:
     rows = []
     for c in creds:
         if c["status"] == "revoked":
@@ -124,7 +133,7 @@ def account_page(site: str, acct, ident, creds, invites, used: int, cap: int, bl
 Open it on the new device (or send it to yourself) and create the passkey there.{approval}</p>
 <button id=add class=primary>Add a passkey</button>""")
     return page(f"Your passkeys · {site}", f"""
-<div class=card>
+<div class='card mid'>
   <h1>Your passkeys</h1>
   <p class=muted>Signed in as <strong>{escape(acct['name'])}</strong> · {used} of {cap} passkey slots used</p>
   <p class=muted>Lost a device? Revoke its passkey here. The passkey you are signed in with
@@ -137,8 +146,8 @@ Open it on the new device (or send it to yourself) and create the passkey there.
     <button class=small id=copy type=button>Copy</button></div>
   </div>
   <div id=err class=err></div>
-  <p class=mt><a href="/">Back</a></p>
-</div>""", narrow=True, scripts=("webauthn.js", "account.js"))
+</div>""", scripts=("webauthn.js", "account.js"),
+                header=topbar(site, admin_url, "/account"))
 
 
 def message_page(title: str, text: str, link: str | None = None, asset_base: str = "") -> str:

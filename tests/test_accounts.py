@@ -247,12 +247,12 @@ def test_self_revoke_works_with_self_invites_off(env, store):
 def test_landing_page_links(cfg, store):
     m = Member(cfg, store)
     page = m.c.get("/").text
-    assert "href=/account" in page and "Admin panel" not in page and "id=go" not in page
+    assert "href='/account'" in page and "Admin panel" not in page and "id=go" not in page
     star = Member(cfg, store, name="Star", scopes="*")              # all services, not admin
     assert "Admin panel" not in star.c.get("/").text
     ops = Member(cfg, store, name="Ops", scopes="grafana", admin=True)
     page = ops.c.get("/").text
-    assert "href=/account" in page and f"href='{cfg.admin_origin}/'" in page
+    assert "href='/account'" in page and f"href='{cfg.admin_origin}/'" in page
     anon = TestClient(public.create_app(cfg, store), base_url=AUTH).get("/").text
     assert "id=go" in anon and "/account" not in anon
 

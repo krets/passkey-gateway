@@ -189,13 +189,15 @@ def create_app(cfg: Config, store: Store) -> Starlette:
 
     # ---- pages ---------------------------------------------------------
 
+    def admin_link(ident) -> str | None:
+        return cfg.admin_origin + "/" if ident and cfg.admin_host and ident.admin else None
+
     async def index(request: Request) -> Response:
         ident = current_identity(request)
         rd = request.query_params.get("rd", "")
         if ident and rd:
             return RedirectResponse(safe_redirect(rd), 302, headers=headers)
-        admin = cfg.admin_origin + "/" if ident and cfg.admin_host and ident.admin else None
-        return page(pages.login_page(site, ident.name if ident else None, admin))
+        return page(pages.login_page(site, ident.name if ident else None, admin_link(ident)))
 
     async def enroll(request: Request) -> Response:
         return page(pages.enroll_page(site))
@@ -347,7 +349,7 @@ def create_app(cfg: Config, store: Store) -> Starlette:
         return page(pages.account_page(
             site, acct, ident, store.credentials_for(ident.account_id),
             store.open_invites(ident.account_id), used, cap, blocked,
-            cfg.self_invite_ttl // 60, cfg.require_approval))
+            cfg.self_invite_ttl // 60, cfg.require_approval, admin_link(ident)))
 
     async def self_guard(request: Request):
         """(identity, session token, JSON body) or an error response."""
