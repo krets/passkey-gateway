@@ -1,0 +1,717 @@
+#!/usr/bin/env python3
+"""Interactive setup for a passkey-gateway deployment.
+
+    python3 configure.py            # ask, show a summary, write the files
+    python3 configure.py --dry-run  # ask and show what would be written
+
+It asks for the few things only you know (your domain, DNS provider, services)
+and derives everything else. It writes the gitignored site files next to it:
+
+    .env                          identity, ACME and admin settings (mode 600)
+    docker-compose.override.yml   your services, plus extra Traefik settings
+    traefik-services.yml          routes to services on other machines, if any
+    config.toml                   first-start seed: which hosts are public or scoped
+    .configure.json               your answers (no secrets), so a re-run edits them
+
+Existing files are backed up before they are overwritten. Standard library only:
+it runs with the system python3 on the server, no venv needed.
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime
+import getpass
+import ipaddress
+import json
+import os
+import re
+import secrets
+import shutil
+import socket
+import subprocess
+import sys
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent
+STATE_FILE = ".configure.json"
+STAGING_CA = "https://acme-staging-v02.api.letsencrypt.org/directory"
+HOST_RE = re.compile(r"^(?=.{1,253}$)[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$")
+LABEL_RE = re.compile(r"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$")
+SCOPE_RE = re.compile(r"^[a-z0-9][a-z0-9._-]*$")
+COOKIE_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+
+# lego DNS providers people commonly use, and the variables each one reads.
+# Anything else: choose "other" and name the variables yourself.
+DNS_PROVIDERS = {
+    "cloudflare": ["CF_DNS_API_TOKEN"],
+    "route53": ["AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_REGION"],
+    "digitalocean": ["DO_AUTH_TOKEN"],
+    "porkbun": ["PORKBUN_API_KEY", "PORKBUN_SECRET_API_KEY"],
+    "gandiv5": ["GANDIV5_PERSONAL_ACCESS_TOKEN"],
+    "ovh": ["OVH_ENDPOINT", "OVH_APPLICATION_KEY", "OVH_APPLICATION_SECRET", "OVH_CONSUMER_KEY"],
+}
+# The base docker-compose.yml already passes these to Traefik.
+BASE_TRAEFIK_ENV = {"CF_DNS_API_TOKEN"}
+# Credentials that are not secret enough to hide while typing.
+PLAIN_VARS = {"AWS_REGION", "OVH_ENDPOINT", "AWS_ACCESS_KEY_ID"}
+
+
+# ---- answers --------------------------------------------------------------------
+
+@dataclass
+class Service:
+    name: str                 # router / container name
+    host: str                 # full hostname
+    kind: str                 # "container": defined in the override; "url": another machine;
+                              # "labels": an existing container you add labels to yourself
+    access: str = "gated"     # "gated" (needs `scope`) or "public"
+    scope: str = ""
+    image: str = ""           # container
+    port: str = ""            # container: the port the app listens on (optional)
+    url: str = ""             # url: e.g. http://192.168.1.20:8123
+    insecure_tls: bool = False  # url is https with a self-signed certificate
+
+
+@dataclass
+class Answers:
+    domain: str = ""
+    site_name: str = ""
+    auth_label: str = "auth"
+    admin_label: str = "admin"
+    acme_email: str = ""
+    dns_provider: str = "cloudflare"
+    dns_vars: list = field(default_factory=list)
+    staging: bool = True
+    lan_admin: bool = True
+    lan_bind: str = ""
+    first_admin: str = ""
+    services: list = field(default_factory=list)
+    # advanced
+    require_approval: bool = False
+    self_invites: bool = True
+    self_invite_minutes: int = 15
+    default_max_passkeys: int = 2
+    cookie_suffix: str = ""
+    trusted_proxies: str = "172.16.0.0/12"
+    session_idle_days: int = 7
+    session_max_days: int = 30
+
+    @property
+    def auth_host(self) -> str:
+        return f"{self.auth_label}.{self.domain}"
+
+    @property
+    def admin_host(self) -> str:
+        return f"{self.admin_label}.{self.domain}"
+
+    @classmethod
+    def load(cls, data: dict) -> Answers:
+        known = {k: v for k, v in data.items() if k in cls.__dataclass_fields__}
+        a = cls(**known)
+        a.services = [Service(**s) for s in a.services]
+        return a
+
+    def dump(self) -> dict:
+        return asdict(self)
+
+
+# ---- prompting ------------------------------------------------------------------
+
+class Prompter:
+    """Terminal questions. Tests replace `ask_raw`/`secret_raw` with scripted answers."""
+
+    def __init__(self, out=sys.stdout):
+        self.out = out
+
+    def say(self, text: str = "") -> None:
+        print(text, file=self.out)
+
+    def ask_raw(self, prompt: str) -> str:
+        return input(prompt)
+
+    def secret_raw(self, prompt: str) -> str:
+        return getpass.getpass(prompt)
+
+    def ask(self, question: str, default: str = "", check=None, help: str = "") -> str:
+        if help:
+            self.say(f"  {help}")
+        while True:
+            shown = f" [{default}]" if default else ""
+            value = self.ask_raw(f"{question}{shown}: ").strip() or default
+            problem = check(value) if check else None
+            if problem:
+                self.say(f"  ! {problem}")
+                continue
+            return value
+
+    def yes(self, question: str, default: bool) -> bool:
+        while True:
+            value = self.ask_raw(f"{question} [{'Y/n' if default else 'y/N'}]: ").strip().lower()
+            if not value:
+                return default
+            if value in ("y", "yes", "n", "no"):
+                return value.startswith("y")
+            self.say("  ! Answer y or n.")
+
+    def number(self, question: str, default: int, low: int, high: int) -> int:
+        def check(v: str):
+            if not v.isdigit() or not low <= int(v) <= high:
+                return f"Enter a whole number from {low} to {high}."
+        return int(self.ask(question, str(default), check))
+
+    def choose(self, question: str, options: list[str], default: str) -> str:
+        self.say(f"{question}")
+        for i, o in enumerate(options, 1):
+            self.say(f"  {i}) {o}")
+        def check(v: str):
+            if v not in options and not (v.isdigit() and 1 <= int(v) <= len(options)):
+                return f"Pick 1-{len(options)} or type a name from the list."
+        shown = str(options.index(default) + 1) if default in options else default
+        v = self.ask("Choice", shown, check)
+        return options[int(v) - 1] if v.isdigit() else v
+
+    def secret(self, question: str, existing: str = "") -> str:
+        hint = " (Enter keeps the current value)" if existing else ""
+        while True:
+            value = self.secret_raw(f"{question}{hint}: ").strip()
+            if "'" in value:
+                self.say("  ! Values containing ' cannot be stored in .env; regenerate it without one.")
+            elif value or existing:
+                return value or existing
+            else:
+                self.say("  ! Required.")
+
+
+# ---- checks ---------------------------------------------------------------------
+
+def check_domain(v: str):
+    v = v.lower()
+    if not HOST_RE.match(v):
+        return "Enter a domain like home.example.com (no scheme, port or path)."
+
+
+def check_email(v: str):
+    if not re.match(r"^[^@\s]+@[^@\s]+\.[^@\s]+$", v):
+        return "Enter an email address."
+
+
+def check_label(v: str):
+    if not LABEL_RE.match(v):
+        return "One DNS label: lowercase letters, digits and dashes."
+
+
+def check_scope(v: str):
+    if v == "*" or not SCOPE_RE.match(v):
+        return "Lowercase letters, digits, '.', '_' or '-' (and not '*')."
+
+
+def check_ip(v: str):
+    try:
+        ipaddress.ip_address(v)
+    except ValueError:
+        return "Enter an IP address of this machine, e.g. 192.168.1.10 (or 127.0.0.1)."
+
+
+def check_url(v: str):
+    if not re.match(r"^https?://[^/\s]+(:\d+)?(/\S*)?$", v):
+        return "Enter a URL like http://192.168.1.20:8123"
+
+
+def check_cidrs(v: str):
+    for item in v.replace(",", " ").split():
+        try:
+            ipaddress.ip_network(item, strict=False)
+        except ValueError as e:
+            return str(e)
+
+
+def service_host(label_or_host: str, domain: str) -> str:
+    v = label_or_host.strip().lower()
+    return v if v.endswith("." + domain) else f"{v}.{domain}"
+
+
+def check_service_host(domain: str, taken: set[str]):
+    def check(v: str):
+        host = service_host(v, domain)
+        if not HOST_RE.match(host):
+            return "Enter a label (grafana) or a full host name."
+        if not host.endswith("." + domain):
+            return f"Must be inside {domain}."
+        if "." in host[: -len(domain) - 1]:
+            return (f"Use one label under {domain}: the wildcard certificate *.{domain} "
+                    "does not cover deeper names.")
+        if host in taken:
+            return f"{host} is already used."
+    return check
+
+
+def lan_ip() -> str:
+    """This machine's address on its default route (no packets are sent)."""
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect(("192.0.2.1", 9))
+            return s.getsockname()[0]
+    except OSError:
+        return "127.0.0.1"
+
+
+# ---- the questions ----------------------------------------------------------------
+
+def interview(p: Prompter, a: Answers, env: dict[str, str]) -> tuple[Answers, dict[str, str]]:
+    """Fill `a` (and secrets, returned separately and never saved to the state file)."""
+    secrets_out: dict[str, str] = {}
+
+    p.say("\n== Your domain ==")
+    p.say("The gateway lives under one domain of its own. Login is auth.<domain>, the admin")
+    p.say("panel admin.<domain>, and your services <name>.<domain>. Using a subdomain such as")
+    p.say("home.example.com keeps it apart from anything else under example.com.")
+    a.domain = p.ask("Domain", a.domain, check_domain).lower()
+    a.site_name = p.ask("Name shown in passkey prompts", a.site_name or a.domain)
+
+    p.say("\n== Certificates (Let's Encrypt, DNS challenge) ==")
+    p.say(f"Traefik requests one wildcard certificate for {a.domain} and *.{a.domain}.")
+    a.acme_email = p.ask("Email for Let's Encrypt notices", a.acme_email, check_email)
+    options = list(DNS_PROVIDERS) + ["other"]
+    current = a.dns_provider if a.dns_provider in DNS_PROVIDERS else ("other" if a.dns_provider else "cloudflare")
+    choice = p.choose("Who hosts the DNS for this domain?", options, current)
+    if choice == "other":
+        p.say("  Any lego provider works: see https://go-acme.github.io/lego/dns/ for its name")
+        p.say("  and the environment variables it reads.")
+        a.dns_provider = p.ask("lego provider name", a.dns_provider if current == "other" else "",
+                               lambda v: None if re.match(r"^[a-z0-9]+$", v) else "Lowercase name.")
+        a.dns_vars = p.ask("Its variables, space-separated", " ".join(a.dns_vars),
+                           lambda v: None if v and all(re.match(r"^[A-Z][A-Z0-9_]*$", x) for x in v.split())
+                           else "Uppercase variable names.").split()
+    else:
+        a.dns_provider, a.dns_vars = choice, DNS_PROVIDERS[choice]
+    if a.dns_provider == "cloudflare":
+        p.say("  Create an API token with Zone:DNS:Edit for the zone.")
+    for var in a.dns_vars:
+        if var in PLAIN_VARS:
+            secrets_out[var] = p.ask(var, env.get(var, ""), lambda v: None if v else "Required.")
+        else:
+            secrets_out[var] = p.secret(var, env.get(var, ""))
+    was_staging = a.staging
+    a.staging = p.yes("Use Let's Encrypt staging first (recommended until a certificate is issued)?",
+                      a.staging)
+    if was_staging and not a.staging and env.get("TRAEFIK_ACME_CA_SERVER"):
+        p.say("  Switching to production: delete the staging certificate store once, with")
+        p.say("  docker compose down && docker volume rm edge_letsencrypt")
+
+    p.say("\n== Break-glass admin on your LAN ==")
+    p.say("A password-protected admin page on port 8081, for when no admin passkey works.")
+    a.lan_admin = p.yes("Enable it?", a.lan_admin)
+    if a.lan_admin:
+        a.lan_bind = p.ask("Publish it on which address of this machine", a.lan_bind or lan_ip(), check_ip,
+                           help="Docker-published ports bypass the host firewall, so pick a LAN "
+                                "address (or 127.0.0.1 for SSH tunnelling only).")
+        existing = env.get("ADMIN_PASSWORD", "")
+        if existing and p.yes("Keep the current LAN admin password?", True):
+            secrets_out["ADMIN_PASSWORD"] = existing
+        elif p.yes("Generate a strong password?", True):
+            secrets_out["ADMIN_PASSWORD"] = secrets.token_urlsafe(18)
+            secrets_out["_show_password"] = "1"
+        else:
+            secrets_out["ADMIN_PASSWORD"] = p.secret("LAN admin password")
+
+    p.say("\n== Services ==")
+    a.services = services_interview(p, a)
+
+    p.say("\n== You ==")
+    a.first_admin = p.ask("Your name, for the first admin invite", a.first_admin or "admin",
+                          lambda v: None if v.strip() else "Required.")
+
+    if p.yes("\nChange advanced settings (approval, passkey limits, sessions, proxies)?", False):
+        advanced(p, a)
+    return a, secrets_out
+
+
+def services_interview(p: Prompter, a: Answers) -> list[Service]:
+    kept: list[Service] = []
+    for s in a.services:
+        if not s.host.endswith("." + a.domain):
+            p.say(f"  Dropping {s.name} ({s.host}): it is outside {a.domain}.")
+            continue
+        where = s.image if s.kind == "container" else s.url if s.kind == "url" else "existing container"
+        if p.yes(f"Keep {s.name}: {s.host} → {where} ({describe_access(s)})?", True):
+            kept.append(s)
+    p.say("Each service gets a host under your domain and is either gated (a person needs its")
+    p.say("scope) or public (no login, e.g. a blog). Anything you leave out stays reachable")
+    p.say("only by admins until you give it a scope in the admin panel.")
+    kinds = {"container": "a new container in this stack (image name)",
+             "url": "something on another machine or port (a URL)",
+             "labels": "a container in another compose project (you add labels)"}
+    while p.yes("Add a service?", not kept):
+        taken = {s.host for s in kept} | {a.auth_host, a.admin_host}
+        names = {s.name for s in kept} | {"traefik", "gateway"}
+        name = p.ask("Short name", "", lambda v: "Lowercase letters, digits, dashes." if not LABEL_RE.match(v)
+                     else f"{v} is taken." if v in names else None)
+        host = service_host(p.ask("Host (a label, or the full name)", name, check_service_host(a.domain, taken)),
+                            a.domain)
+        label = {v: k for k, v in kinds.items()}[p.choose("Where does it run?", list(kinds.values()),
+                                                          kinds["container"])]
+        s = Service(name=name, host=host, kind=label)
+        if label == "container":
+            s.image = p.ask("Docker image", "", lambda v: None if v and " " not in v else "e.g. grafana/grafana")
+            s.port = p.ask("Port the app listens on inside the container (Enter: let Traefik guess)", "",
+                           lambda v: None if not v or v.isdigit() else "A port number.")
+        elif label == "url":
+            s.url = p.ask("URL Traefik should forward to", "", check_url).rstrip("/")
+            if s.url.startswith("https://"):
+                s.insecure_tls = p.yes("Does it use a self-signed certificate (Proxmox, UniFi, a NAS)?", True)
+        public = p.yes("Public, without login?", False)
+        s.access = "public" if public else "gated"
+        if not public:
+            s.scope = p.ask("Scope (people you give this scope can reach it)", name, check_scope)
+        kept.append(s)
+    return kept
+
+
+def describe_access(s: Service) -> str:
+    return "public" if s.access == "public" else f"scope {s.scope}"
+
+
+def advanced(p: Prompter, a: Answers) -> None:
+    a.auth_label = p.ask("Login host label", a.auth_label, check_label)
+    a.admin_label = p.ask("Admin host label", a.admin_label,
+                          lambda v: check_label(v) or ("Must differ from the login label." if v == a.auth_label
+                                                       else None))
+    a.require_approval = p.yes("Hold new passkeys until an admin approves them by pairing code?",
+                               a.require_approval)
+    a.default_max_passkeys = p.number("Default passkey limit for new people", a.default_max_passkeys, 1, 50)
+    a.self_invites = p.yes("Let signed-in people add their own passkeys (up to their limit)?", a.self_invites)
+    if a.self_invites:
+        a.self_invite_minutes = p.number("Minutes a self-service invite link works", a.self_invite_minutes,
+                                         1, 1440)
+    a.session_idle_days = p.number("Sign people out after how many idle days", a.session_idle_days, 1, 365)
+    a.session_max_days = p.number("...and after how many days at most", max(a.session_max_days,
+                                                                              a.session_idle_days),
+                                  a.session_idle_days, 365)
+    a.trusted_proxies = p.ask("Proxy networks whose X-Forwarded-For is trusted", a.trusted_proxies, check_cidrs,
+                              help="Docker's networks by default. Add your CDN or tunnel ranges if one "
+                                   "sits in front of Traefik (see README: Client IPs).")
+    a.cookie_suffix = p.ask("Cookie name suffix (only for several gateways under one parent domain)",
+                            a.cookie_suffix, lambda v: None if not v or COOKIE_RE.match(v) else
+                            "Letters, digits, '_' or '-'.")
+
+
+# ---- rendering --------------------------------------------------------------------
+
+def env_value(v: str) -> str:
+    """A value for compose's .env parser: bare when safe, else single-quoted (literal)."""
+    if re.match(r"^[A-Za-z0-9_./:@,*+=-]*$", v):
+        return v
+    if "'" in v:
+        raise ValueError("values containing a single quote are not supported in .env")
+    return f"'{v}'"
+
+
+def render_env(a: Answers, sec: dict[str, str]) -> str:
+    suffix = f"_{a.cookie_suffix}" if a.cookie_suffix else ""
+    groups = [
+        ("Gateway identity", [
+            ("GATEWAY_RP_ID", a.domain), ("GATEWAY_RP_NAME", a.site_name),
+            ("GATEWAY_AUTH_HOST", a.auth_host), ("GATEWAY_ADMIN_HOST", a.admin_host),
+            ("GATEWAY_COOKIE_DOMAIN", a.domain),
+            ("GATEWAY_COOKIE_NAME", f"pkg_session{suffix}"),
+            ("GATEWAY_ADMIN_COOKIE_NAME", f"pkg_admin{suffix}"),
+            ("GATEWAY_FORWARDAUTH_MIDDLEWARE", "passkey-auth@docker")]),
+        ("People and passkeys", [
+            ("GATEWAY_DEFAULT_MAX_PASSKEYS", str(a.default_max_passkeys)),
+            ("GATEWAY_SELF_INVITES", str(a.self_invites).lower()),
+            ("GATEWAY_SELF_INVITE_MINUTES", str(a.self_invite_minutes)),
+            ("GATEWAY_REQUIRE_APPROVAL", str(a.require_approval).lower()),
+            ("GATEWAY_SESSION_IDLE_DAYS", str(a.session_idle_days)),
+            ("GATEWAY_SESSION_MAX_DAYS", str(a.session_max_days)),
+            ("TRUSTED_PROXIES", ",".join(a.trusted_proxies.replace(",", " ").split()))]),
+        ("Break-glass LAN admin (port 8081)", [
+            ("ADMIN_LAN_ENABLED", str(a.lan_admin).lower())]
+            + ([("ADMIN_LAN_BIND", a.lan_bind), ("ADMIN_PASSWORD", sec.get("ADMIN_PASSWORD", ""))]
+               if a.lan_admin else [])),
+        ("Traefik / ACME", [
+            ("TRAEFIK_ACME_EMAIL", a.acme_email), ("TRAEFIK_CERT_DOMAIN", a.domain),
+            ("TRAEFIK_DNS_PROVIDER", a.dns_provider)]
+            + [(v, sec.get(v, "")) for v in a.dns_vars]
+            + ([("TRAEFIK_ACME_CA_SERVER", STAGING_CA)] if a.staging else [])),
+    ]
+    lines = ["# Written by configure.py; re-run it to change these. Keep this file private.", ""]
+    for title, items in groups:
+        lines.append(f"# --- {title} " + "-" * max(3, 72 - len(title)))
+        lines += [f"{k}={env_value(v)}" for k, v in items]
+        lines.append("")
+    if not a.staging:
+        lines.append("# Production Let's Encrypt (TRAEFIK_ACME_CA_SERVER unset).")
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def q(v) -> str:
+    """A YAML scalar: JSON strings are valid YAML. "$" doubled for compose interpolation."""
+    return json.dumps(str(v)).replace("$", "$$")
+
+
+def render_override(a: Answers) -> str:
+    lines = ["# Written by configure.py; re-run it to change this file (manual edits are lost).",
+             "# Compose merges it with docker-compose.yml automatically.", "services:"]
+    extra_env = [v for v in a.dns_vars if v not in BASE_TRAEFIK_ENV]
+    remote = [s for s in a.services if s.kind == "url"]
+    if extra_env or remote:
+        lines.append("  traefik:")
+        if extra_env:
+            lines.append("    environment:  # DNS challenge credentials, from .env")
+            lines += [f"      {v}: ${{{v}}}" for v in extra_env]
+        if remote:
+            lines += ["    volumes:  # routes to services on other machines",
+                      "      - ./traefik-services.yml:/etc/traefik/dynamic/services.yml:ro"]
+    lines += ["  gateway:", "    volumes:  # first-start seed: public hosts and scopes",
+              "      - ./config.toml:/config/config.toml:ro"]
+    for s in (s for s in a.services if s.kind == "container"):
+        labels = ["traefik.enable=true", f"traefik.http.routers.{s.name}.rule=Host(`{s.host}`)",
+                  f"traefik.http.routers.{s.name}.entrypoints=websecure"]
+        if s.port:
+            labels.append(f"traefik.http.services.{s.name}.loadbalancer.server.port={s.port}")
+        lines += ["", f"  {s.name}:  # {describe_access(s)}", f"    image: {q(s.image)}",
+                  "    restart: unless-stopped", "    networks: [edge]", "    labels:"]
+        lines += [f"      - {q(l)}" for l in labels]
+    return "\n".join(lines) + "\n"
+
+
+def render_traefik_services(a: Answers) -> str | None:
+    remote = [s for s in a.services if s.kind == "url"]
+    if not remote:
+        return None
+    lines = ["# Written by configure.py. Routes to services outside this compose project;",
+             "# they pass through the gateway like every router on websecure.", "http:", "  routers:"]
+    for s in remote:
+        lines += [f"    {s.name}:  # {describe_access(s)}", f"      rule: {json.dumps(f'Host(`{s.host}`)')}",
+                  "      entryPoints: [websecure]", f"      service: {s.name}"]
+    lines.append("  services:")
+    for s in remote:
+        lines += [f"    {s.name}:", "      loadBalancer:", "        servers:",
+                  f"          - url: {json.dumps(s.url)}"]
+        if s.insecure_tls:
+            lines.append("        serversTransport: selfsigned")
+    if any(s.insecure_tls for s in remote):
+        lines += ["  serversTransports:", "    selfsigned:", "      insecureSkipVerify: true"]
+    return "\n".join(lines) + "\n"
+
+
+def render_seed(a: Answers) -> str:
+    public = [s.host for s in a.services if s.access == "public"]
+    gated = [(s.host, s.scope) for s in a.services if s.access == "gated"]
+    lines = ["# Written by configure.py. Applied ONCE, on the gateway's first start with an empty",
+             "# database; after that, change scopes in the admin panel or with gatewayctl.", "",
+             "[public]", f"hosts = [{', '.join(json.dumps(h) for h in public)}]", "", "[hosts]"]
+    lines += [f"{json.dumps(h)} = {json.dumps(sc)}" for h, sc in gated]
+    return "\n".join(lines) + "\n"
+
+
+def label_snippet(s: Service) -> str:
+    return "\n".join([f"    # {s.name}: add to that service, and attach it to the external `edge` network",
+                      "    labels:", "      - traefik.enable=true",
+                      f"      - traefik.http.routers.{s.name}.rule=Host(`{s.host}`)",
+                      f"      - traefik.http.routers.{s.name}.entrypoints=websecure",
+                      "    networks: [edge]", "", "# and at the top level of that compose file:",
+                      "networks:", "  edge:", "    external: true"])
+
+
+def files_for(a: Answers, sec: dict[str, str]) -> dict[str, str | None]:
+    """Every file the wizard manages; None means "should not exist"."""
+    return {".env": render_env(a, sec), "docker-compose.override.yml": render_override(a),
+            "traefik-services.yml": render_traefik_services(a), "config.toml": render_seed(a)}
+
+
+def validate(a: Answers, sec: dict[str, str]) -> list[str]:
+    """The gateway's own startup checks, when its code is importable (Python 3.11+)."""
+    env = {}
+    for line in render_env(a, sec).splitlines():
+        if "=" in line and not line.startswith("#"):
+            k, v = line.split("=", 1)
+            env[k] = v[1:-1] if v.startswith("'") else v
+    try:
+        sys.path.insert(0, str(ROOT))
+        from gateway.config import from_env
+    except ImportError:
+        return []
+    finally:
+        sys.path.pop(0)
+    return from_env(env).problems()
+
+
+# ---- files and the environment ----------------------------------------------------------
+
+def read_env(path: Path) -> dict[str, str]:
+    out: dict[str, str] = {}
+    if not path.exists():
+        return out
+    for line in path.read_text().splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        v = v.strip()
+        if v[:1] in ("'", '"') and v[-1:] == v[:1]:
+            v = v[1:-1]
+        else:
+            v = re.split(r"\s+#", v, maxsplit=1)[0].strip()
+        out[k.strip()] = v
+    return out
+
+
+def answers_from_env(env: dict[str, str]) -> Answers:
+    """Best-effort defaults from an existing .env written by hand from .env.example."""
+    a = Answers()
+    dom = env.get("GATEWAY_COOKIE_DOMAIN") or env.get("GATEWAY_RP_ID") or ""
+    if dom and "example.com" not in dom:
+        a.domain, a.site_name = dom, env.get("GATEWAY_RP_NAME", dom)
+    email = env.get("TRAEFIK_ACME_EMAIL", "")
+    if email and not email.endswith("@example.com"):
+        a.acme_email = email
+    if env.get("TRAEFIK_DNS_PROVIDER"):
+        a.dns_provider = env["TRAEFIK_DNS_PROVIDER"]
+        a.dns_vars = DNS_PROVIDERS.get(a.dns_provider, [])
+    if env:  # a hand-written .env without a staging CA is already on production
+        a.staging = "staging" in env.get("TRAEFIK_ACME_CA_SERVER", "")
+    if env.get("ADMIN_LAN_BIND") and not check_ip(env["ADMIN_LAN_BIND"]):
+        a.lan_bind = env["ADMIN_LAN_BIND"]
+    return a
+
+
+def write_files(files: dict[str, str | None], root: Path, out) -> list[str]:
+    stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+    done = []
+    for name, content in files.items():
+        path = root / name
+        old = path.read_text() if path.exists() else None
+        if content == old:
+            continue
+        if old is not None:
+            backup = root / f"{name}.bak-{stamp}"
+            shutil.copy2(path, backup)
+            if name == ".env":
+                os.chmod(backup, 0o600)
+        if content is None:
+            if old is not None:
+                path.unlink()
+                done.append(f"removed {name} (backup {name}.bak-{stamp})")
+            continue
+        path.write_text(content)
+        if name == ".env":
+            os.chmod(path, 0o600)
+        done.append(f"wrote {name}" + (f" (backup {name}.bak-{stamp})" if old is not None else ""))
+    for line in done:
+        print(f"  {line}", file=out)
+    return done
+
+
+def docker(*args: str) -> subprocess.CompletedProcess | None:
+    if not shutil.which("docker"):
+        return None
+    try:
+        return subprocess.run(["docker", *args], cwd=ROOT, capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+
+
+def dns_report(a: Answers) -> list[str]:
+    socket.setdefaulttimeout(3)
+    hosts = [a.auth_host, a.admin_host] + [s.host for s in a.services]
+    missing = []
+    for h in hosts:
+        try:
+            socket.getaddrinfo(h, 443)
+        except OSError:
+            missing.append(h)
+    return missing
+
+
+# ---- main -------------------------------------------------------------------------
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap.add_argument("--dry-run", action="store_true", help="show the files instead of writing them")
+    args = ap.parse_args(argv)
+    p = Prompter()
+    if sys.version_info < (3, 8):
+        p.say("configure.py needs Python 3.8 or newer.")
+        return 1
+
+    env = read_env(ROOT / ".env")
+    state = ROOT / STATE_FILE
+    a = Answers.load(json.loads(state.read_text())) if state.exists() else answers_from_env(env)
+    p.say("passkey-gateway setup. Press Enter to accept the value in [brackets]; Ctrl-C quits")
+    p.say("without writing anything." + (" Your previous answers are the defaults." if state.exists() else ""))
+    try:
+        a, sec = interview(p, a, env)
+    except (KeyboardInterrupt, EOFError):
+        p.say("\nNothing written.")
+        return 1
+
+    problems = validate(a, sec)
+    files = files_for(a, sec)
+    p.say("\n== Summary ==")
+    p.say(f"  login        https://{a.auth_host}")
+    p.say(f"  admin        https://{a.admin_host}" + (f"  (and http://{a.lan_bind}:8081 on your LAN)"
+                                                    if a.lan_admin else ""))
+    p.say(f"  certificate  {a.domain} + *.{a.domain} via {a.dns_provider}"
+          f" ({'staging' if a.staging else 'production'})")
+    for s in a.services:
+        where = s.image if s.kind == "container" else s.url if s.kind == "url" else "labels on an existing container"
+        p.say(f"  service      https://{s.host} → {where} ({describe_access(s)})")
+    if problems:
+        p.say("\nThe gateway would refuse to start with these settings:")
+        for x in problems:
+            p.say(f"  ! {x}")
+        return 1
+
+    if args.dry_run:
+        for name, content in files.items():
+            if content is not None:
+                shown = re.sub(r"^((?:ADMIN_PASSWORD|[A-Z_]*(?:TOKEN|KEY|SECRET)[A-Z_]*)=).+$", r"\1<hidden>",
+                               content, flags=re.M)
+                p.say(f"\n--- {name} ---\n{shown}")
+        return 0
+    try:
+        if not p.yes("\nWrite these files?", True):
+            p.say("Nothing written.")
+            return 1
+    except (KeyboardInterrupt, EOFError):
+        p.say("\nNothing written.")
+        return 1
+    write_files(files, ROOT, p.out)
+    state.write_text(json.dumps(a.dump(), indent=2) + "\n")
+
+    if sec.get("_show_password"):
+        p.say(f"\nLAN admin password (also in .env): {sec['ADMIN_PASSWORD']}")
+    checked = docker("compose", "config", "--quiet")
+    if checked is not None and checked.returncode != 0:
+        p.say(f"\n! docker compose rejects the result:\n{checked.stderr.strip()}")
+    missing = dns_report(a)
+    if missing:
+        p.say("\nThese names do not resolve yet; point them (or a *." + a.domain + " record) at this machine:")
+        p.say("  " + " ".join(missing))
+    vol = docker("volume", "inspect", "edge_gateway-data")
+    if vol is not None and vol.returncode == 0 and a.services:
+        p.say("\nThe gateway already has a database, so config.toml will not be applied again.")
+        p.say("Apply new scopes and public hosts with:")
+        for s in a.services:
+            p.say(f"  docker compose exec gateway gatewayctl "
+                  + (f"public add {s.host}" if s.access == "public" else f"scopes add {s.scope} {s.host}"))
+    for s in (s for s in a.services if s.kind == "labels"):
+        p.say(f"\n{s.name} runs in another compose project. Add this there:\n{label_snippet(s)}")
+
+    p.say("\n== Next ==")
+    p.say("  docker compose up -d --build")
+    p.say("  docker compose logs -f traefik      # wait for the certificate")
+    p.say(f"  docker compose exec gateway gatewayctl issue-invite --scope '*' --label {json.dumps(a.first_admin)} --admin")
+    p.say("Open the printed link on your phone or laptop, create the passkey, then sign in at")
+    p.say(f"https://{a.admin_host}/. Add a second admin passkey (another device) soon after.")
+    if a.staging:
+        p.say("\nStaging certificates are not trusted by browsers. Once Traefik obtains one, re-run")
+        p.say("this and answer No to staging, then: docker compose down && docker volume rm edge_letsencrypt")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -7,3 +7,6 @@ docker-compose.override.yml
 /config.toml
 acme.json
 deploy/dev/certs/
+traefik-services.yml
+.configure.json
+*.bak-*

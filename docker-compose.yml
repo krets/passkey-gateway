@@ -16,7 +16,9 @@ services:
       - --providers.docker=true
       - --providers.docker.exposedbydefault=false
       - --providers.docker.network=edge
-      - --providers.file.filename=/etc/traefik/dynamic.yml
+      # A directory: the TLS defaults below, plus routes to services on other
+      # machines that docker-compose.override.yml may mount (configure.py does).
+      - --providers.file.directory=/etc/traefik/dynamic
       - --entrypoints.web.address=:80
       - --entrypoints.web.http.redirections.entrypoint.to=websecure
       - --entrypoints.web.http.redirections.entrypoint.scheme=https
@@ -48,7 +50,7 @@ services:
       - "443:443"
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock:ro
-      - ./deploy/traefik/dynamic.yml:/etc/traefik/dynamic.yml:ro
+      - ./deploy/traefik/dynamic.yml:/etc/traefik/dynamic/00-tls.yml:ro
       - letsencrypt:/letsencrypt
     networks: [edge]
 

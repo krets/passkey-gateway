@@ -38,12 +38,21 @@ by pairing code is optional. Design and rationale: [spec.md](spec.md).
 ## Deploy
 
 ```sh
-cp .env.example .env                                               # identity, ACME, admin
-cp docker-compose.override.example.yml docker-compose.override.yml # your services
-cp config.example.toml config.toml                                 # optional first-start seed
+python3 configure.py              # asks a few questions, writes the site files
 docker compose up -d --build
 docker compose exec gateway gatewayctl issue-invite --scope '*' --label me --admin
 ```
+
+`configure.py` (standard library only, Python 3.8+) asks for your domain, DNS provider,
+email and services, derives the rest, checks the result with the gateway's own startup
+validation, and writes `.env` (mode 600), `docker-compose.override.yml`, `config.toml`
+(the first-start seed) and, for services on other machines, `traefik-services.yml`. Re-run
+it to change anything: your previous answers (never the secrets, which stay in `.env`)
+are the defaults, and replaced files are backed up. `--dry-run` shows the files instead.
+
+To configure by hand instead, copy `.env.example` to `.env`,
+`docker-compose.override.example.yml` to `docker-compose.override.yml` and, optionally,
+`config.example.toml` to `config.toml`, and edit them.
 
 Open the printed link on your device, create the passkey, then sign in at
 `https://$GATEWAY_ADMIN_HOST/`. Everything site-specific lives in `.env` and
