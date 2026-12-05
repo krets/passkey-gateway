@@ -31,11 +31,15 @@ import shutil
 import socket
 import subprocess
 import sys
+import urllib.error
+import urllib.parse
+import urllib.request
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 STATE_FILE = ".configure.json"
+CF_API = "https://api.cloudflare.com/client/v4"
 STAGING_CA = "https://acme-staging-v02.api.letsencrypt.org/directory"
 HOST_RE = re.compile(r"^(?=.{1,253}$)[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$")
 LABEL_RE = re.compile(r"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$")
@@ -173,15 +177,25 @@ class Prompter:
         return options[int(v) - 1] if v.isdigit() else v
 
     def secret(self, question: str, existing: str = "") -> str:
-        hint = " (Enter keeps the current value)" if existing else ""
+        """Hidden input, then a masked echo so a paste that did not land is obvious."""
+        hint = " (Enter keeps the current value)" if existing else " (input is hidden; paste and press Enter)"
         while True:
             value = self.secret_raw(f"{question}{hint}: ").strip()
             if "'" in value:
                 self.say("  ! Values containing ' cannot be stored in .env; regenerate it without one.")
-            elif value or existing:
-                return value or existing
+            elif value:
+                self.say(f"  Received {masked(value)}.")
+                return value
+            elif existing:
+                self.say(f"  Keeping the current value, {masked(existing)}.")
+                return existing
             else:
-                self.say("  ! Required.")
+                self.say("  ! Nothing received. If you pasted, try right-click or Ctrl-Shift-V.")
+
+
+def masked(v: str) -> str:
+    """Length, plus the ends of long values: enough to recognise, not to reuse."""
+    return f"{len(v)} characters" + (f" ({v[:4]}...{v[-4:]})" if len(v) >= 20 else "")
 
 
 # ---- checks ---------------------------------------------------------------------
@@ -257,6 +271,56 @@ def lan_ip() -> str:
         return "127.0.0.1"
 
 
+def cloudflare_get(token: str, path: str) -> dict:
+    req = urllib.request.Request(CF_API + path, headers={"Authorization": f"Bearer {token}",
+                                                         "User-Agent": "passkey-gateway-configure"})
+    try:
+        with urllib.request.urlopen(req, timeout=10) as r:
+            return json.load(r)
+    except urllib.error.HTTPError as e:   # Cloudflare explains refusals in a JSON body
+        try:
+            return json.load(e)
+        except ValueError:
+            return {"success": False, "errors": [{"code": e.code, "message": e.reason}]}
+
+
+def cloudflare_errors(data: dict) -> str:
+    """Cloudflare's own words, most specific first (6003 'Invalid request headers' hides
+    6111 'Invalid format for Authorization header' in its error_chain)."""
+    errs = data.get("errors") or [{"message": "unknown error"}]
+    return "; ".join(f"{c.get('message', '?')} (code {c.get('code', '?')})"
+                     for e in errs for c in (e.get("error_chain") or [e]))
+
+
+# Errors that mean "this string is not a usable API token".
+CF_BAD_TOKEN = {1000, 6003, 6111, 9106, 9109, 10000}
+
+
+def cloudflare_check(token: str, domain: str) -> tuple[bool | None, str]:
+    """Does what lego does for the DNS challenge: find the zone holding `domain`, then
+    touch its DNS records. True: usable; False: Cloudflare refused; None: no answer."""
+    labels = domain.split(".")
+    try:
+        for i in range(len(labels) - 1):
+            zone = ".".join(labels[i:])
+            data = cloudflare_get(token, "/zones?" + urllib.parse.urlencode({"name": zone}))
+            if not data.get("success"):
+                codes = {c.get("code") for e in data.get("errors") or [] for c in [e, *(e.get("error_chain") or [])]}
+                hint = (" Check that you copied the whole token, the long secret shown once after "
+                        "Create Token (not its ID, and not the Global API Key)." if codes & CF_BAD_TOKEN else "")
+                return False, f"Cloudflare rejected the token: {cloudflare_errors(data)}.{hint}"
+            if data.get("result"):
+                rec = cloudflare_get(token, f"/zones/{data['result'][0]['id']}/dns_records?per_page=1")
+                if not rec.get("success"):
+                    return False, (f"the token sees zone {zone} but not its DNS records: "
+                                   f"{cloudflare_errors(rec)}. Give it Zone / DNS / Edit.")
+                return True, f"it can manage DNS records in zone {zone}"
+    except (OSError, ValueError) as e:
+        return None, f"could not reach Cloudflare to check the token ({e})"
+    return False, (f"the token is valid but sees no zone holding {domain}. Check that it has "
+                   "Zone / Zone / Read and that Zone Resources include your zone.")
+
+
 # ---- the questions ----------------------------------------------------------------
 
 def interview(p: Prompter, a: Answers, env: dict[str, str]) -> tuple[Answers, dict[str, str]]:
@@ -286,10 +350,10 @@ def interview(p: Prompter, a: Answers, env: dict[str, str]) -> tuple[Answers, di
                            else "Uppercase variable names.").split()
     else:
         a.dns_provider, a.dns_vars = choice, DNS_PROVIDERS[choice]
-    if a.dns_provider == "cloudflare":
-        p.say("  Create an API token with Zone:DNS:Edit for the zone.")
     for var in a.dns_vars:
-        if var in PLAIN_VARS:
+        if a.dns_provider == "cloudflare" and var == "CF_DNS_API_TOKEN":
+            secrets_out[var] = cloudflare_token(p, a.domain, env.get(var, ""))
+        elif var in PLAIN_VARS:
             secrets_out[var] = p.ask(var, env.get(var, ""), lambda v: None if v else "Required.")
         else:
             secrets_out[var] = p.secret(var, env.get(var, ""))
@@ -328,6 +392,30 @@ def interview(p: Prompter, a: Answers, env: dict[str, str]) -> tuple[Answers, di
     return a, secrets_out
 
 
+def cloudflare_token(p: Prompter, domain: str, existing: str) -> str:
+    if not existing:
+        zone = ".".join(domain.split(".")[-2:])
+        p.say("  Traefik needs a Cloudflare API token to prove you control the domain (it adds a")
+        p.say("  temporary DNS record). To create one:")
+        p.say("    1. Open https://dash.cloudflare.com/profile/api-tokens and click Create Token.")
+        p.say('    2. Next to "Edit zone DNS", click Use template.')
+        p.say("    3. Permissions: keep Zone / DNS / Edit; click + Add more and add Zone / Zone / Read.")
+        p.say(f"    4. Zone Resources: Include / Specific zone / {zone} (the zone that holds {domain}).")
+        p.say("    5. Continue to summary, Create Token, and copy the token. Cloudflare shows it only once.")
+        p.say("  Use an API token, not the Global API Key.")
+    while True:
+        token = p.secret("Cloudflare API token (CF_DNS_API_TOKEN)", existing)
+        p.say("  Checking it with Cloudflare...")
+        ok, message = cloudflare_check(token, domain)
+        if ok:
+            p.say(f"  OK: {message}.")
+            return token
+        p.say(f"  ! {message}")
+        if not p.yes("Enter the token again?", ok is False):
+            return token
+        existing = ""
+
+
 def services_interview(p: Prompter, a: Answers) -> list[Service]:
     kept: list[Service] = []
     for s in a.services:
@@ -337,20 +425,31 @@ def services_interview(p: Prompter, a: Answers) -> list[Service]:
         where = s.image if s.kind == "container" else s.url if s.kind == "url" else "existing container"
         if p.yes(f"Keep {s.name}: {s.host} → {where} ({describe_access(s)})?", True):
             kept.append(s)
-    p.say("Each service gets a host under your domain and is either gated (a person needs its")
-    p.say("scope) or public (no login, e.g. a blog). Anything you leave out stays reachable")
-    p.say("only by admins until you give it a scope in the admin panel.")
-    kinds = {"container": "a new container in this stack (image name)",
-             "url": "something on another machine or port (a URL)",
-             "labels": "a container in another compose project (you add labels)"}
-    while p.yes("Add a service?", not kept):
+    if not kept:
+        p.say(f"Services are the apps you want behind the login, each at its own <name>.{a.domain}.")
+        p.say("Every one of them is locked by default: only admins get in. To let others in, you")
+        p.say("give a service a scope, a name for an access group such as \"family\" or \"media\".")
+        p.say("Several services can share a scope, and you give people scopes when you invite them.")
+        p.say("A service can also be public: anyone gets in without signing in (e.g. a blog).")
+        p.say("")
+        p.say("You can skip this now. Re-run configure.py later to add services, or route them")
+        p.say("yourself and set their access in the admin panel.")
+    kinds = {"container": "Start it here: a Docker image this stack runs (e.g. grafana/grafana)",
+             "url": "Forward to an address: another machine, or a port on this one "
+                    "(e.g. http://192.168.1.20:8123)",
+             "labels": "A container you already run here from another compose file "
+                       "(you add a few labels to it)"}
+    while p.yes("Add a service now?", False):
         taken = {s.host for s in kept} | {a.auth_host, a.admin_host}
-        names = {s.name for s in kept} | {"traefik", "gateway"}
-        name = p.ask("Short name", "", lambda v: "Lowercase letters, digits, dashes." if not LABEL_RE.match(v)
-                     else f"{v} is taken." if v in names else None)
-        host = service_host(p.ask("Host (a label, or the full name)", name, check_service_host(a.domain, taken)),
-                            a.domain)
-        label = {v: k for k, v in kinds.items()}[p.choose("Where does it run?", list(kinds.values()),
+        host = service_host(p.ask(f"Its address: a name such as grafana, giving grafana.{a.domain}", "",
+                                  check_service_host(a.domain, taken)), a.domain)
+        name = host[: -len(a.domain) - 1]
+        if name in {s.name for s in kept} | {"traefik", "gateway"}:
+            names = {s.name for s in kept} | {"traefik", "gateway"}
+            name = p.ask(f"\"{name}\" is reserved; a short name for its router and container", "",
+                         lambda v: "Lowercase letters, digits, dashes." if not LABEL_RE.match(v)
+                         else f"{v} is taken." if v in names else None)
+        label = {v: k for k, v in kinds.items()}[p.choose("How should Traefik reach it?", list(kinds.values()),
                                                           kinds["container"])]
         s = Service(name=name, host=host, kind=label)
         if label == "container":
@@ -361,11 +460,12 @@ def services_interview(p: Prompter, a: Answers) -> list[Service]:
             s.url = p.ask("URL Traefik should forward to", "", check_url).rstrip("/")
             if s.url.startswith("https://"):
                 s.insecure_tls = p.yes("Does it use a self-signed certificate (Proxmox, UniFi, a NAS)?", True)
-        public = p.yes("Public, without login?", False)
+        public = p.yes("Public: open to anyone, no sign-in?", False)
         s.access = "public" if public else "gated"
         if not public:
-            s.scope = p.ask("Scope (people you give this scope can reach it)", name, check_scope)
+            s.scope = p.ask("Scope: the access group that may use it", name, check_scope)
         kept.append(s)
+        p.say(f"  Added {host} ({describe_access(s)}).")
     return kept
 
 
@@ -640,8 +740,11 @@ def main(argv=None) -> int:
     env = read_env(ROOT / ".env")
     state = ROOT / STATE_FILE
     a = Answers.load(json.loads(state.read_text())) if state.exists() else answers_from_env(env)
-    p.say("passkey-gateway setup. Press Enter to accept the value in [brackets]; Ctrl-C quits")
-    p.say("without writing anything." + (" Your previous answers are the defaults." if state.exists() else ""))
+    p.say("passkey-gateway setup. This stack runs Traefik on ports 80 and 443 of this machine,")
+    p.say("gets a Let's Encrypt certificate for your domain, and puts a passkey login in front")
+    p.say("of every service it routes.")
+    p.say("Press Enter to accept the value in [brackets]; Ctrl-C quits without writing anything."
+          + (" Your previous answers are the defaults." if state.exists() else ""))
     try:
         a, sec = interview(p, a, env)
     except (KeyboardInterrupt, EOFError):

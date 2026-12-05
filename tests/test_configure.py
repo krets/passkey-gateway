@@ -36,12 +36,12 @@ FIRST_RUN = [
     ("Domain", "home.example.com"), ("Name shown", ""), ("Email", "me@example.com"),
     ("Choice", "1"), ("CF_DNS_API_TOKEN", "cf-token"), ("staging", ""),
     ("Enable it?", "y"), ("Publish it on", "192.168.1.10"), ("Generate", ""),
-    ("Add a service?", ""), ("Short name", "grafana"), ("Host", ""), ("Choice", "1"),
+    ("Add a service", "y"), ("Its address", "grafana"), ("Choice", "1"),
     ("Docker image", "grafana/grafana"), ("Port", "3000"), ("Public", ""), ("Scope", ""),
-    ("Add a service?", "y"), ("Short name", "ha"), ("Host", "homeassistant"), ("Choice", "2"),
+    ("Add a service", "y"), ("Its address", "homeassistant"), ("Choice", "2"),
     ("URL", "https://192.168.1.20:8123"), ("self-signed", ""), ("Public", "n"), ("Scope", "home"),
-    ("Add a service?", "y"), ("Short name", "blog"), ("Host", ""), ("Choice", "3"), ("Public", "y"),
-    ("Add a service?", ""), ("Your name", "Pat"), ("advanced", ""), ("Write these files?", ""),
+    ("Add a service", "y"), ("Its address", "blog"), ("Choice", "3"), ("Public", "y"),
+    ("Add a service", ""), ("Your name", "Pat"), ("advanced", ""), ("Write these files?", ""),
 ]
 
 
@@ -54,6 +54,7 @@ def site(tmp_path, monkeypatch):
     monkeypatch.setattr(configure, "ROOT", tmp_path)
     monkeypatch.setattr(configure, "dns_report", lambda a: [])
     monkeypatch.setattr(configure, "docker", lambda *a: None)
+    monkeypatch.setattr(configure, "cloudflare_check", lambda token, domain: (True, "it can manage DNS"))
     return tmp_path
 
 
@@ -106,7 +107,7 @@ def test_rerun_keeps_answers_and_secrets(site, monkeypatch):
     code, script = run(monkeypatch, [
         ("Domain", ""), ("Name shown", ""), ("Email", ""), ("Choice", ""), ("CF_DNS_API_TOKEN", ""),
         ("staging", "n"), ("Enable it?", ""), ("Publish it on", ""), ("Keep the current", ""),
-        ("Keep grafana", ""), ("Keep ha", "n"), ("Keep blog", ""), ("Add a service?", ""),
+        ("Keep grafana", ""), ("Keep homeassistant", "n"), ("Keep blog", ""), ("Add a service", ""),
         ("Your name", ""), ("advanced", ""), ("Write these files?", "")])
     assert code == 0, script.out.getvalue()
     after = configure.read_env(site / ".env")
@@ -142,8 +143,8 @@ def test_other_provider_and_advanced(site, monkeypatch):
 def test_bad_answers_are_asked_again(site, monkeypatch):
     answers = list(FIRST_RUN)
     answers[0:1] = [("Domain", "https://home.example.com"), ("Domain", "home.example.com")]
-    i = answers.index(("Host", "homeassistant"))
-    answers[i:i + 1] = [("Host", "a.b"), ("Host", "grafana"), ("Host", "homeassistant")]
+    i = answers.index(("Its address", "homeassistant"))
+    answers[i:i + 1] = [("Its address", "a.b"), ("Its address", "grafana"), ("Its address", "homeassistant")]
     code, script = run(monkeypatch, answers)
     out = script.out.getvalue()
     assert code == 0 and "no scheme" in out and "does not cover deeper names" in out and "already used" in out
@@ -181,3 +182,88 @@ def test_docker_compose_accepts_the_result(site, monkeypatch):
     targets = {v["target"] for v in services["traefik"]["volumes"]}
     assert {"/etc/traefik/dynamic/00-tls.yml", "/etc/traefik/dynamic/services.yml"} <= targets
     assert services["grafana"]["image"] == "grafana/grafana"
+
+
+def test_secrets_are_echoed_masked(site, monkeypatch):
+    answers = FIRST_RUN[:-1]
+    i = answers.index(("CF_DNS_API_TOKEN", "cf-token"))
+    token = "abcd" + "x" * 32 + "wxyz"
+    answers[i:i + 1] = [("CF_DNS_API_TOKEN", ""), ("CF_DNS_API_TOKEN", token)]
+    code, script = run(monkeypatch, answers, "--dry-run")
+    out = script.out.getvalue()
+    assert code == 0 and "Nothing received" in out and "Received 40 characters (abcd...wxyz)." in out
+    assert token not in out and "dash.cloudflare.com/profile/api-tokens" in out
+
+
+def test_a_rejected_token_is_asked_again(site, monkeypatch):
+    calls = []
+
+    def check(token, domain):
+        calls.append((token, domain))
+        return (False, "Cloudflare rejected the token: Invalid API Token (code 1000)") if token == "bad" \
+            else (True, "it can manage DNS records in zone example.com")
+    monkeypatch.setattr(configure, "cloudflare_check", check)
+    answers = list(FIRST_RUN)
+    i = answers.index(("CF_DNS_API_TOKEN", "cf-token"))
+    answers[i:i + 1] = [("CF_DNS_API_TOKEN", "bad"), ("again", ""), ("CF_DNS_API_TOKEN", "cf-token")]
+    code, script = run(monkeypatch, answers)
+    out = script.out.getvalue()
+    assert code == 0 and "Invalid API Token" in out and "OK: it can manage DNS records" in out
+    assert calls == [("bad", "home.example.com"), ("cf-token", "home.example.com")]
+    assert configure.read_env(site / ".env")["CF_DNS_API_TOKEN"] == "cf-token"
+
+
+def test_an_unreachable_cloudflare_keeps_the_token_by_default(site, monkeypatch):
+    monkeypatch.setattr(configure, "cloudflare_check", lambda t, d: (None, "could not reach Cloudflare"))
+    answers = list(FIRST_RUN)
+    answers.insert(answers.index(("CF_DNS_API_TOKEN", "cf-token")) + 1, ("again", ""))
+    code, _ = run(monkeypatch, answers)
+    assert code == 0 and configure.read_env(site / ".env")["CF_DNS_API_TOKEN"] == "cf-token"
+
+
+def test_cloudflare_check_walks_up_to_the_zone(monkeypatch):
+    seen = []
+
+    def fake(token, path):
+        seen.append(path)
+        if path == "/zones?name=home.example.com":
+            return {"success": True, "result": []}
+        if path == "/zones?name=example.com":
+            return {"success": True, "result": [{"id": "z1"}]}
+        return {"success": True, "result": []} if path.startswith("/zones/z1/dns_records") else {}
+    monkeypatch.setattr(configure, "cloudflare_get", fake)
+    assert configure.cloudflare_check("t", "home.example.com") == \
+        (True, "it can manage DNS records in zone example.com")
+    assert seen[-1] == "/zones/z1/dns_records?per_page=1"
+
+    monkeypatch.setattr(configure, "cloudflare_get", lambda t, p: {
+        "success": False, "errors": [{"code": 1000, "message": "Invalid API Token"}]})
+    ok, msg = configure.cloudflare_check("t", "home.example.com")
+    assert ok is False and "Invalid API Token (code 1000)" in msg
+
+    monkeypatch.setattr(configure, "cloudflare_get", lambda t, p: {"success": True, "result": []})
+    ok, msg = configure.cloudflare_check("t", "home.example.com")
+    assert ok is False and "Zone / Zone / Read" in msg
+
+    def down(t, p):
+        raise OSError("no route")
+    monkeypatch.setattr(configure, "cloudflare_get", down)
+    assert configure.cloudflare_check("t", "home.example.com")[0] is None
+
+
+def test_services_can_be_skipped_and_reserved_names_renamed(site, monkeypatch):
+    start = FIRST_RUN.index(("Add a service", "y"))
+    end = FIRST_RUN.index(("Your name", "Pat"))
+    code, script = run(monkeypatch, FIRST_RUN[:start] + [("Add a service", "")] + FIRST_RUN[end:])
+    assert code == 0 and "access group" in script.out.getvalue()
+    assert 'hosts = []' in (site / "config.toml").read_text()
+
+    code, _ = run(monkeypatch, [
+        ("Domain", ""), ("Name shown", ""), ("Email", ""), ("Choice", ""), ("CF_DNS_API_TOKEN", ""),
+        ("staging", ""), ("Enable it?", ""), ("Publish it on", ""), ("Keep the current", ""),
+        ("Add a service", "y"), ("Its address", "gateway"), ("reserved", "gw"), ("Choice", "1"),
+        ("Docker image", "traefik/whoami"), ("Port", ""), ("Public", "y"), ("Add a service", ""),
+        ("Your name", ""), ("advanced", ""), ("Write these files?", "")])
+    assert code == 0
+    override = (site / "docker-compose.override.yml").read_text()
+    assert "  gw:  # public" in override and "Host(`gateway.home.example.com`)" in override
