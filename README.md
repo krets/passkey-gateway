@@ -431,3 +431,7 @@ host-resolver rules and an SPKI pin; dev certs are git-ignored), the 443 admin a
 deliberately misconfigured routers so lint has something to find. Unit tests run without
 it (a software authenticator drives real WebAuthn verification); `tests/test_e2e.py`
 needs it and is skipped otherwise.
+
+## License
+
+MIT, see [LICENSE](LICENSE).
