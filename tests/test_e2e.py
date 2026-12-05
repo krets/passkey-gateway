@@ -373,6 +373,14 @@ def test_cli_lint_flags_dev_stack():
     assert "leaky@docker" in r.stdout and "ungated" in r.stdout
 
 
+def test_cli_check_reaches_the_gateway_through_traefik():
+    """The probe goes DNS -> Traefik (TLS, forwardAuth) -> the gateway and back."""
+    r = gatewayctl("check")
+    assert "https://auth.pk.test/ reaches this gateway" in r.stdout, r.stdout + r.stderr
+    assert "https://admin.pk.test/ reaches this gateway" in r.stdout
+    assert "unreachable" not in r.stdout
+
+
 def test_people_list_sections_filter_and_cancel(browser, admin):
     name = uniq("Jürgen-Lite")
     invite(admin, name, "grafana *", link_hours=1)       # ticking all (*) drops the rest

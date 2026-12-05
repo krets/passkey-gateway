@@ -273,14 +273,27 @@ def lint_entrypoint_mode(routers: list[Router], policy, cfg: Config) -> list[Fin
             findings.append(Finding("warning", "unparsed", r.name,
                                     f"rule {r.rule!r} has no resolvable host; treated as unscoped"))
             continue
+        findings += outside_zone(r, policy, cfg, "put it on the public list, or serve it under "
+                                 f"{cfg.cookie_domain}")
         findings += unscoped_findings(r, r.hosts, policy, cfg)
     return findings
+
+
+def outside_zone(r: Router, policy, cfg: Config, fix: str) -> list[Finding]:
+    """Gated exact hosts outside the cookie domain: no session ever reaches them."""
+    return [Finding("error", "outside-zone", r.name,
+                    f"{h['value']} is outside {cfg.cookie_domain}, so the session cookie never "
+                    f"reaches it and nobody can sign in to it; {fix}")
+            for h in r.hosts or [] if h["kind"] == "exact" and not within(h["value"], cfg.cookie_domain)
+            and not policy.is_public(h["value"])]
 
 
 def unscoped_findings(r: Router, hosts: list[dict], policy, cfg: Config) -> list[Finding]:
     own = {cfg.auth_host, cfg.admin_host} - {""}
     out = []
     for h in hosts:
+        if h["kind"] == "exact" and not within(h["value"], cfg.cookie_domain):
+            continue  # reported by outside_zone
         if h["kind"] == "regex":
             if not policy.scopes_for_regex(h["value"]):
                 out.append(Finding(
@@ -325,6 +338,9 @@ def lint_router_mode(routers: list[Router], policy, cfg: Config) -> list[Finding
                 f"cannot tell from rule {r.rule!r} whether it serves hosts in {zone}; "
                 f"if it does, give it {label}"))
         in_zone = [h for h in r.hosts or [] if h["kind"] == "exact" and within(h["value"], zone)]
+        if r.gated:
+            findings += outside_zone(r, policy, cfg, f"remove {mw} from this router, or serve it "
+                                     f"under {zone}")
         if not in_zone:
             continue
         if not r.gated:

@@ -32,11 +32,13 @@ from webauthn.helpers.structs import PublicKeyCredentialDescriptor, UserVerifica
 
 from . import pages
 from .config import Config
+from . import checks
+from .checks import PROBE_PREFIX
 from .discovery import lint, service_is_gateway_host
 from .people import (SECTION_LABEL, SECTIONS, access_mode, access_policy, allowed, blocked_reason,
                      fmt_date, fmt_day, invite_is_open, left, num, person_state, plural)
 from .policy import PolicyCache, compile_pattern, preview
-from .public import CHALLENGE_TTL, RateLimit, client_ip, cookie_value, raw_cookies
+from .public import CHALLENGE_TTL, RateLimit, client_ip, cookie_value, probe_answer, raw_cookies
 from .store import Identity, Store, normalize_scopes, now, sha256
 
 LAN_TTL = 12 * 3600
@@ -549,12 +551,28 @@ Confirm with your passkey to open the admin panel.</p>
 
     # ---- pages ---------------------------------------------------------
 
-    def findings_table(findings) -> str:
+    def findings_table(findings, where: str = "Router") -> str:
         rows = "".join(f"<tr><td><span class='pill {f.severity}'>{f.severity}</span></td>"
                        f"<td>{escape(f.kind)}</td><td>{escape(f.router)}</td><td>{escape(f.message)}</td></tr>"
                        for f in findings)
-        return (f"<table><tr><th></th><th>Kind</th><th>Router</th><th>Finding</th></tr>{rows}</table>"
+        return (f"<table><tr><th></th><th>Kind</th><th>{where}</th><th>Finding</th></tr>{rows}</table>"
                 if rows else "<p class=muted>No lint findings.</p>")
+
+    def checks_section() -> str:
+        if not cfg.check_seconds:
+            return "<p class=muted>Reachability and DNS checks are off (GATEWAY_CHECK_SECONDS=0).</p>"
+        at, found = checks.stored(store)
+        if at is None:
+            return "<p class=muted>Reachability and DNS checks have not run yet.</p>"
+        bad = checks.problems(found)
+        errors = sum(f.severity == "error" for f in bad)
+        state = ("<span class='pill ok'>ok</span>" if not bad else
+                 f"<span class='pill {'error' if errors else 'warning'}'>{len(bad)} "
+                 f"problem{'s' if len(bad) != 1 else ''}</span>")
+        return (f"<p>Reachability and DNS {state} · checked {fmt_time(at)} · "
+                "<code>gatewayctl check</code> runs them now</p>"
+                f"<details{' open' if bad else ''}><summary>Checks</summary>"
+                f"{findings_table(found, 'Host')}</details>")
 
     def discovery_section() -> str:
         disc = store.get_meta("discovery")
@@ -695,7 +713,7 @@ from their own page.</p><button class='primary auto'>Create invite</button>""",
 {table}
 {edit_dialog(ctx, '/')}
 <h2>Traefik</h2>
-<div class=card>{discovery_section()}</div>
+<div class=card>{discovery_section()}{checks_section()}</div>
 <h2>Danger zone</h2>
 <div class='card dangerzone'><div class='row between'><p>Sign every person out on every device,
 including this browser. Passkeys stay valid; everyone signs in again.</p>{revoke_all}</div></div>"""
@@ -1427,6 +1445,7 @@ are still stripped before the backend.</p>
         Route("/people/{id:int}", person_view),
         Route("/invites", old_invites),
         Route("/static/{name}", static),
+        Route(PROBE_PREFIX + "{key}", lambda request: probe_answer(store, request.path_params["key"])),
         Route("/logout", logout, methods=["POST"]),
         Route("/accounts", action(create_account, stepup=lambda p, f: has_star(scopes_from(f))
                                   or bool(f.get("admin"))),

@@ -11,7 +11,7 @@ import signal
 
 import uvicorn
 
-from . import admin, public, setup, traefik
+from . import admin, checks, public, setup, traefik
 from .config import from_env, load, read_seed, refuse
 from .discovery import Discovery
 from .store import Store
@@ -72,6 +72,8 @@ async def run() -> bool:
             tasks = [asyncio.create_task(purge_loop(store, cfg))]
             if cfg.traefik_api_url:
                 tasks.append(asyncio.create_task(Discovery(cfg, store).run()))
+            if cfg.check_seconds:
+                tasks.append(asyncio.create_task(checks.Checker(cfg, store).run()))
 
         def stop() -> None:
             for s in servers:

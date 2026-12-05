@@ -27,7 +27,10 @@ services:
       - dynamic:/etc/traefik/dynamic
       - ./dynamic.yml:/etc/traefik/dynamic/00-dev-tls.yml:ro
       - ./certs:/certs:ro
-    networks: [pkdev]
+    networks:
+      pkdev:
+        # So the gateway's reachability check finds its own hosts through Traefik.
+        aliases: [auth.pk.test, admin.pk.test]
 
   gateway:
     build: ../..
@@ -48,8 +51,10 @@ services:
       TRAEFIK_PUBLIC_ENTRYPOINTS: websecure,plain
       TRAEFIK_DYNAMIC_DIR: /traefik-dynamic
       GATEWAY_FORWARDAUTH_MIDDLEWARE: passkey-auth@file
+      GATEWAY_CHECK_CA_FILE: /certs/ca.crt
     volumes:
       - ./config.toml:/config/config.toml:ro
+      - ./certs/ca.crt:/certs/ca.crt:ro
       - dynamic:/traefik-dynamic
     ports: ["127.0.0.1:8081:8081"]
     networks: [pkdev]

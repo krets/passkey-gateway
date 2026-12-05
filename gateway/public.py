@@ -19,6 +19,7 @@ from webauthn.helpers.structs import (AuthenticatorSelectionCriteria, PublicKeyC
                                       ResidentKeyRequirement, UserVerificationRequirement)
 
 from . import pages
+from .checks import PROBE_PREFIX
 from .config import Config
 from .policy import PolicyCache
 from .store import Store, sha256
@@ -118,6 +119,15 @@ def upstream_headers(raw_cookie: str, identity_headers: dict[str, str] | None = 
     return headers
 
 
+def probe_answer(store: Store, key: str) -> Response:
+    """The reachability check's request (see checks.py): answer with the secret
+    stored under the key, which proves the request reached this gateway."""
+    found = store.pop_challenge(key, "probe")
+    if found is None:
+        return PlainTextResponse("Not found", 404)
+    return PlainTextResponse(found[0].decode(), headers={"Cache-Control": "no-store"})
+
+
 def create_app(cfg: Config, store: Store) -> Starlette:
     limiter = RateLimit(per_minute=cfg.rate_limit_per_minute)
     policies = PolicyCache(store, cfg)
@@ -213,6 +223,9 @@ def create_app(cfg: Config, store: Store) -> Starlette:
 
     async def health(request: Request) -> Response:
         return PlainTextResponse("ok")
+
+    async def probe(request: Request) -> Response:
+        return probe_answer(store, request.path_params["key"])
 
     # ---- WebAuthn API --------------------------------------------------
 
@@ -488,6 +501,7 @@ def create_app(cfg: Config, store: Store) -> Starlette:
         Route("/enroll", enroll),
         Route("/logout", logout, methods=["POST"]),
         Route("/healthz", health),
+        Route(PROBE_PREFIX + "{key}", probe),
         Route("/static/{name}", pages.static),
         Route("/api/login/options", login_options, methods=["POST"]),
         Route("/api/login/verify", login_verify, methods=["POST"]),

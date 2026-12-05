@@ -70,6 +70,8 @@ class Config:
     cert_resolver: str = ""             # on the gateway's routers; empty: none
     cert_wildcard: bool = False         # request <cert domain> and *.<cert domain>
     cert_domain: str = ""               # default: the cookie domain
+    check_seconds: int = 900            # reachability/DNS checks; 0 turns them off
+    check_ca_file: str = ""             # extra CA bundle for the reachability probe
     require_approval: bool = False      # new passkeys wait for the admin and a pairing code
     self_invites: bool = True           # signed-in people may invite another passkey of their own
     self_invite_ttl: int = 15 * 60
@@ -121,6 +123,10 @@ class Config:
                 out.append(f"{var}={value!r} is not a lowercase hostname (no scheme, port or path)")
         if out:
             return out
+        for var, value in (("GATEWAY_RP_ID", self.rp_id), ("GATEWAY_COOKIE_DOMAIN", self.cookie_domain)):
+            if "." not in value:
+                out.append(f"{var}={value} needs at least two labels: browsers refuse passkeys "
+                           "and cookies for a top-level domain")
         if not within(self.auth_host, self.rp_id):
             out.append(f"GATEWAY_RP_ID={self.rp_id} must equal or be a suffix of "
                        f"GATEWAY_AUTH_HOST={self.auth_host}")
@@ -162,6 +168,8 @@ class Config:
             out.append(f"PROTECT_MODE={self.protect_mode!r} must be one of: {', '.join(PROTECT_MODES)}")
         if self.scheme not in ("https", "http"):
             out.append("GATEWAY_SCHEME must be https (or http for local testing only)")
+        if self.check_seconds < 0:
+            out.append("GATEWAY_CHECK_SECONDS must be 0 (off) or more")
         if self.cert_wildcard and not self.cert_resolver:
             out.append("TRAEFIK_CERT_WILDCARD needs TRAEFIK_CERT_RESOLVER")
         if self.traefik_dynamic_dir and not HOSTNAME_RE.match(self.internal_host):
@@ -253,6 +261,8 @@ def from_env(env: dict[str, str] | None = None) -> Config:
         cert_resolver=g("TRAEFIK_CERT_RESOLVER"),
         cert_wildcard=_bool(env.get("TRAEFIK_CERT_WILDCARD"), False),
         cert_domain=g("TRAEFIK_CERT_DOMAIN").lower().lstrip("*."),
+        check_seconds=int(g("GATEWAY_CHECK_SECONDS", "900")),
+        check_ca_file=g("GATEWAY_CHECK_CA_FILE"),
     )
 
 

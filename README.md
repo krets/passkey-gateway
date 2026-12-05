@@ -54,7 +54,10 @@ with the new settings. The gateway then writes its own routes and certificate re
 Traefik's file provider directory (the shared `traefik-dynamic` volume), so nothing else
 needs editing. What remains is outside the machine: DNS for the zone must point here,
 and, for the default per-host certificates, port 443 must be reachable from the internet
-(see *Certificates*). `gatewayctl settings` shows the stored settings; `--clear` returns
+(see *Certificates*). The wizard checks DNS when you save; after the restart the gateway
+checks that its hosts reach it over HTTPS and logs the result, and the admin panel shows it
+(`docker compose exec gateway gatewayctl check` runs the checks at once; the gateway never
+changes DNS records). `gatewayctl settings` shows the stored settings; `--clear` returns
 the next start to setup mode. Details: *Onboarding* in [spec.md](spec.md).
 
 `configure.py` (standard library only, Python 3.8+) is the scripted alternative: it asks
@@ -338,6 +341,8 @@ in the admin UI or with `gatewayctl`.
 | `TRAEFIK_CERT_RESOLVER` | none (compose: `le`, or `le-dns` with a DNS provider) | certificate resolver on the gateway's routes |
 | `TRAEFIK_CERT_WILDCARD` | `false` (compose: on with a DNS provider) | request `TRAEFIK_CERT_DOMAIN` and `*.TRAEFIK_CERT_DOMAIN` |
 | `TRAEFIK_CERT_DOMAIN` | the cookie domain | the wildcard certificate's domain |
+| `GATEWAY_CHECK_SECONDS` | `900` | reachability and DNS checks (every minute while one fails); `0` turns them off |
+| `GATEWAY_CHECK_CA_FILE` | none | extra CA bundle the reachability check trusts |
 | `TRAEFIK_ACME_EMAIL`, `TRAEFIK_DNS_PROVIDER`, `TRAEFIK_ACME_CA_SERVER`, `CF_DNS_API_TOKEN` | | Traefik static config (compose); all optional |
 
 The identity settings (`GATEWAY_RP_ID`, `GATEWAY_RP_NAME`, `GATEWAY_AUTH_HOST`,

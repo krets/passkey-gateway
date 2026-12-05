@@ -6,7 +6,7 @@ import re
 import pytest
 from starlette.testclient import TestClient
 
-from gateway import admin, cli, setup
+from gateway import admin, checks, cli, setup
 from gateway.config import load
 from gateway.store import Store
 
@@ -21,6 +21,13 @@ def bare_env(tmp_path) -> dict[str, str]:
     """No identity at all: a fresh `docker compose up` without .env."""
     return {"GATEWAY_DB": str(tmp_path / "gateway.db"), "GATEWAY_SEED_CONFIG": "/nonexistent",
             "GATEWAY_ADMIN_RATE_LIMIT_PER_MINUTE": "1000", "GATEWAY_RATE_LIMIT_PER_MINUTE": "1000"}
+
+
+@pytest.fixture(autouse=True)
+def no_dns(monkeypatch):
+    """The wizard runs the DNS checks on its last page; no real lookups in tests."""
+    monkeypatch.setattr(checks, "resolve", lambda host: checks.Lookup([], "does not exist in DNS"))
+    monkeypatch.setattr(checks, "caa_problem", lambda domain, wildcard: None)
 
 
 @pytest.fixture
@@ -179,3 +186,4 @@ def test_bundled_stack_needs_only_dns(wizard, bare_env, tmp_path):
     assert "Traefik has the gateway's routes already" in r.text
     assert "auth.h.example.com and admin.h.example.com" in r.text and "TLS-ALPN" in r.text
     assert "GATEWAY_AUTH_HOST=" not in r.text
+    assert "auth.h.example.com does not exist in DNS" in r.text

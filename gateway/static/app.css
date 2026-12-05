@@ -190,3 +190,5 @@ label.check input { width: auto; margin: 0; }
 button.linkish { padding:0; border:0; background:none; color:var(--accent); font-size:inherit; }
 button.linkish:hover { text-decoration:underline; }
 @media (max-width: 480px) { .topbar { flex-wrap:wrap; gap:12px; } .topbar .spacer { flex-basis:100%; height:0; } }
+.pill.info, .info { color: var(--muted); }
+ul.checks { padding-left: 0; list-style: none; } ul.checks li { margin: 6px 0; }

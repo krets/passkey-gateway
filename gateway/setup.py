@@ -25,7 +25,7 @@ from starlette.requests import Request
 from starlette.responses import HTMLResponse, PlainTextResponse, RedirectResponse, Response
 from starlette.routing import Route
 
-from . import pages
+from . import checks, pages
 from .config import Config, env_identity, from_env, merged_env
 from .public import RateLimit
 from .store import Store
@@ -160,6 +160,16 @@ directory. What remains:</p>
 <p class=muted>The link works once <code>{escape(c.auth_origin)}</code> answers.</p>"""
 
 
+def dns_report(c: Config, found: list) -> str:
+    """The DNS checks, run while saving, and what happens after the restart."""
+    rows = "".join(f"<li><span class='pill {f.severity}'>{escape(f.severity)}</span> "
+                   f"{escape(f.message)}</li>" for f in found)
+    return f"""<h2>Checks</h2>{f"<ul class=checks>{rows}</ul>" if rows else ""}
+<p class=muted>After the restart the gateway checks that <code>{escape(c.auth_origin)}</code> reaches
+it, every minute until it does, and logs the outcome (<code>docker compose logs -f gateway</code>).
+<code>docker compose exec gateway gatewayctl check</code> runs the checks at once.</p>"""
+
+
 def setup_url(cfg: Config, token: str) -> str:
     return f"http://localhost:{cfg.admin_lan_listen[1]}/setup?token={token}"
 
@@ -263,7 +273,7 @@ autocomplete=new-password>
 <br><br><button class=primary>Save and finish setup</button>
 </form></div>""", status)
 
-    def done_page(result: Result) -> HTMLResponse:
+    def done_page(result: Result, found: list) -> HTMLResponse:
         c = result.cfg
         invite = (f"""<p>Create the passkey for <strong>{escape(result.admin_name)}</strong> with this
 link. It works once, for 7 days, and is shown only now, so copy it:</p>
@@ -274,7 +284,7 @@ with <code>docker compose exec gateway</code>).</p>""" if result.invite else "")
         return html(f"""<div class=card><h1>Setup saved</h1>
 <p>The gateway is restarting with these settings. Signing in happens at
 <code>{escape(c.auth_origin)}</code>, the admin panel at <code>{escape(c.admin_origin)}</code>.</p>
-{invite}{traefik_steps(c)}</div>""")
+{invite}{traefik_steps(c)}{dns_report(c, found)}</div>""")
 
     async def setup_get(request: Request) -> Response:
         given = request.query_params.get("token")
@@ -316,7 +326,12 @@ database.</p></div>""", 401)
         sessions.clear()
         log.info("Setup saved: auth host %s, admin host %s; restarting", result.cfg.auth_host,
                  result.cfg.admin_host)
-        resp = done_page(result)
+        try:
+            found = await asyncio.to_thread(checks.run, result.cfg, store, reach=False)
+        except Exception as e:  # noqa: BLE001 - advisory; never blocks finishing setup
+            log.warning("DNS checks failed to run: %s", e)
+            found = []
+        resp = done_page(result, found)
 
         async def finish() -> None:
             await asyncio.sleep(0.5)  # let the response reach the browser first

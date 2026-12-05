@@ -63,11 +63,11 @@ Certificates come from two resolvers that Traefik always defines. `le` uses the 
 
 **Existing Traefik.** Joining its network and adding the gateway's routes is a manual edit to that Traefik and cannot be automated without access to the Docker socket. The gateway never takes the socket: even mounted read-only it gives full control of Docker. Instead the wizard probes likely Traefik API addresses, reads entrypoints, middlewares and the certificate resolvers existing routers use, and generates the exact snippet to add.
 
-**Checks** (shown in the wizard and later as lint findings, never consulted by authorization):
+**Checks** (`checks.py`; advisory, never consulted by authorization). The gateway runs them in the background every `GATEWAY_CHECK_SECONDS` (default 900; 0 turns them off), every minute while any check fails, and logs whenever the outcome changes. The admin panel shows the last result under the lint findings; `gatewayctl check` runs them at once (exit 1 on errors). The wizard runs the DNS checks when saving; reachability has to wait for the restart, so the log reports it.
 
-- *Reachability.* The gateway requests `https://<auth host>/.well-known/passkey-gateway/<nonce>` and confirms the request arrived at itself. That proves DNS, TLS and routing at once and works behind NAT, CDN proxies and tunnels, where comparing IP addresses would not.
-- *DNS*, by plain lookups, no provider API: whether the auth and admin hosts and a wildcard under the zone resolve (a wildcard record means no service ever needs its own record); discovered routers inside the zone whose host does not resolve; names in the zone that point at this host but have no router (by the reachability probe); hosts behind a CDN proxy, which need the CDN's ranges in `TRUSTED_PROXIES`; CAA records that would block the certificate authority.
-- *Zone.* The RP ID must not be a public suffix; a protected router whose host lies outside the zone can never work, because the cookie never reaches it.
+- *Reachability* (error). For the auth and admin hosts, the gateway stores a random secret as a single-use `probe` challenge (2 minutes) and requests `https://<host>/.well-known/passkey-gateway/probe/<key>`. Both listeners answer that path with the secret, without authentication; forwardAuth passes it because the gateway's own hosts always pass. A matching answer proves DNS, the certificate and Traefik's routing from this server at once, behind NAT, CDN proxies and tunnels, where comparing IP addresses would not. Failures are told apart: no DNS record; no answer on 443 (with a hint that networks without hairpin NAT cannot reach their own public address, so the check cannot confirm what works from outside); an untrusted certificate (Traefik still getting it, or the staging CA); an answer from something other than this gateway. `GATEWAY_CHECK_CA_FILE` adds a CA bundle, as the dev stack does.
+- *DNS*, by plain lookups through the system resolver, no provider API: the auth and admin hosts resolve (error); a random name under the zone resolves, i.e. a wildcard record exists (info otherwise: every service then needs its own record); discovered gated routers inside the zone resolve (warning; at most 50 hosts); hosts resolving into Cloudflare's published ranges while `TRUSTED_PROXIES` does not cover them (warning: rate limits would see Cloudflare instead of visitors); with a certificate resolver, the nearest CAA record set allows `letsencrypt.org` (`issuewild` for the wildcard when present) (error). DNS as this server sees it can differ from what visitors see (split horizon), so missing names are warnings, not errors.
+- *Zone.* The RP ID and cookie domain need at least two labels; browsers refuse passkeys and cookies for a public suffix, and multi-label suffixes (the two-label country registries) are left to the browser, which refuses them at enrollment. The lint finding **outside-zone** (error) flags a gated router whose exact host lies outside the cookie domain and is not public: the cookie never reaches it, so nobody can sign in.
 
 The gateway does not create or change DNS records. A token that can edit records cannot be limited to a subdomain at the common providers, so storing one would let a compromise of the gateway rewrite the whole domain. The wizard shows the records to create instead.
 
@@ -160,7 +160,7 @@ Pages: people (the dashboard: a sortable table of accounts by status, name, last
 
 ### CLI
 
-`gatewayctl` (`docker compose exec gateway gatewayctl ...`) talks to the database directly, opens no listener and audits as actor `cli`: `issue-invite` (new person, optionally `--admin`, or `--account ID` for one more passkey), `set-admin ID on|off`, `list-accounts`, `show-account`, `revoke-account`, `cancel-invite`, `revoke-sessions`, `scopes list|add|remove`, `public list|add|remove`, `lint` (exit 1 on findings), `settings [--clear]` (the identity settings and where each comes from), `audit [--since] [--json]`. Until setup is done, only `settings` runs.
+`gatewayctl` (`docker compose exec gateway gatewayctl ...`) talks to the database directly, opens no listener and audits as actor `cli`: `issue-invite` (new person, optionally `--admin`, or `--account ID` for one more passkey), `set-admin ID on|off`, `list-accounts`, `show-account`, `revoke-account`, `cancel-invite`, `revoke-sessions`, `scopes list|add|remove`, `public list|add|remove`, `lint` (exit 1 on findings), `settings [--clear]` (the identity settings and where each comes from), `check` (reachability and DNS, exit 1 on errors), `audit [--since] [--json]`. Until setup is done, only `settings` runs.
 
 ### Audit log
 
@@ -177,6 +177,7 @@ Lint findings with `PROTECT_MODE=entrypoint` (the bundled stack, the middleware 
 - **ungated** (error): a router on a public entrypoint (`TRAEFIK_PUBLIC_ENTRYPOINTS`) without the gateway middleware whose hosts are not all public.
 - **unscoped** (warning): a gated router host that matches no scope pattern; a `HostRegexp` counts as covered only by an identical regex pattern.
 - **unparsed** (warning): a gated router whose hosts cannot be determined.
+- **outside-zone** (error): a gated router host outside the cookie domain that is not on the public list; it belongs on the public list. Such hosts are not also reported as unscoped.
 - **middleware-missing / middleware-headers** (error): the forwardAuth middleware does not exist, or its `authResponseHeaders` lack `Cookie`, `X-Gateway-User` or `X-Gateway-Scopes`.
 
 With `PROTECT_MODE=router` (an existing Traefik; routers opt in with the middleware label), the middleware checks stay and the router checks are scoped to the private zone, `GATEWAY_COOKIE_DOMAIN`:
@@ -187,6 +188,7 @@ With `PROTECT_MODE=router` (an existing Traefik; routers opt in with the middlew
 - **unparsed** (warning): a router whose hosts cannot be determined or include a `HostRegexp`, so zone membership is unknown.
 - **unscoped** (warning): as above, for protected routers in the zone.
 - **nothing-protected** (warning): no router in the zone carries the middleware yet.
+- **outside-zone** (error): a router with the middleware whose host lies outside the zone and is not public; the middleware should come off it.
 
 `gatewayctl lint` exits 1 on any finding in entrypoint mode, and only on errors in router mode.
 
@@ -203,12 +205,12 @@ SQLite. Secrets (invite tokens, session and admin session IDs, challenge keys) a
 | credentials | credential\_id, public\_key, sign\_count, account\_id, invite\_id, label, pairing\_code, status (pending / approved / revoked), aaguid, backed\_up, created\_at, approved\_at, last\_used\_at | One per device or passkey provider. |
 | sessions | id\_hash, credential\_id, created\_at, last\_seen\_at, expires\_at | Deleted on logout, expiry or revocation. |
 | admin\_sessions | id\_hash, kind (web / lan), parent\_hash → sessions, credential\_id → credentials, csrf, created\_at, last\_seen\_at, expires\_at, stepup\_at | Cascade-deleted with the parent session or credential. |
-| challenges | id\_hash, purpose, challenge, invite\_id, binding, expires\_at | Single-use WebAuthn challenges. |
+| challenges | id\_hash, purpose, challenge, invite\_id, binding, expires\_at | Single-use WebAuthn challenges, and the reachability probe's secret. |
 | scope\_patterns | scope, pattern, kind | Unique per (scope, pattern). |
 | public\_patterns | pattern, kind | |
 | services | name, provider, rule, hosts, entrypoints, middlewares, status, gated, stale, first\_seen, last\_seen | Discovered routers. Never read by forwardAuth. |
 | audit | at, actor, action, target, before, after, ip, user\_agent | |
-| meta | key, value | Discovery status, seed marker, policy revision, identity settings from setup, break-glass password (scrypt hash). |
+| meta | key, value | Discovery status, seed marker, policy revision, identity settings from setup, break-glass password (scrypt hash), last check results. |
 
 ## Revocation, recovery and failure modes
 
@@ -250,7 +252,7 @@ Until then, such hosts go on the public list (protected some other way) or bypas
 
 ## Implementation
 
-Python (Starlette, uvicorn, py\_webauthn, SQLite) in `gateway/`: `config.py` (env, stored settings and validation), `setup.py` (setup mode and wizard), `traefik.py` (the file for Traefik's file provider), `public.py` (forwardAuth and auth host), `admin.py` (both admin transports), `policy.py` (patterns and cache), `discovery.py` (Traefik API, rule parsing, lint), `store.py`, `cli.py` (`gatewayctl`), `pages.py` and `static/` (HTML, CSS, JS). `docker-compose.yml` is the generic production stack; `docker-compose.override.example.yml` and `.env.example` show site configuration. `deploy/dev/` is a local `*.pk.test` stack with its own CA, routed through the file the gateway writes. Unit tests use a software authenticator so real WebAuthn verification runs in-process; `tests/test_e2e.py` drives Chromium with a virtual authenticator against the dev stack.
+Python (Starlette, uvicorn, py\_webauthn, SQLite) in `gateway/`: `config.py` (env, stored settings and validation), `setup.py` (setup mode and wizard), `traefik.py` (the file for Traefik's file provider), `checks.py` (reachability and DNS checks), `public.py` (forwardAuth and auth host), `admin.py` (both admin transports), `policy.py` (patterns and cache), `discovery.py` (Traefik API, rule parsing, lint), `store.py`, `cli.py` (`gatewayctl`), `pages.py` and `static/` (HTML, CSS, JS). `docker-compose.yml` is the generic production stack; `docker-compose.override.example.yml` and `.env.example` show site configuration. `deploy/dev/` is a local `*.pk.test` stack with its own CA, routed through the file the gateway writes. Unit tests use a software authenticator so real WebAuthn verification runs in-process; `tests/test_e2e.py` drives Chromium with a virtual authenticator against the dev stack.
 
 ## Keywords and building blocks
 

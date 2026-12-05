@@ -23,6 +23,7 @@ import re
 import sys
 import time
 
+from . import checks
 from .config import IDENTITY_VARS, env_identity, from_env, load
 from .discovery import Discovery, lint
 from .store import Store, normalize_scopes, now
@@ -106,6 +107,9 @@ def parser() -> argparse.ArgumentParser:
 
     sub.add_parser("lint", help="check Traefik routers against the gateway; exit 1 on findings "
                    "(PROTECT_MODE=router: on errors only)")
+
+    sub.add_parser("check", help="reachability of the gateway's hosts over HTTPS, and DNS; "
+                   "exit 1 on errors")
 
     s = sub.add_parser("settings", help="the identity settings and where each comes from; "
                        "--clear forgets the ones the setup wizard stored")
@@ -297,6 +301,13 @@ def main(argv: list[str] | None = None, env: dict[str, str] | None = None) -> in
             # Router mode warns about what it cannot judge (unparsed rules) without failing.
             failing = [f for f in findings if cfg.protect_mode != "router" or f.severity == "error"]
             return 1 if failing else 0
+
+        elif args.cmd == "check":
+            findings = checks.run(cfg, store)
+            checks.save(store, findings)
+            for f in findings:
+                print(f"{f.severity:7}  {f.kind:12}  {f.message}", file=out)
+            return 1 if any(f.severity == "error" for f in findings) else 0
 
         elif args.cmd == "audit":
             entries = store.audit_log(since=now() - args.since if args.since else None, limit=10_000)
