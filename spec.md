@@ -33,12 +33,43 @@ A background task polls the Traefik API (internal entrypoint only) to discover r
 
 ## Configuration
 
-Identity and routing come from the environment: `GATEWAY_RP_ID`, `GATEWAY_RP_NAME`, `GATEWAY_AUTH_HOST`, `GATEWAY_ADMIN_HOST`, `GATEWAY_COOKIE_DOMAIN`, `GATEWAY_COOKIE_NAME` (default `pkg_session`), `GATEWAY_ADMIN_COOKIE_NAME` (default `pkg_admin`), `GATEWAY_FORWARDAUTH_MIDDLEWARE`. The gateway refuses to start when:
+The **identity settings** are `GATEWAY_RP_ID`, `GATEWAY_RP_NAME`, `GATEWAY_AUTH_HOST`, `GATEWAY_ADMIN_HOST` and `GATEWAY_COOKIE_DOMAIN`. Each comes from the environment if set there, otherwise from the database, where the setup wizard stores them (see *Onboarding*). A value in the environment always wins and is shown locked in the wizard. Everything else comes from the environment only: `GATEWAY_COOKIE_NAME` (default `pkg_session`), `GATEWAY_ADMIN_COOKIE_NAME` (default `pkg_admin`), `GATEWAY_FORWARDAUTH_MIDDLEWARE`, and the rest. The identity settings must satisfy:
 
-- the RP ID does not equal, or is not a parent of, the auth and admin hosts;
-- the cookie domain does not cover the auth host and the admin host (admin entry needs the normal session);
-- any stored scope pattern (exact host or wildcard suffix) lies outside the cookie domain, since the session could never reach it;
-- redirect domains lie outside the cookie domain, the two cookie names are equal or invalid, or the LAN admin is enabled without a password.
+- the RP ID equals, or is a parent of, the auth and admin hosts;
+- the cookie domain covers the auth host and the admin host (admin entry needs the normal session);
+- every stored scope pattern (exact host or wildcard suffix) lies inside the cookie domain, since the session could never reach it otherwise;
+- redirect domains lie inside the cookie domain, and the two cookie names are valid and different.
+
+When the identity is incomplete or inconsistent, the gateway starts in **setup mode** (below), unless the environment alone sets the RP ID, auth host and cookie domain. That is a deployment configured by hand, and it refuses to start, listing the problems, as before. Settings that are not identity settings (cookie names, rate limits, …) always refuse to start when they are invalid.
+
+## Onboarding
+
+The goal is that `docker compose up -d` with no `.env` is enough to start, and everything else happens in a browser.
+
+**Setup mode.** The gateway starts unconfigured. Nothing is gated, because nothing can be: `/verify` answers 503 to every request, so forwardAuth fails closed, and the auth host serves a "being set up" page. `/healthz` stays healthy. Discovery and the admin host do not run. The LAN listener (:8081, bound to `ADMIN_LAN_BIND`, `127.0.0.1` by default) serves only the setup wizard, whatever `ADMIN_LAN_ENABLED` says.
+
+**Setup token.** Each start in setup mode generates a random token, logs a URL `http://localhost:8081/setup?token=…` (`docker compose logs gateway`) and writes it to `setup-token` next to the database (mode 600). The token is kept in memory only, so a restart replaces it. Opening the URL exchanges the token for a setup cookie (host-only, `HttpOnly`, `SameSite=Strict`) and redirects to a URL without the token. The token is not a password: once setup finishes it is useless and the file is deleted. On a headless server, `ssh -L 8081:localhost:8081 server` reaches the wizard; the listener is deliberately not bound to every interface by default, because Docker-published ports bypass host firewalls.
+
+**The wizard** asks for one thing, the **protected zone**: the domain whose subdomains the gateway protects, e.g. `h.example.com`. From it, it derives RP ID and cookie domain (the zone), the auth host (`auth.<zone>`), the admin host (`admin.<zone>`) and the site name. Each can be overridden under *Advanced*. Hosts outside the zone (`www.example.com`, other services on the same Traefik) are not the gateway's business: the session cookie never reaches them. The wizard also asks for:
+
+- the first admin's name; the wizard creates an admin account with `*` and shows its invite link once, unless an admin account already exists;
+- an optional break-glass password for the LAN admin. It is stored as an scrypt hash. `ADMIN_PASSWORD` in the environment still takes precedence. With neither, the LAN admin does not start after setup.
+
+Saving validates the identity with the same rules as startup and shows problems next to the form. On success it stores the settings, shows the invite link and what Traefik still needs, then restarts the gateway in-process into normal mode. Changing the RP ID later invalidates every passkey, so the wizard does not reopen once setup is done; `gatewayctl settings` shows the stored values and can clear them, which returns the next start to setup mode.
+
+**Traefik without editing** (bundled stack). The gateway writes its own dynamic configuration (the auth and admin routers and the `passkey-auth` middleware) into a volume shared with Traefik's file provider directory, which Traefik reloads without a restart. The middleware exists from the very first start, so the entrypoint middleware (`passkey-auth@file`) works in setup mode too, and no label needs the domain. The default certificate resolver uses the TLS-ALPN challenge, which needs no DNS credentials and puts per-host certificates on each router. A wildcard certificate (DNS challenge) needs provider credentials in `.env` and a Traefik restart. The wizard shows the lines to add and detects when the certificate is in place.
+
+**Existing Traefik.** Joining its network and adding the gateway's routes is a manual edit to that Traefik and cannot be automated without access to the Docker socket. The gateway never takes the socket: even mounted read-only it gives full control of Docker. Instead the wizard probes likely Traefik API addresses, reads entrypoints, middlewares and the certificate resolvers existing routers use, and generates the exact snippet to add.
+
+**Checks** (shown in the wizard and later as lint findings, never consulted by authorization):
+
+- *Reachability.* The gateway requests `https://<auth host>/.well-known/passkey-gateway/<nonce>` and confirms the request arrived at itself. That proves DNS, TLS and routing at once and works behind NAT, CDN proxies and tunnels, where comparing IP addresses would not.
+- *DNS*, by plain lookups, no provider API: whether the auth and admin hosts and a wildcard under the zone resolve (a wildcard record means no service ever needs its own record); discovered routers inside the zone whose host does not resolve; names in the zone that point at this host but have no router (by the reachability probe); hosts behind a CDN proxy, which need the CDN's ranges in `TRUSTED_PROXIES`; CAA records that would block the certificate authority.
+- *Zone.* The RP ID must not be a public suffix; a protected router whose host lies outside the zone can never work, because the cookie never reaches it.
+
+The gateway does not create or change DNS records. A token that can edit records cannot be limited to a subdomain at the common providers, so storing one would let a compromise of the gateway rewrite the whole domain. The wizard shows the records to create instead.
+
+**Order of work.** 1: setup mode, setup token, identity settings in the database, wizard, first invite. 2: the dynamic configuration file and a bundled stack that needs no domain. 3: reachability and DNS checks. 4: existing-Traefik detection and snippets; `configure.py` is then retired.
 
 The tracked repository contains no real domain; a test greps every tracked file and fails on any domain outside `example.com/.net/.org`, `localhost` and named third-party infrastructure.
 
@@ -123,11 +154,11 @@ Pages: people (the dashboard: a sortable table of accounts by status, name, last
 
 ### Break-glass LAN admin
 
-`ADMIN_LAN_ENABLED` (default true) keeps the password-protected admin UI on :8081, published on `ADMIN_LAN_BIND`. Docker-published ports bypass ufw/firewalld INPUT rules, so bind it to a LAN address. It shares the pages, CSRF and Origin checks and audit log (actor `lan`), skips passkey step-up, and its sessions are stored server-side (12 h).
+`ADMIN_LAN_ENABLED` (default true) keeps the password-protected admin UI on :8081, published on `ADMIN_LAN_BIND`. The password is `ADMIN_PASSWORD`, or else the one set in the setup wizard (stored as an scrypt hash); with neither, the listener does not start. Docker-published ports bypass ufw/firewalld INPUT rules, so bind it to a LAN address. It shares the pages, CSRF and Origin checks and audit log (actor `lan`), skips passkey step-up, and its sessions are stored server-side (12 h).
 
 ### CLI
 
-`gatewayctl` (`docker compose exec gateway gatewayctl ...`) talks to the database directly, opens no listener and audits as actor `cli`: `issue-invite` (new person, optionally `--admin`, or `--account ID` for one more passkey), `set-admin ID on|off`, `list-accounts`, `show-account`, `revoke-account`, `cancel-invite`, `revoke-sessions`, `scopes list|add|remove`, `public list|add|remove`, `lint` (exit 1 on findings), `audit [--since] [--json]`.
+`gatewayctl` (`docker compose exec gateway gatewayctl ...`) talks to the database directly, opens no listener and audits as actor `cli`: `issue-invite` (new person, optionally `--admin`, or `--account ID` for one more passkey), `set-admin ID on|off`, `list-accounts`, `show-account`, `revoke-account`, `cancel-invite`, `revoke-sessions`, `scopes list|add|remove`, `public list|add|remove`, `lint` (exit 1 on findings), `settings [--clear]` (the identity settings and where each comes from), `audit [--since] [--json]`. Until setup is done, only `settings` runs.
 
 ### Audit log
 
@@ -175,7 +206,7 @@ SQLite. Secrets (invite tokens, session and admin session IDs, challenge keys) a
 | public\_patterns | pattern, kind | |
 | services | name, provider, rule, hosts, entrypoints, middlewares, status, gated, stale, first\_seen, last\_seen | Discovered routers. Never read by forwardAuth. |
 | audit | at, actor, action, target, before, after, ip, user\_agent | |
-| meta | key, value | Discovery status, seed marker, policy revision. |
+| meta | key, value | Discovery status, seed marker, policy revision, identity settings from setup, break-glass password (scrypt hash). |
 
 ## Revocation, recovery and failure modes
 
@@ -217,7 +248,7 @@ Until then, such hosts go on the public list (protected some other way) or bypas
 
 ## Implementation
 
-Python (Starlette, uvicorn, py\_webauthn, SQLite) in `gateway/`: `config.py` (env and validation), `public.py` (forwardAuth and auth host), `admin.py` (both admin transports), `policy.py` (patterns and cache), `discovery.py` (Traefik API, rule parsing, lint), `store.py`, `cli.py` (`gatewayctl`), `pages.py` and `static/` (HTML, CSS, JS). `docker-compose.yml` is the generic production stack; `docker-compose.override.example.yml` and `.env.example` show site configuration. `deploy/dev/` is a local `*.pk.test` stack with its own CA. Unit tests use a software authenticator so real WebAuthn verification runs in-process; `tests/test_e2e.py` drives Chromium with a virtual authenticator against the dev stack.
+Python (Starlette, uvicorn, py\_webauthn, SQLite) in `gateway/`: `config.py` (env, stored settings and validation), `setup.py` (setup mode and wizard), `public.py` (forwardAuth and auth host), `admin.py` (both admin transports), `policy.py` (patterns and cache), `discovery.py` (Traefik API, rule parsing, lint), `store.py`, `cli.py` (`gatewayctl`), `pages.py` and `static/` (HTML, CSS, JS). `docker-compose.yml` is the generic production stack; `docker-compose.override.example.yml` and `.env.example` show site configuration. `deploy/dev/` is a local `*.pk.test` stack with its own CA. Unit tests use a software authenticator so real WebAuthn verification runs in-process; `tests/test_e2e.py` drives Chromium with a virtual authenticator against the dev stack.
 
 ## Keywords and building blocks
 
