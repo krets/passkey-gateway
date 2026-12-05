@@ -89,8 +89,8 @@ def test_out_of_zone_routers_are_left_alone(zone_cfg, policy):
     raw = GATEWAY + [
         router("grafana", "Host(`grafana.private.example.com`)", "grafana", [MW]),
         router("blog", "Host(`blog.example.com`)", "blog"),                      # parent domain
-        router("shop", "Host(`shop.other.org`)", "shop", ["compress@docker"]),
-        router("lookalike", "Host(`private.example.com.evil.org`)", "lookalike"),
+        router("shop", "Host(`shop.example.net`)", "shop", ["compress@docker"]),
+        router("lookalike", "Host(`private.example.com.example.net`)", "lookalike"),
         router("notprivate", "Host(`xprivate.example.com`)", "notprivate"),
     ]
     assert findings(raw, zone_cfg, policy) == []
