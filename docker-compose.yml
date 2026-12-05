@@ -4,6 +4,7 @@
 #   cp docker-compose.override.example.yml docker-compose.override.yml   # your services
 #   docker compose up -d --build
 #
+# Already running Traefik? Use docker-compose.external.yml instead (the gateway alone).
 # Nothing in this file is site-specific. Both .env and docker-compose.override.yml
 # are gitignored; compose merges the override automatically.
 name: edge

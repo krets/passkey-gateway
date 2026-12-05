@@ -58,6 +58,41 @@ Open the printed link on your device, create the passkey, then sign in at
 `https://$GATEWAY_ADMIN_HOST/`. Everything site-specific lives in `.env` and
 `docker-compose.override.yml`, both gitignored; the tracked files contain no domain.
 
+### Using an existing Traefik
+
+`docker-compose.yml` runs Traefik itself, on ports 80 and 443, and gets the certificate.
+If you already run Traefik v3 on the machine, use `docker-compose.external.yml` instead:
+it runs only the gateway, on your Traefik's Docker network, with the same labels. The
+wizard asks which you want; it detects a running Traefik and reads its network,
+HTTPS entrypoint, certificate resolver and API from its command line. By hand, set in `.env`:
+
+```
+COMPOSE_FILE=docker-compose.external.yml:docker-compose.override.yml
+TRAEFIK_NETWORK=proxy            # the network your Traefik reaches containers on
+TRAEFIK_ENTRYPOINT=websecure     # its HTTPS entrypoint
+TRAEFIK_API_URL=                 # optional, e.g. http://traefik:8080, for discovery and lint
+```
+
+and leave out the `TRAEFIK_ACME_*`, `TRAEFIK_CERT_DOMAIN` and DNS variables. Your Traefik must:
+
+- read Docker labels (`providers.docker`). If it uses `providers.docker.constraints`,
+  give the gateway matching labels in the override;
+- put the gateway on every router of that entrypoint (default-closed), in its static
+  configuration: `--entrypoints.websecure.http.middlewares=passkey-auth@docker`. Without it,
+  only routers labelled `traefik.http.routers.<name>.middlewares=passkey-auth@docker`
+  are protected;
+- have certificates for the auth and admin hosts. The gateway's routers set `tls=true`;
+  add `traefik.http.routers.passkey-gateway-auth.tls.certresolver=<name>` (and the same for
+  `passkey-gateway-admin`) in the override if your entrypoint does not choose a resolver;
+- for discovery, serve its API on the internal `traefik` entrypoint
+  (`--api=true --api.insecure=true`), never published or routed.
+
+The gateway's routers are named `passkey-gateway-auth` and `passkey-gateway-admin`, and
+Traefik reaches it by the network alias `passkey-gateway`, so neither collides with
+containers already on a shared network. Both compose files use the project name `edge`, so
+switching keeps the gateway's database; run `docker compose up -d --remove-orphans` once
+after switching to stop the old Traefik.
+
 A service joins by putting a router on the `edge` network with
 `entrypoints=websecure` (see the override example). It is unscoped (only `*` reaches it) until its host is
 given a scope (admin UI → Scopes, or `gatewayctl scopes add`), or put on the public list.

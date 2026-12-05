@@ -4,8 +4,8 @@
     python3 configure.py            # ask, show a summary, write the files
     python3 configure.py --dry-run  # ask and show what would be written
 
-It asks for the few things only you know (your domain, DNS provider, services)
-and derives everything else. It writes the gitignored site files next to it:
+It asks for the few things only you know (your domain, whether to run Traefik here
+or use one you already run, DNS provider, services) and derives everything else. It writes the gitignored site files next to it:
 
     .env                          identity, ACME and admin settings (mode 600)
     docker-compose.override.yml   your services, plus extra Traefik settings
@@ -40,6 +40,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent
 STATE_FILE = ".configure.json"
 CF_API = "https://api.cloudflare.com/client/v4"
+EXTERNAL_COMPOSE_FILE = "docker-compose.external.yml:docker-compose.override.yml"
 STAGING_CA = "https://acme-staging-v02.api.letsencrypt.org/directory"
 HOST_RE = re.compile(r"^(?=.{1,253}$)[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$")
 LABEL_RE = re.compile(r"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$")
@@ -80,6 +81,11 @@ class Service:
 
 @dataclass
 class Answers:
+    traefik: str = "bundled"  # "bundled": this stack runs Traefik; "external": one you already run
+    ext_network: str = ""     # external: the Docker network it reaches containers on
+    ext_entrypoint: str = "websecure"  # external: its HTTPS entrypoint
+    ext_resolver: str = ""    # external: certificate resolver for our routers, if it needs one
+    ext_api_url: str = ""     # external: its API, for discovery (optional)
     domain: str = ""
     site_name: str = ""
     auth_label: str = "auth"
@@ -101,6 +107,19 @@ class Answers:
     trusted_proxies: str = "172.16.0.0/12"
     session_idle_days: int = 7
     session_max_days: int = 30
+
+    @property
+    def external(self) -> bool:
+        return self.traefik == "external"
+
+    @property
+    def entrypoint(self) -> str:
+        return self.ext_entrypoint if self.external else "websecure"
+
+    @property
+    def network(self) -> str:
+        """The Docker network name Traefik reaches containers on."""
+        return self.ext_network if self.external else "edge"
 
     @property
     def auth_host(self) -> str:
@@ -261,6 +280,84 @@ def check_service_host(domain: str, taken: set[str]):
     return check
 
 
+@dataclass
+class FoundTraefik:
+    """A running Traefik container that is not this stack's own, as its command line
+    describes it. Settings made in a traefik.yml instead leave these empty."""
+    name: str
+    networks: list = field(default_factory=list)
+    configured_by_flags: bool = False
+    entrypoint: str = ""       # the one listening on :443
+    resolver: str = ""
+    docker_provider: bool = False
+    docker_network: str = ""
+    constraints: str = ""      # providers.docker.constraints: it ignores containers not matching
+    api: bool = False
+    middlewares: dict = field(default_factory=dict)  # entrypoint -> its default middlewares
+
+    @property
+    def network(self) -> str:
+        own = [n for n in self.networks if n not in ("bridge", "host", "none")]
+        return self.docker_network or (own[0] if len(own) == 1 else "")
+
+
+def parse_traefik_args(name: str, networks: list, args: list) -> FoundTraefik:
+    t = FoundTraefik(name=name, networks=networks)
+    for arg in args:
+        if not arg.startswith("--"):
+            continue
+        t.configured_by_flags = True
+        key, _, value = arg[2:].partition("=")
+        key_l, value_l = key.lower(), value.lower()
+        parts = key.split(".")
+        if key_l == "providers.docker" and value_l in ("", "true"):
+            t.docker_provider = True
+        elif key_l == "providers.docker.network":
+            t.docker_network = value
+        elif key_l == "providers.docker.constraints":
+            t.constraints = value
+        elif key_l in ("api", "api.insecure") and value_l in ("", "true"):
+            t.api = True
+        elif parts[0].lower() == "entrypoints" and len(parts) == 3 and parts[2].lower() == "address" \
+                and value.endswith(":443") and not t.entrypoint:
+            t.entrypoint = parts[1]
+        elif parts[0].lower() == "entrypoints" and key_l.endswith(".http.middlewares") and len(parts) == 4:
+            t.middlewares[parts[1]] = [m.strip() for m in value.split(",") if m.strip()]
+        elif parts[0].lower() == "certificatesresolvers" and len(parts) > 2 and not t.resolver:
+            t.resolver = parts[1]
+    return t
+
+
+def find_traefik() -> FoundTraefik | None:
+    ps = docker("ps", "--format", '{{.ID}}\t{{.Image}}\t{{.Label "com.docker.compose.project"}}\t'
+                                  '{{.Label "com.docker.compose.service"}}')
+    if ps is None or ps.returncode != 0:
+        return None
+    for line in ps.stdout.splitlines():
+        cid, image, project, service = (line.split("\t") + ["", "", "", ""])[:4]
+        if image.split("@")[0].rsplit("/", 1)[-1].split(":")[0] != "traefik" \
+                or (project, service) == ("edge", "traefik"):
+            continue
+        insp = docker("inspect", cid)
+        if insp is None or insp.returncode != 0:
+            continue
+        try:
+            c = json.loads(insp.stdout)[0]
+        except (ValueError, IndexError):
+            continue
+        args = list(c.get("Args") or [])
+        if c.get("Path", "").startswith("--"):   # entrypoint image: the flags are the "command"
+            args.insert(0, c["Path"])
+        return parse_traefik_args(c.get("Name", cid).lstrip("/"),
+                                  list((c.get("NetworkSettings") or {}).get("Networks") or {}), args)
+    return None
+
+
+def network_exists(name: str) -> bool | None:
+    r = docker("network", "inspect", name)
+    return None if r is None else r.returncode == 0
+
+
 def lan_ip() -> str:
     """This machine's address on its default route (no packets are sent)."""
     try:
@@ -326,7 +423,7 @@ def cloudflare_check(token: str, domain: str) -> tuple[bool | None, str]:
 def interview(p: Prompter, a: Answers, env: dict[str, str]) -> tuple[Answers, dict[str, str]]:
     """Fill `a` (and secrets, returned separately and never saved to the state file)."""
     secrets_out: dict[str, str] = {}
-
+    fresh = not a.domain
     p.say("\n== Your domain ==")
     p.say("The gateway lives under one domain of its own. Login is auth.<domain>, the admin")
     p.say("panel admin.<domain>, and your services <name>.<domain>. Using a subdomain such as")
@@ -334,6 +431,39 @@ def interview(p: Prompter, a: Answers, env: dict[str, str]) -> tuple[Answers, di
     a.domain = p.ask("Domain", a.domain, check_domain).lower()
     a.site_name = p.ask("Name shown in passkey prompts", a.site_name or a.domain)
 
+    found = traefik_section(p, a, fresh)
+    if a.traefik == "bundled":
+        certificates(p, a, env, secrets_out)
+
+    p.say("\n== Break-glass admin on your LAN ==")
+    p.say("A password-protected admin page on port 8081, for when no admin passkey works.")
+    a.lan_admin = p.yes("Enable it?", a.lan_admin)
+    if a.lan_admin:
+        a.lan_bind = p.ask("Publish it on which address of this machine", a.lan_bind or lan_ip(), check_ip,
+                           help="Docker-published ports bypass the host firewall, so pick a LAN "
+                                "address (or 127.0.0.1 for SSH tunnelling only).")
+        existing = env.get("ADMIN_PASSWORD", "")
+        if existing and p.yes("Keep the current LAN admin password?", True):
+            secrets_out["ADMIN_PASSWORD"] = existing
+        elif p.yes("Generate a strong password?", True):
+            secrets_out["ADMIN_PASSWORD"] = secrets.token_urlsafe(18)
+            secrets_out["_show_password"] = "1"
+        else:
+            secrets_out["ADMIN_PASSWORD"] = p.secret("LAN admin password")
+
+    p.say("\n== Services ==")
+    a.services = services_interview(p, a)
+
+    p.say("\n== You ==")
+    a.first_admin = p.ask("Your name, for the first admin invite", a.first_admin or "admin",
+                          lambda v: None if v.strip() else "Required.")
+
+    if p.yes("\nChange advanced settings (approval, passkey limits, sessions, proxies)?", False):
+        advanced(p, a)
+    return a, secrets_out
+
+
+def certificates(p: Prompter, a: Answers, env: dict[str, str], secrets_out: dict[str, str]) -> None:
     p.say("\n== Certificates (Let's Encrypt, DNS challenge) ==")
     p.say(f"Traefik requests one wildcard certificate for {a.domain} and *.{a.domain}.")
     a.acme_email = p.ask("Email for Let's Encrypt notices", a.acme_email, check_email)
@@ -364,32 +494,56 @@ def interview(p: Prompter, a: Answers, env: dict[str, str]) -> tuple[Answers, di
         p.say("  Switching to production: delete the staging certificate store once, with")
         p.say("  docker compose down && docker volume rm edge_letsencrypt")
 
-    p.say("\n== Break-glass admin on your LAN ==")
-    p.say("A password-protected admin page on port 8081, for when no admin passkey works.")
-    a.lan_admin = p.yes("Enable it?", a.lan_admin)
-    if a.lan_admin:
-        a.lan_bind = p.ask("Publish it on which address of this machine", a.lan_bind or lan_ip(), check_ip,
-                           help="Docker-published ports bypass the host firewall, so pick a LAN "
-                                "address (or 127.0.0.1 for SSH tunnelling only).")
-        existing = env.get("ADMIN_PASSWORD", "")
-        if existing and p.yes("Keep the current LAN admin password?", True):
-            secrets_out["ADMIN_PASSWORD"] = existing
-        elif p.yes("Generate a strong password?", True):
-            secrets_out["ADMIN_PASSWORD"] = secrets.token_urlsafe(18)
-            secrets_out["_show_password"] = "1"
-        else:
-            secrets_out["ADMIN_PASSWORD"] = p.secret("LAN admin password")
 
-    p.say("\n== Services ==")
-    a.services = services_interview(p, a)
+def traefik_section(p: Prompter, a: Answers, fresh: bool) -> FoundTraefik | None:
+    found = find_traefik()
+    p.say("\n== Traefik ==")
+    p.say("Traefik is the reverse proxy in front of everything: it receives the HTTPS traffic and")
+    p.say("asks the gateway about each request. This setup can run its own Traefik, or plug into")
+    p.say("one you already run on this machine.")
+    if found:
+        p.say(f"Found a running Traefik container: {found.name}.")
+    default = a.traefik == "external" or bool(found and fresh)
+    a.traefik = "external" if p.yes("Use a Traefik you already run?", default) else "bundled"
+    if a.traefik == "bundled":
+        p.say("  This stack will run Traefik on ports 80 and 443 and get the certificate itself.")
+        if found:
+            p.say(f"  ! {found.name} is running and probably holds ports 80 and 443; this stack's")
+            p.say("    Traefik cannot start until it is stopped.")
+        return found
+    found = found or FoundTraefik(name="")
+    p.say("  The gateway will run alone and join that Traefik's Docker network. Your Traefik must")
+    p.say("  read Docker labels (providers.docker); at the end you get one line to add to its")
+    p.say(f"  configuration. Its certificates must cover {a.auth_host} and {a.admin_host}.")
+    if found.configured_by_flags and not found.docker_provider:
+        p.say(f"  ! {found.name}'s command line has no --providers.docker. If it reads Docker labels")
+        p.say("    through a configuration file, that is fine; otherwise turn the provider on.")
+    if found.constraints:
+        p.say(f"  ! {found.name} only reads containers matching {found.constraints}.")
+        p.say("    Give the gateway matching labels in docker-compose.override.yml, or it is ignored.")
 
-    p.say("\n== You ==")
-    a.first_admin = p.ask("Your name, for the first admin invite", a.first_admin or "admin",
-                          lambda v: None if v.strip() else "Required.")
-
-    if p.yes("\nChange advanced settings (approval, passkey limits, sessions, proxies)?", False):
-        advanced(p, a)
-    return a, secrets_out
+    def check_network(v: str):
+        if not re.match(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$", v):
+            return "A Docker network name (see docker network ls)."
+        if network_exists(v) is False:
+            return f"No Docker network named {v} (see docker network ls)."
+    a.ext_network = p.ask("Docker network it reaches containers on", a.ext_network or found.network,
+                          check_network,
+                          help=(f"{found.name} is on: {', '.join(found.networks)}." if found.networks else ""))
+    a.ext_entrypoint = p.ask("Its HTTPS entrypoint", a.ext_entrypoint if a.ext_entrypoint != "websecure"
+                             else found.entrypoint or "websecure",
+                             lambda v: None if re.match(r"^[A-Za-z0-9_-]+$", v) else "An entrypoint name.")
+    a.ext_resolver = p.ask("Certificate resolver for the login and admin routers (Enter: none needed)",
+                           a.ext_resolver or found.resolver,
+                           lambda v: None if not v or re.match(r"^[A-Za-z0-9_-]+$", v) else "A resolver name.",
+                           help="Leave empty if that entrypoint already gives every router a certificate.")
+    api_default = a.ext_api_url or (f"http://{found.name}:8080" if found.api else "")
+    a.ext_api_url = p.ask("Its API URL, for discovery (Enter: skip)", api_default,
+                          lambda v: None if not v else check_url(v),
+                          help="Optional. Lets the admin panel list your routers and flag any that skip "
+                               "the login. Needs --api.insecure=true, which serves the API on Traefik's "
+                               "internal port 8080; never publish that port.")
+    return found
 
 
 def cloudflare_token(p: Prompter, domain: str, existing: str) -> str:
@@ -530,18 +684,23 @@ def render_env(a: Answers, sec: dict[str, str]) -> str:
             ("ADMIN_LAN_ENABLED", str(a.lan_admin).lower())]
             + ([("ADMIN_LAN_BIND", a.lan_bind), ("ADMIN_PASSWORD", sec.get("ADMIN_PASSWORD", ""))]
                if a.lan_admin else [])),
-        ("Traefik / ACME", [
+    ]
+    if a.external:
+        groups.append(("Your existing Traefik (docker-compose.external.yml)", [
+            ("COMPOSE_FILE", EXTERNAL_COMPOSE_FILE), ("TRAEFIK_NETWORK", a.ext_network),
+            ("TRAEFIK_ENTRYPOINT", a.ext_entrypoint), ("TRAEFIK_API_URL", a.ext_api_url)]))
+    else:
+        groups.append(("Traefik / ACME", [
             ("TRAEFIK_ACME_EMAIL", a.acme_email), ("TRAEFIK_CERT_DOMAIN", a.domain),
             ("TRAEFIK_DNS_PROVIDER", a.dns_provider)]
             + [(v, sec.get(v, "")) for v in a.dns_vars]
-            + ([("TRAEFIK_ACME_CA_SERVER", STAGING_CA)] if a.staging else [])),
-    ]
+            + ([("TRAEFIK_ACME_CA_SERVER", STAGING_CA)] if a.staging else [])))
     lines = ["# Written by configure.py; re-run it to change these. Keep this file private.", ""]
     for title, items in groups:
         lines.append(f"# --- {title} " + "-" * max(3, 72 - len(title)))
         lines += [f"{k}={env_value(v)}" for k, v in items]
         lines.append("")
-    if not a.staging:
+    if not a.staging and not a.external:
         lines.append("# Production Let's Encrypt (TRAEFIK_ACME_CA_SERVER unset).")
     return "\n".join(lines).rstrip() + "\n"
 
@@ -551,11 +710,28 @@ def q(v) -> str:
     return json.dumps(str(v)).replace("$", "$$")
 
 
+def router_labels(a: Answers, name: str, host: str) -> list[str]:
+    """Labels that route `host` to a container. On the bundled Traefik the entrypoint supplies
+    TLS; an existing one may not, so its routers ask for TLS (and a resolver) themselves."""
+    labels = ["traefik.enable=true", f"traefik.http.routers.{name}.rule=Host(`{host}`)",
+              f"traefik.http.routers.{name}.entrypoints={a.entrypoint}"]
+    if a.external:
+        labels += [f"traefik.docker.network={a.network}", f"traefik.http.routers.{name}.tls=true"]
+        labels += tls_resolver_labels(a, name)
+    return labels
+
+
+def tls_resolver_labels(a: Answers, *routers: str) -> list[str]:
+    return [f"traefik.http.routers.{r}.tls.certresolver={a.ext_resolver}"
+            for r in routers] if a.external and a.ext_resolver else []
+
+
 def render_override(a: Answers) -> str:
+    base = "docker-compose.external.yml" if a.external else "docker-compose.yml"
     lines = ["# Written by configure.py; re-run it to change this file (manual edits are lost).",
-             "# Compose merges it with docker-compose.yml automatically.", "services:"]
-    extra_env = [v for v in a.dns_vars if v not in BASE_TRAEFIK_ENV]
-    remote = [s for s in a.services if s.kind == "url"]
+             f"# Compose merges it with {base} automatically.", "services:"]
+    extra_env = [] if a.external else [v for v in a.dns_vars if v not in BASE_TRAEFIK_ENV]
+    remote = [] if a.external else [s for s in a.services if s.kind == "url"]
     if extra_env or remote:
         lines.append("  traefik:")
         if extra_env:
@@ -566,9 +742,12 @@ def render_override(a: Answers) -> str:
                       "      - ./traefik-services.yml:/etc/traefik/dynamic/services.yml:ro"]
     lines += ["  gateway:", "    volumes:  # first-start seed: public hosts and scopes",
               "      - ./config.toml:/config/config.toml:ro"]
+    resolver = tls_resolver_labels(a, "passkey-gateway-auth", "passkey-gateway-admin")
+    if resolver:
+        lines += ["    labels:  # certificates for the login and admin hosts"]
+        lines += [f"      - {q(l)}" for l in resolver]
     for s in (s for s in a.services if s.kind == "container"):
-        labels = ["traefik.enable=true", f"traefik.http.routers.{s.name}.rule=Host(`{s.host}`)",
-                  f"traefik.http.routers.{s.name}.entrypoints=websecure"]
+        labels = router_labels(a, s.name, s.host)
         if s.port:
             labels.append(f"traefik.http.services.{s.name}.loadbalancer.server.port={s.port}")
         lines += ["", f"  {s.name}:  # {describe_access(s)}", f"    image: {q(s.image)}",
@@ -581,11 +760,15 @@ def render_traefik_services(a: Answers) -> str | None:
     remote = [s for s in a.services if s.kind == "url"]
     if not remote:
         return None
-    lines = ["# Written by configure.py. Routes to services outside this compose project;",
-             "# they pass through the gateway like every router on websecure.", "http:", "  routers:"]
+    where = ("# Copy it into your Traefik's file provider directory (providers.file.directory)."
+             if a.external else "# docker-compose.override.yml mounts it into this stack's Traefik.")
+    lines = ["# Written by configure.py. Routes to services outside Docker; they pass through",
+             f"# the gateway like every router on {a.entrypoint}.", where, "http:", "  routers:"]
     for s in remote:
         lines += [f"    {s.name}:  # {describe_access(s)}", f"      rule: {json.dumps(f'Host(`{s.host}`)')}",
-                  "      entryPoints: [websecure]", f"      service: {s.name}"]
+                  f"      entryPoints: [{a.entrypoint}]", f"      service: {s.name}"]
+        if a.external:
+            lines.append(f"      tls: {{certResolver: {a.ext_resolver}}}" if a.ext_resolver else "      tls: {}")
     lines.append("  services:")
     for s in remote:
         lines += [f"    {s.name}:", "      loadBalancer:", "        servers:",
@@ -607,13 +790,12 @@ def render_seed(a: Answers) -> str:
     return "\n".join(lines) + "\n"
 
 
-def label_snippet(s: Service) -> str:
-    return "\n".join([f"    # {s.name}: add to that service, and attach it to the external `edge` network",
-                      "    labels:", "      - traefik.enable=true",
-                      f"      - traefik.http.routers.{s.name}.rule=Host(`{s.host}`)",
-                      f"      - traefik.http.routers.{s.name}.entrypoints=websecure",
-                      "    networks: [edge]", "", "# and at the top level of that compose file:",
-                      "networks:", "  edge:", "    external: true"])
+def label_snippet(a: Answers, s: Service) -> str:
+    net = a.network
+    return "\n".join([f"    # {s.name}: add to that service, and attach it to the `{net}` network",
+                      "    labels:"] + [f"      - {l}" for l in router_labels(a, s.name, s.host)]
+                     + [f"    networks: [{net}]", "", "# and at the top level of that compose file:",
+                        "networks:", f"  {net}:", "    external: true"])
 
 
 def files_for(a: Answers, sec: dict[str, str]) -> dict[str, str | None]:
@@ -726,6 +908,27 @@ def dns_report(a: Answers) -> list[str]:
     return missing
 
 
+def external_steps(p: Prompter, a: Answers, found: FoundTraefik | None) -> None:
+    ep, mw = a.ext_entrypoint, "passkey-auth@docker"
+    p.say("\n== Your Traefik ==")
+    if found and mw in found.middlewares.get(ep, []):
+        p.say(f"{found.name} already puts every router on {ep} behind {mw}.")
+    else:
+        p.say(f"Add this to its static configuration and restart it, so every router on {ep}")
+        p.say("(including ones you add later) needs a login:")
+        p.say(f"  command line:  --entrypoints.{ep}.http.middlewares={mw}")
+        p.say(f"  traefik.yml:   entryPoints: {{{ep}: {{http: {{middlewares: [{mw}]}}}}}}")
+        p.say("Until then only routers labelled traefik.http.routers.<name>.middlewares="
+              f"{mw} are protected; every other router skips the login.")
+    if a.ext_api_url and not (found and found.api):
+        p.say(f"Discovery reads {a.ext_api_url}: start Traefik with --api=true --api.insecure=true")
+        p.say("and keep its port 8080 unpublished.")
+    if any(s.kind == "url" for s in a.services):
+        p.say("Copy traefik-services.yml into its file provider directory (providers.file.directory).")
+    names = [a.auth_host, a.admin_host] + [s.host for s in a.services]
+    p.say("Its certificates must cover " + ", ".join(names) + ".")
+
+
 # ---- main -------------------------------------------------------------------------
 
 def main(argv=None) -> int:
@@ -740,11 +943,11 @@ def main(argv=None) -> int:
     env = read_env(ROOT / ".env")
     state = ROOT / STATE_FILE
     a = Answers.load(json.loads(state.read_text())) if state.exists() else answers_from_env(env)
-    p.say("passkey-gateway setup. This stack runs Traefik on ports 80 and 443 of this machine,")
-    p.say("gets a Let's Encrypt certificate for your domain, and puts a passkey login in front")
-    p.say("of every service it routes.")
+    p.say("passkey-gateway setup. The gateway puts a passkey login in front of every service")
+    p.say("that Traefik routes for your domain.")
     p.say("Press Enter to accept the value in [brackets]; Ctrl-C quits without writing anything."
           + (" Your previous answers are the defaults." if state.exists() else ""))
+    was_bundled = state.exists() and not a.external
     try:
         a, sec = interview(p, a, env)
     except (KeyboardInterrupt, EOFError):
@@ -757,8 +960,13 @@ def main(argv=None) -> int:
     p.say(f"  login        https://{a.auth_host}")
     p.say(f"  admin        https://{a.admin_host}" + (f"  (and http://{a.lan_bind}:8081 on your LAN)"
                                                     if a.lan_admin else ""))
-    p.say(f"  certificate  {a.domain} + *.{a.domain} via {a.dns_provider}"
-          f" ({'staging' if a.staging else 'production'})")
+    if a.external:
+        p.say(f"  traefik      your own, on network {a.ext_network}, entrypoint {a.ext_entrypoint}"
+              + (f", resolver {a.ext_resolver}" if a.ext_resolver else ""))
+        p.say(f"  discovery    {a.ext_api_url or 'off'}")
+    else:
+        p.say(f"  certificate  {a.domain} + *.{a.domain} via {a.dns_provider}"
+              f" ({'staging' if a.staging else 'production'})")
     for s in a.services:
         where = s.image if s.kind == "container" else s.url if s.kind == "url" else "labels on an existing container"
         p.say(f"  service      https://{s.host} → {where} ({describe_access(s)})")
@@ -802,15 +1010,22 @@ def main(argv=None) -> int:
             p.say(f"  docker compose exec gateway gatewayctl "
                   + (f"public add {s.host}" if s.access == "public" else f"scopes add {s.scope} {s.host}"))
     for s in (s for s in a.services if s.kind == "labels"):
-        p.say(f"\n{s.name} runs in another compose project. Add this there:\n{label_snippet(s)}")
+        p.say(f"\n{s.name} runs in another compose project. Add this there:\n{label_snippet(a, s)}")
 
+    switched = was_bundled and a.external
+    if a.external:
+        external_steps(p, a, find_traefik())
     p.say("\n== Next ==")
-    p.say("  docker compose up -d --build")
-    p.say("  docker compose logs -f traefik      # wait for the certificate")
+    if a.external:
+        p.say("  docker compose up -d --build" + (" --remove-orphans   # also stops this stack's own Traefik"
+                                               if switched else ""))
+    else:
+        p.say("  docker compose up -d --build")
+        p.say("  docker compose logs -f traefik      # wait for the certificate")
     p.say(f"  docker compose exec gateway gatewayctl issue-invite --scope '*' --label {json.dumps(a.first_admin)} --admin")
     p.say("Open the printed link on your phone or laptop, create the passkey, then sign in at")
     p.say(f"https://{a.admin_host}/. Add a second admin passkey (another device) soon after.")
-    if a.staging:
+    if a.staging and not a.external:
         p.say("\nStaging certificates are not trusted by browsers. Once Traefik obtains one, re-run")
         p.say("this and answer No to staging, then: docker compose down && docker volume rm edge_letsencrypt")
     return 0

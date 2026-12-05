@@ -33,7 +33,7 @@ class Script(configure.Prompter):
 
 
 FIRST_RUN = [
-    ("Domain", "home.example.com"), ("Name shown", ""), ("Email", "me@example.com"),
+    ("Domain", "home.example.com"), ("Name shown", ""), ("already run", ""), ("Email", "me@example.com"),
     ("Choice", "1"), ("CF_DNS_API_TOKEN", "cf-token"), ("staging", ""),
     ("Enable it?", "y"), ("Publish it on", "192.168.1.10"), ("Generate", ""),
     ("Add a service", "y"), ("Its address", "grafana"), ("Choice", "1"),
@@ -49,12 +49,14 @@ FIRST_RUN = [
 def site(tmp_path, monkeypatch):
     """A scratch copy of the deployment files, with network lookups stubbed out."""
     shutil.copy(ROOT / "docker-compose.yml", tmp_path)
+    shutil.copy(ROOT / "docker-compose.external.yml", tmp_path)
     (tmp_path / "deploy/traefik").mkdir(parents=True)
     shutil.copy(ROOT / "deploy/traefik/dynamic.yml", tmp_path / "deploy/traefik")
     monkeypatch.setattr(configure, "ROOT", tmp_path)
     monkeypatch.setattr(configure, "dns_report", lambda a: [])
     monkeypatch.setattr(configure, "docker", lambda *a: None)
     monkeypatch.setattr(configure, "cloudflare_check", lambda token, domain: (True, "it can manage DNS"))
+    monkeypatch.setattr(configure, "find_traefik", lambda: None)
     return tmp_path
 
 
@@ -105,7 +107,7 @@ def test_rerun_keeps_answers_and_secrets(site, monkeypatch):
     run(monkeypatch, FIRST_RUN)
     before = configure.read_env(site / ".env")
     code, script = run(monkeypatch, [
-        ("Domain", ""), ("Name shown", ""), ("Email", ""), ("Choice", ""), ("CF_DNS_API_TOKEN", ""),
+        ("Domain", ""), ("Name shown", ""), ("already run", ""), ("Email", ""), ("Choice", ""), ("CF_DNS_API_TOKEN", ""),
         ("staging", "n"), ("Enable it?", ""), ("Publish it on", ""), ("Keep the current", ""),
         ("Keep grafana", ""), ("Keep homeassistant", "n"), ("Keep blog", ""), ("Add a service", ""),
         ("Your name", ""), ("advanced", ""), ("Write these files?", "")])
@@ -259,7 +261,7 @@ def test_services_can_be_skipped_and_reserved_names_renamed(site, monkeypatch):
     assert 'hosts = []' in (site / "config.toml").read_text()
 
     code, _ = run(monkeypatch, [
-        ("Domain", ""), ("Name shown", ""), ("Email", ""), ("Choice", ""), ("CF_DNS_API_TOKEN", ""),
+        ("Domain", ""), ("Name shown", ""), ("already run", ""), ("Email", ""), ("Choice", ""), ("CF_DNS_API_TOKEN", ""),
         ("staging", ""), ("Enable it?", ""), ("Publish it on", ""), ("Keep the current", ""),
         ("Add a service", "y"), ("Its address", "gateway"), ("reserved", "gw"), ("Choice", "1"),
         ("Docker image", "traefik/whoami"), ("Port", ""), ("Public", "y"), ("Add a service", ""),
@@ -267,3 +269,131 @@ def test_services_can_be_skipped_and_reserved_names_renamed(site, monkeypatch):
     assert code == 0
     override = (site / "docker-compose.override.yml").read_text()
     assert "  gw:  # public" in override and "Host(`gateway.home.example.com`)" in override
+
+
+EXTERNAL_RUN = [
+    ("Domain", "home.example.com"), ("Name shown", ""), ("already run", "y"),
+    ("Docker network", "proxy"), ("HTTPS entrypoint", "https"), ("resolver", "le"),
+    ("API URL", "http://traefik:8080"),
+] + FIRST_RUN[FIRST_RUN.index(("Enable it?", "y")):]
+
+
+def test_existing_traefik_runs_the_gateway_alone(site, monkeypatch):
+    code, script = run(monkeypatch, EXTERNAL_RUN)
+    out = script.out.getvalue()
+    assert code == 0, out
+    env = configure.read_env(site / ".env")
+    assert env["COMPOSE_FILE"] == "docker-compose.external.yml:docker-compose.override.yml"
+    assert (env["TRAEFIK_NETWORK"], env["TRAEFIK_ENTRYPOINT"], env["TRAEFIK_API_URL"]) == \
+        ("proxy", "https", "http://traefik:8080")
+    assert not any(k.startswith(("TRAEFIK_ACME", "TRAEFIK_CERT", "TRAEFIK_DNS", "CF_")) for k in env)
+    assert from_env(env).problems() == []
+
+    override = (site / "docker-compose.override.yml").read_text()
+    assert "  traefik:" not in override and "traefik-services.yml" not in override
+    assert '"traefik.http.routers.passkey-gateway-auth.tls.certresolver=le"' in override
+    assert '"traefik.http.routers.passkey-gateway-admin.tls.certresolver=le"' in override
+    for label in ("routers.grafana.entrypoints=https", "routers.grafana.tls=true",
+                  "routers.grafana.tls.certresolver=le", "traefik.docker.network=proxy"):
+        assert label in override
+    routes = (site / "traefik-services.yml").read_text()
+    assert "entryPoints: [https]" in routes and "tls: {certResolver: le}" in routes
+
+    assert "--entrypoints.https.http.middlewares=passkey-auth@docker" in out
+    assert "Copy traefik-services.yml" in out and "--api.insecure=true" in out
+    assert "networks: [proxy]" in out and "routers.blog.entrypoints=https" in out   # labels snippet
+    assert "staging" not in out.split("== Summary ==")[1] and "--remove-orphans" not in out
+
+
+def test_existing_traefik_defaults_come_from_the_running_container(site, monkeypatch):
+    found = configure.FoundTraefik(name="proxy-traefik-1", networks=["proxy", "bridge"], configured_by_flags=True,
+                                   entrypoint="https", resolver="cf", docker_provider=True, api=True,
+                                   middlewares={"https": ["passkey-auth@docker"]})
+    monkeypatch.setattr(configure, "find_traefik", lambda: found)
+    answers = [("Domain", "home.example.com"), ("Name shown", ""), ("already run", ""),
+               ("Docker network", ""), ("HTTPS entrypoint", ""), ("resolver", ""), ("API URL", "")]
+    answers += FIRST_RUN[FIRST_RUN.index(("Enable it?", "y")):FIRST_RUN.index(("Add a service", "y"))]
+    answers += [("Add a service", ""), ("Your name", ""), ("advanced", ""), ("Write these files?", "")]
+    code, script = run(monkeypatch, answers)
+    out = script.out.getvalue()
+    assert code == 0, out
+    env = configure.read_env(site / ".env")
+    assert (env["TRAEFIK_NETWORK"], env["TRAEFIK_ENTRYPOINT"], env["TRAEFIK_API_URL"]) == \
+        ("proxy", "https", "http://proxy-traefik-1:8080")
+    assert "Found a running Traefik container: proxy-traefik-1." in out
+    assert "already puts every router on https behind passkey-auth@docker" in out
+    steps = out.split("== Your Traefik ==")[1]
+    assert "--entrypoints.https.http.middlewares" not in steps and "--api.insecure" not in steps
+
+
+def test_switching_to_an_existing_traefik_removes_the_bundled_one(site, monkeypatch):
+    run(monkeypatch, FIRST_RUN)
+    code, script = run(monkeypatch, [
+        ("Domain", ""), ("Name shown", ""), ("already run", "y"), ("Docker network", "proxy"),
+        ("HTTPS entrypoint", ""), ("resolver", ""), ("API URL", ""), ("Enable it?", ""), ("Publish it on", ""),
+        ("Keep the current", ""), ("Keep grafana", ""), ("Keep homeassistant", "n"), ("Keep blog", ""),
+        ("Add a service", ""), ("Your name", ""), ("advanced", ""), ("Write these files?", "")])
+    out = script.out.getvalue()
+    assert code == 0, out
+    assert "docker compose up -d --build --remove-orphans" in out
+    assert "certresolver" not in (site / "docker-compose.override.yml").read_text()
+    assert not (site / "traefik-services.yml").exists()
+    assert "tls: {}" not in out and "routers.blog.tls=true" in out
+
+
+def test_traefik_flags_are_read_from_the_container(monkeypatch):
+    t = configure.parse_traefik_args("edge-proxy", ["proxy", "bridge"], [
+        "--providers.docker=true", "--entrypoints.web.address=:80", "--entrypoints.https.address=:443",
+        "--entrypoints.https.http.middlewares=a@file,passkey-auth@docker", "--api.insecure=true",
+        "--certificatesresolvers.cf.acme.dnschallenge.provider=cloudflare", "--providers.docker.network=proxy",
+        "--providers.docker.constraints=Label(`proxy`,`on`)"])
+    assert t.constraints == "Label(`proxy`,`on`)"
+    assert (t.entrypoint, t.resolver, t.docker_provider, t.api, t.network) == ("https", "cf", True, True, "proxy")
+    assert t.middlewares == {"https": ["a@file", "passkey-auth@docker"]}
+    assert configure.parse_traefik_args("x", ["a", "b"], []).network == ""   # ambiguous: ask
+
+    calls = []
+
+    class R:
+        def __init__(self, out):
+            self.returncode, self.stdout = 0, out
+
+    def fake(*args):
+        calls.append(args)
+        if args[0] == "ps":
+            rows = [("aaa", "traefik:v3", "edge", "traefik"),
+                    ("bbb", "docker.io/library/traefik:v3.1", "proxy", "traefik")]
+            return R("".join("\t".join(row) + "\n" for row in rows))
+        return R(json.dumps([{"Name": "/proxy-traefik-1", "Path": "/entrypoint.sh",
+                              "Args": ["--providers.docker", "--entrypoints.https.address=:443"],
+                              "NetworkSettings": {"Networks": {"proxy": {}}}}]))
+    monkeypatch.setattr(configure, "docker", fake)
+    t = configure.find_traefik()
+    assert (t.name, t.network, t.entrypoint, t.docker_provider) == ("proxy-traefik-1", "proxy", "https", True)
+    assert ("inspect", "bbb") in calls and ("inspect", "aaa") not in calls   # our own Traefik is skipped
+
+
+def test_both_compose_files_give_the_gateway_the_same_settings():
+    import re
+    def gateway_env(name):
+        text = (ROOT / name).read_text()
+        block = text[text.index("  gateway:"):]
+        block = block[block.index("    environment:"):block.index("    volumes:")]
+        return set(re.findall(r"^      ([A-Z_]+):", block, re.M))
+    base, external = gateway_env("docker-compose.yml"), gateway_env("docker-compose.external.yml")
+    assert external - base == {"TRAEFIK_PUBLIC_ENTRYPOINTS"} and base <= external
+
+
+@pytest.mark.skipif(not shutil.which("docker"), reason="docker not installed")
+def test_docker_compose_accepts_the_external_result(site, monkeypatch):
+    run(monkeypatch, EXTERNAL_RUN)
+    r = subprocess.run(["docker", "compose", "config", "--format", "json"], cwd=site, capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr
+    cfg = json.loads(r.stdout)
+    assert set(cfg["services"]) == {"gateway", "grafana"}
+    assert cfg["networks"]["edge"]["name"] == "proxy" and cfg["networks"]["edge"]["external"]
+    labels = cfg["services"]["gateway"]["labels"]
+    assert labels["traefik.http.routers.passkey-gateway-auth.entrypoints"] == "https"
+    assert labels["traefik.http.routers.passkey-gateway-auth.tls.certresolver"] == "le"
+    assert labels["traefik.docker.network"] == "proxy"
+    assert cfg["services"]["gateway"]["environment"]["TRAEFIK_PUBLIC_ENTRYPOINTS"] == "https"

@@ -1,0 +1,82 @@
+# The passkey gateway alone, for a Traefik v3 you already run on this machine.
+# docker-compose.yml is the full stack (Traefik included); use one or the other.
+# Select this file from .env, so plain `docker compose` commands use it:
+#
+#   COMPOSE_FILE=docker-compose.external.yml:docker-compose.override.yml
+#   TRAEFIK_NETWORK=proxy          # the Docker network your Traefik reaches containers on
+#   TRAEFIK_ENTRYPOINT=websecure   # its HTTPS entrypoint
+#   TRAEFIK_API_URL=               # optional: its API, for router discovery and lint
+#
+# Your Traefik must read Docker labels (providers.docker) and, for default-closed,
+# put the gateway on every router of its HTTPS entrypoint (static configuration):
+#
+#   --entrypoints.websecure.http.middlewares=passkey-auth@docker
+#
+# See README: "Using an existing Traefik". The project name matches
+# docker-compose.yml, so switching between the two keeps the gateway's database.
+name: edge
+
+services:
+  gateway:
+    build: .
+    restart: unless-stopped
+    environment:
+      GATEWAY_RP_ID: ${GATEWAY_RP_ID:?set GATEWAY_RP_ID}
+      GATEWAY_RP_NAME: ${GATEWAY_RP_NAME:-}
+      GATEWAY_AUTH_HOST: ${GATEWAY_AUTH_HOST:?set GATEWAY_AUTH_HOST}
+      GATEWAY_ADMIN_HOST: ${GATEWAY_ADMIN_HOST:?set GATEWAY_ADMIN_HOST}
+      GATEWAY_COOKIE_DOMAIN: ${GATEWAY_COOKIE_DOMAIN:?set GATEWAY_COOKIE_DOMAIN}
+      GATEWAY_COOKIE_NAME: ${GATEWAY_COOKIE_NAME:-pkg_session}
+      GATEWAY_ADMIN_COOKIE_NAME: ${GATEWAY_ADMIN_COOKIE_NAME:-pkg_admin}
+      GATEWAY_FORWARDAUTH_MIDDLEWARE: ${GATEWAY_FORWARDAUTH_MIDDLEWARE:-passkey-auth@docker}
+      # Peers whose X-Forwarded-For is believed: your Traefik's network, plus any
+      # CDN/tunnel ranges in front of it.
+      TRUSTED_PROXIES: ${TRUSTED_PROXIES:-172.16.0.0/12}
+      # Discovery is off unless set, e.g. http://traefik:8080 (never a public URL).
+      TRAEFIK_API_URL: ${TRAEFIK_API_URL:-}
+      TRAEFIK_POLL_SECONDS: ${TRAEFIK_POLL_SECONDS:-60}
+      TRAEFIK_PUBLIC_ENTRYPOINTS: ${TRAEFIK_ENTRYPOINT:-websecure}
+      GATEWAY_REQUIRE_APPROVAL: ${GATEWAY_REQUIRE_APPROVAL:-false}
+      GATEWAY_SELF_INVITES: ${GATEWAY_SELF_INVITES:-true}
+      GATEWAY_SELF_INVITE_MINUTES: ${GATEWAY_SELF_INVITE_MINUTES:-15}
+      GATEWAY_DEFAULT_MAX_PASSKEYS: ${GATEWAY_DEFAULT_MAX_PASSKEYS:-2}
+      ADMIN_LAN_ENABLED: ${ADMIN_LAN_ENABLED:-true}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:-}
+    volumes:
+      - gateway-data:/data
+    # LAN break-glass admin UI. Docker-published ports bypass ufw/firewalld INPUT
+    # rules, so bind to a LAN address rather than relying on the host firewall.
+    ports:
+      - "${ADMIN_LAN_BIND:-127.0.0.1}:8081:8081"
+    labels:
+      # Router names are prefixed: a shared Traefik may already have an "auth" router.
+      - traefik.enable=true
+      - traefik.docker.network=${TRAEFIK_NETWORK:?set TRAEFIK_NETWORK}
+      - traefik.http.routers.passkey-gateway-auth.rule=Host(`${GATEWAY_AUTH_HOST}`) && !PathPrefix(`/verify`)
+      - traefik.http.routers.passkey-gateway-auth.entrypoints=${TRAEFIK_ENTRYPOINT:-websecure}
+      - traefik.http.routers.passkey-gateway-auth.tls=true
+      - traefik.http.routers.passkey-gateway-auth.service=passkey-gateway-auth
+      - traefik.http.services.passkey-gateway-auth.loadbalancer.server.port=8080
+      # Admin UI over 443. It enforces its own authorization (session with "*",
+      # then a passkey step-up), so it stays closed even without the middleware.
+      - traefik.http.routers.passkey-gateway-admin.rule=Host(`${GATEWAY_ADMIN_HOST}`)
+      - traefik.http.routers.passkey-gateway-admin.entrypoints=${TRAEFIK_ENTRYPOINT:-websecure}
+      - traefik.http.routers.passkey-gateway-admin.tls=true
+      - traefik.http.routers.passkey-gateway-admin.service=passkey-gateway-admin
+      - traefik.http.services.passkey-gateway-admin.loadbalancer.server.port=8082
+      - traefik.http.middlewares.passkey-auth.forwardauth.address=http://passkey-gateway:8080/verify
+      - traefik.http.middlewares.passkey-auth.forwardauth.authResponseHeaders=Cookie,X-Gateway-User,X-Gateway-Scopes
+    networks:
+      edge:
+        # A shared proxy network may already have a "gateway"; Traefik uses this name.
+        aliases: [passkey-gateway]
+
+volumes:
+  gateway-data:
+
+networks:
+  # Called "edge" here so docker-compose.override.yml works with either file;
+  # it is your Traefik's existing network.
+  edge:
+    name: ${TRAEFIK_NETWORK:?set TRAEFIK_NETWORK}
+    external: true
