@@ -62,6 +62,14 @@ class Config:
     # (the bundled stack). "router": routers opt in with the middleware label, and lint
     # requires it only for hosts inside the cookie domain (an existing Traefik).
     protect_mode: str = "entrypoint"
+    # The bundled stack: the gateway writes its routes and middleware for Traefik's
+    # file provider into this directory (see traefik.py). Empty: labels do it.
+    traefik_dynamic_dir: str = ""
+    internal_host: str = "gateway"      # how Traefik reaches the gateway
+    traefik_entrypoint: str = "websecure"
+    cert_resolver: str = ""             # on the gateway's routers; empty: none
+    cert_wildcard: bool = False         # request <cert domain> and *.<cert domain>
+    cert_domain: str = ""               # default: the cookie domain
     require_approval: bool = False      # new passkeys wait for the admin and a pairing code
     self_invites: bool = True           # signed-in people may invite another passkey of their own
     self_invite_ttl: int = 15 * 60
@@ -70,6 +78,7 @@ class Config:
     def __post_init__(self):
         self.rp_name = self.rp_name or self.rp_id
         self.redirect_domains = self.redirect_domains or [self.cookie_domain]
+        self.cert_domain = self.cert_domain or self.cookie_domain
 
     @property
     def auth_origin(self) -> str:
@@ -127,6 +136,14 @@ class Config:
                            f"GATEWAY_ADMIN_HOST={self.admin_host} (admin entry needs the session)")
             if self.admin_host == self.auth_host:
                 out.append("GATEWAY_ADMIN_HOST must differ from GATEWAY_AUTH_HOST")
+        if self.cert_wildcard:
+            for var, host in (("GATEWAY_AUTH_HOST", self.auth_host),
+                              ("GATEWAY_ADMIN_HOST", self.admin_host)):
+                label = host[:-len(self.cert_domain) - 1] if within(host, self.cert_domain) else None
+                if host and host != self.cert_domain and (not label or "." in label):
+                    out.append(f"the wildcard certificate *.{self.cert_domain} does not cover "
+                               f"{var}={host}; a wildcard covers exactly one label (set "
+                               "TRAEFIK_CERT_DOMAIN to its parent)")
         for d in self.redirect_domains:
             if not within(d, self.cookie_domain):
                 out.append(f"redirect domain {d} is outside GATEWAY_COOKIE_DOMAIN="
@@ -145,6 +162,10 @@ class Config:
             out.append(f"PROTECT_MODE={self.protect_mode!r} must be one of: {', '.join(PROTECT_MODES)}")
         if self.scheme not in ("https", "http"):
             out.append("GATEWAY_SCHEME must be https (or http for local testing only)")
+        if self.cert_wildcard and not self.cert_resolver:
+            out.append("TRAEFIK_CERT_WILDCARD needs TRAEFIK_CERT_RESOLVER")
+        if self.traefik_dynamic_dir and not HOSTNAME_RE.match(self.internal_host):
+            out.append(f"GATEWAY_INTERNAL_HOST={self.internal_host!r} is not a hostname")
         if self.self_invite_ttl < 60 or self.self_invite_ttl > DAY:
             out.append("GATEWAY_SELF_INVITE_MINUTES must be between 1 and 1440")
         if self.default_max_passkeys < 1:
@@ -226,6 +247,12 @@ def from_env(env: dict[str, str] | None = None) -> Config:
         self_invites=_bool(env.get("GATEWAY_SELF_INVITES"), True),
         self_invite_ttl=int(float(g("GATEWAY_SELF_INVITE_MINUTES", "15")) * 60),
         default_max_passkeys=int(g("GATEWAY_DEFAULT_MAX_PASSKEYS", "2")),
+        traefik_dynamic_dir=g("TRAEFIK_DYNAMIC_DIR"),
+        internal_host=g("GATEWAY_INTERNAL_HOST", "gateway").lower(),
+        traefik_entrypoint=g("TRAEFIK_ENTRYPOINT", "websecure"),
+        cert_resolver=g("TRAEFIK_CERT_RESOLVER"),
+        cert_wildcard=_bool(env.get("TRAEFIK_CERT_WILDCARD"), False),
+        cert_domain=g("TRAEFIK_CERT_DOMAIN").lower().lstrip("*."),
     )
 
 

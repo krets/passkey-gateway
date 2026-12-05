@@ -167,3 +167,15 @@ def test_cli_settings(bare_env, capsys):
     assert cli.main(["settings", "--clear"], env) == 0
     capsys.readouterr()
     assert cli.main(["list-accounts"], env) == 2
+
+
+def test_bundled_stack_needs_only_dns(wizard, bare_env, tmp_path):
+    make, store, _ = wizard
+    env = {**bare_env, "TRAEFIK_DYNAMIC_DIR": str(tmp_path)}
+    c = make(env)
+    csrf = signed_in(c)
+    r = c.post("/setup", data={"csrf": csrf, "zone": "h.example.com", "admin_name": "Jo"})
+    assert r.status_code == 200
+    assert "Traefik has the gateway's routes already" in r.text
+    assert "auth.h.example.com and admin.h.example.com" in r.text and "TLS-ALPN" in r.text
+    assert "GATEWAY_AUTH_HOST=" not in r.text

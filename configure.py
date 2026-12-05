@@ -688,7 +688,8 @@ def render_env(a: Answers, sec: dict[str, str]) -> str:
             ("GATEWAY_COOKIE_DOMAIN", a.domain),
             ("GATEWAY_COOKIE_NAME", f"pkg_session{suffix}"),
             ("GATEWAY_ADMIN_COOKIE_NAME", f"pkg_admin{suffix}"),
-            ("GATEWAY_FORWARDAUTH_MIDDLEWARE", "passkey-auth@docker")]),
+            # The bundled stack's gateway defines the middleware in Traefik's file provider.
+            ("GATEWAY_FORWARDAUTH_MIDDLEWARE", MIDDLEWARE if a.external else "passkey-auth@file")]),
         ("People and passkeys", [
             ("GATEWAY_DEFAULT_MAX_PASSKEYS", str(a.default_max_passkeys)),
             ("GATEWAY_SELF_INVITES", str(a.self_invites).lower()),

@@ -21,7 +21,7 @@ A single passkey-based gate in front of a Traefik Docker host. Private services 
 
 ## Architecture
 
-Traefik routes every request. The `passkey-auth` forwardAuth middleware sits on the `websecure` entrypoint, so every router on :443 sends its requests to the gateway's `/verify`. The gateway process runs three listeners:
+Traefik routes every request. The `passkey-auth` forwardAuth middleware (defined by the gateway itself, see *Onboarding*) sits on the `websecure` entrypoint, so every router on :443 sends its requests to the gateway's `/verify`. The gateway process runs three listeners:
 
 | Port | Served on | What |
 | --- | --- | --- |
@@ -57,7 +57,9 @@ The goal is that `docker compose up -d` with no `.env` is enough to start, and e
 
 Saving validates the identity with the same rules as startup and shows problems next to the form. On success it stores the settings, shows the invite link and what Traefik still needs, then restarts the gateway in-process into normal mode. Changing the RP ID later invalidates every passkey, so the wizard does not reopen once setup is done; `gatewayctl settings` shows the stored values and can clear them, which returns the next start to setup mode.
 
-**Traefik without editing** (bundled stack). The gateway writes its own dynamic configuration (the auth and admin routers and the `passkey-auth` middleware) into a volume shared with Traefik's file provider directory, which Traefik reloads without a restart. The middleware exists from the very first start, so the entrypoint middleware (`passkey-auth@file`) works in setup mode too, and no label needs the domain. The default certificate resolver uses the TLS-ALPN challenge, which needs no DNS credentials and puts per-host certificates on each router. A wildcard certificate (DNS challenge) needs provider credentials in `.env` and a Traefik restart. The wizard shows the lines to add and detects when the certificate is in place.
+**Traefik without editing** (bundled stack). At every start the gateway writes `passkey-gateway.yml` into `TRAEFIK_DYNAMIC_DIR`, a volume shared with Traefik's file provider directory, which Traefik reloads without a restart (verified against Traefik 3.7.19). The file always holds the `passkey-auth` forwardAuth middleware (`trustForwardHeader: false`, a 1 MiB response body cap), so the entrypoint middleware `passkey-auth@file` exists from the very first start, in setup mode too. Once set up, it also holds the routers `passkey-gateway-auth` and `passkey-gateway-admin` and their services (`http://GATEWAY_INTERNAL_HOST:<port>`), so no label needs the domain. Writes are atomic (a dot-file renamed into place) and skipped when nothing changed. The file is JSON under a YAML comment line.
+
+Certificates come from two resolvers that Traefik always defines. `le` uses the TLS-ALPN challenge: no credentials, a certificate per host, port 443 reachable from the internet. `le-dns` uses the DNS challenge with `TRAEFIK_DNS_PROVIDER`; setting that variable switches the entrypoint's resolver to `le-dns` and has the gateway request `TRAEFIK_CERT_DOMAIN` + `*.TRAEFIK_CERT_DOMAIN` (default: the cookie domain) on its routers and as Traefik's default certificate. Other routers one label below share that wildcard. A wildcard that does not cover the auth or admin host is an identity problem. Traefik starts with an empty ACME email and an empty DNS provider, so neither needs a value. Changing the DNS provider is a Traefik static setting, so it needs `.env` and `docker compose up -d`.
 
 **Existing Traefik.** Joining its network and adding the gateway's routes is a manual edit to that Traefik and cannot be automated without access to the Docker socket. The gateway never takes the socket: even mounted read-only it gives full control of Docker. Instead the wizard probes likely Traefik API addresses, reads entrypoints, middlewares and the certificate resolvers existing routers use, and generates the exact snippet to add.
 
@@ -94,7 +96,7 @@ Patterns are compiled into an in-memory policy (exact-host dict, wildcard suffix
 
 ## Request flow on a protected host
 
-Traefik answers unknown hosts itself (404, wildcard certificate as the default certificate). Everything else goes through forwardAuth:
+Traefik answers unknown hosts itself (404; with a wildcard certificate, that is also the default certificate). Everything else goes through forwardAuth:
 
 1. The gateway's own hosts (auth, admin) pass with their cookies intact; they authorize in-app.
 2. Public hosts pass without a session check.
@@ -219,7 +221,7 @@ SQLite. Secrets (invite tokens, session and admin session IDs, challenge keys) a
 | Every admin passkey lost | Admin UI unreachable over 443 | `gatewayctl issue-invite --scope '*' --label recovery --admin`, or the LAN admin |
 | Gateway restarted mid-login | Ceremony completes (challenges are in the DB) | — |
 | Traefik API unreachable | Discovery shows "failing"; authorization unaffected | Fix the API endpoint |
-| Gateway down or unhealthy | Traefik drops the `passkey-auth` middleware, so every router on :443 returns 404; nothing passes | Restart. The health check (1 s start interval) brings it back within seconds |
+| Gateway down or unhealthy | forwardAuth cannot reach `/verify`, so every router on :443 returns 500 (labels instead of the file: Traefik drops the middleware and returns 404); nothing passes | Restart. The health check (1 s start interval) brings it back within seconds |
 
 Keep at least two admin passkeys (for example a synced passkey and a hardware key).
 
@@ -248,7 +250,7 @@ Until then, such hosts go on the public list (protected some other way) or bypas
 
 ## Implementation
 
-Python (Starlette, uvicorn, py\_webauthn, SQLite) in `gateway/`: `config.py` (env, stored settings and validation), `setup.py` (setup mode and wizard), `public.py` (forwardAuth and auth host), `admin.py` (both admin transports), `policy.py` (patterns and cache), `discovery.py` (Traefik API, rule parsing, lint), `store.py`, `cli.py` (`gatewayctl`), `pages.py` and `static/` (HTML, CSS, JS). `docker-compose.yml` is the generic production stack; `docker-compose.override.example.yml` and `.env.example` show site configuration. `deploy/dev/` is a local `*.pk.test` stack with its own CA. Unit tests use a software authenticator so real WebAuthn verification runs in-process; `tests/test_e2e.py` drives Chromium with a virtual authenticator against the dev stack.
+Python (Starlette, uvicorn, py\_webauthn, SQLite) in `gateway/`: `config.py` (env, stored settings and validation), `setup.py` (setup mode and wizard), `traefik.py` (the file for Traefik's file provider), `public.py` (forwardAuth and auth host), `admin.py` (both admin transports), `policy.py` (patterns and cache), `discovery.py` (Traefik API, rule parsing, lint), `store.py`, `cli.py` (`gatewayctl`), `pages.py` and `static/` (HTML, CSS, JS). `docker-compose.yml` is the generic production stack; `docker-compose.override.example.yml` and `.env.example` show site configuration. `deploy/dev/` is a local `*.pk.test` stack with its own CA, routed through the file the gateway writes. Unit tests use a software authenticator so real WebAuthn verification runs in-process; `tests/test_e2e.py` drives Chromium with a virtual authenticator against the dev stack.
 
 ## Keywords and building blocks
 

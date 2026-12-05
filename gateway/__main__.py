@@ -11,7 +11,7 @@ import signal
 
 import uvicorn
 
-from . import admin, public, setup
+from . import admin, public, setup, traefik
 from .config import from_env, load, read_seed, refuse
 from .discovery import Discovery
 from .store import Store
@@ -46,6 +46,7 @@ async def run() -> bool:
             restart = True
             stop()
 
+        traefik.write(cfg, configured=not problems)
         if problems:
             token = secrets.token_urlsafe(32)
             setup.announce(cfg, problems, token)

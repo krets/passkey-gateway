@@ -50,8 +50,6 @@ def site(tmp_path, monkeypatch):
     """A scratch copy of the deployment files, with network lookups stubbed out."""
     shutil.copy(ROOT / "docker-compose.yml", tmp_path)
     shutil.copy(ROOT / "docker-compose.external.yml", tmp_path)
-    (tmp_path / "deploy/traefik").mkdir(parents=True)
-    shutil.copy(ROOT / "deploy/traefik/dynamic.yml", tmp_path / "deploy/traefik")
     monkeypatch.setattr(configure, "ROOT", tmp_path)
     monkeypatch.setattr(configure, "dns_report", lambda a: [])
     monkeypatch.setattr(configure, "docker", lambda *a: None)
@@ -182,7 +180,7 @@ def test_docker_compose_accepts_the_result(site, monkeypatch):
     services = json.loads(r.stdout)["services"]
     assert "--providers.file.directory=/etc/traefik/dynamic" in services["traefik"]["command"]
     targets = {v["target"] for v in services["traefik"]["volumes"]}
-    assert {"/etc/traefik/dynamic/00-tls.yml", "/etc/traefik/dynamic/services.yml"} <= targets
+    assert {"/etc/traefik/dynamic", "/etc/traefik/dynamic/services.yml"} <= targets
     assert services["grafana"]["image"] == "grafana/grafana"
 
 
@@ -390,7 +388,10 @@ def test_both_compose_files_give_the_gateway_the_same_settings():
         block = block[block.index("    environment:"):block.index("    volumes:")]
         return set(re.findall(r"^      ([A-Z_]+):", block, re.M))
     base, external = gateway_env("docker-compose.yml"), gateway_env("docker-compose.external.yml")
-    assert external - base == {"TRAEFIK_PUBLIC_ENTRYPOINTS"} and base <= external
+    assert external - base == {"TRAEFIK_PUBLIC_ENTRYPOINTS"}
+    # Only the bundled gateway writes Traefik's file; the external one uses labels.
+    assert base - external == {"TRAEFIK_DYNAMIC_DIR", "TRAEFIK_CERT_RESOLVER",
+                               "TRAEFIK_CERT_WILDCARD", "TRAEFIK_CERT_DOMAIN"}
 
 
 @pytest.mark.skipif(not shutil.which("docker"), reason="docker not installed")

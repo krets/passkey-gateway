@@ -9,9 +9,10 @@ services:
       - --providers.docker.exposedbydefault=false
       - --providers.docker.network=pkdev
       - --providers.docker.constraints=Label(`com.docker.compose.project`,`pkdev`)
-      - --providers.file.filename=/etc/traefik/dynamic.yml
+      # Shared with the gateway, which writes its routes and middleware there.
+      - --providers.file.directory=/etc/traefik/dynamic
       - --entrypoints.websecure.address=:443
-      - --entrypoints.websecure.http.middlewares=passkey-auth@docker
+      - --entrypoints.websecure.http.middlewares=passkey-auth@file
       - --entrypoints.websecure.http.tls=true
       # Discovery API: internal entrypoint only, never published, no dashboard.
       - --api=true
@@ -23,7 +24,8 @@ services:
     ports: ["127.0.0.1:8443:443"]
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock:ro
-      - ./dynamic.yml:/etc/traefik/dynamic.yml:ro
+      - dynamic:/etc/traefik/dynamic
+      - ./dynamic.yml:/etc/traefik/dynamic/00-dev-tls.yml:ro
       - ./certs:/certs:ro
     networks: [pkdev]
 
@@ -44,23 +46,12 @@ services:
       TRAEFIK_API_URL: http://traefik:8080
       TRAEFIK_POLL_SECONDS: "5"
       TRAEFIK_PUBLIC_ENTRYPOINTS: websecure,plain
+      TRAEFIK_DYNAMIC_DIR: /traefik-dynamic
+      GATEWAY_FORWARDAUTH_MIDDLEWARE: passkey-auth@file
     volumes:
       - ./config.toml:/config/config.toml:ro
+      - dynamic:/traefik-dynamic
     ports: ["127.0.0.1:8081:8081"]
-    labels:
-      - traefik.enable=true
-      - traefik.http.routers.auth.rule=Host(`auth.pk.test`) && !PathPrefix(`/verify`)
-      - traefik.http.routers.auth.entrypoints=websecure
-      - traefik.http.routers.auth.service=auth
-      - traefik.http.services.auth.loadbalancer.server.port=8080
-      # Admin UI over 443. It enforces its own authorization (session with "*",
-      # then a passkey step-up), so it stays closed even without the middleware.
-      - traefik.http.routers.admin.rule=Host(`admin.pk.test`)
-      - traefik.http.routers.admin.entrypoints=websecure
-      - traefik.http.routers.admin.service=admin
-      - traefik.http.services.admin.loadbalancer.server.port=8082
-      - traefik.http.middlewares.passkey-auth.forwardauth.address=http://gateway:8080/verify
-      - traefik.http.middlewares.passkey-auth.forwardauth.authResponseHeaders=Cookie,X-Gateway-User,X-Gateway-Scopes
     networks: [pkdev]
 
   grafana:
@@ -101,6 +92,9 @@ services:
       - traefik.http.routers.leaky.middlewares=nocache@docker
       - traefik.http.middlewares.nocache.headers.customresponseheaders.Cache-Control=no-store
     networks: [pkdev]
+
+volumes:
+  dynamic:
 
 networks:
   pkdev:

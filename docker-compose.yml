@@ -1,12 +1,15 @@
 # Generic production stack: Traefik v3 + the passkey gateway.
 #
-#   cp .env.example .env                                         # identity, ACME, admin settings
-#   cp docker-compose.override.example.yml docker-compose.override.yml   # your services
 #   docker compose up -d --build
+#   docker compose logs gateway        # the one-time setup link
+#
+# Nothing else is needed to start: the gateway runs in setup mode until its setup
+# wizard has the domain, then writes its own routes for Traefik (see the shared
+# traefik-dynamic volume). .env (from .env.example) and docker-compose.override.yml
+# (from docker-compose.override.example.yml, your services) are optional and
+# gitignored; compose merges the override automatically.
 #
 # Already running Traefik? Use docker-compose.external.yml instead (the gateway alone).
-# Nothing in this file is site-specific. Both .env and docker-compose.override.yml
-# are gitignored; compose merges the override automatically.
 name: edge
 
 services:
@@ -17,9 +20,11 @@ services:
       - --providers.docker=true
       - --providers.docker.exposedbydefault=false
       - --providers.docker.network=edge
-      # A directory: the TLS defaults below, plus routes to services on other
-      # machines that docker-compose.override.yml may mount (configure.py does).
+      # A directory shared with the gateway, which writes passkey-gateway.yml
+      # there: its middleware, routes and certificate request. Routes to services
+      # on other machines can be mounted in too (configure.py does).
       - --providers.file.directory=/etc/traefik/dynamic
+      - --providers.file.watch=true
       - --entrypoints.web.address=:80
       - --entrypoints.web.http.redirections.entrypoint.to=websecure
       - --entrypoints.web.http.redirections.entrypoint.scheme=https
@@ -31,18 +36,21 @@ services:
       - --api.dashboard=false
       - --entrypoints.traefik.address=:8080
       # Default-closed: every router on :443 goes through the gateway.
-      - --entrypoints.websecure.http.middlewares=passkey-auth@docker
-      - --entrypoints.websecure.http.tls.certresolver=le
-      - --entrypoints.websecure.http.tls.domains[0].main=${TRAEFIK_CERT_DOMAIN:?set TRAEFIK_CERT_DOMAIN}
-      - --entrypoints.websecure.http.tls.domains[0].sans=*.${TRAEFIK_CERT_DOMAIN}
-      - --certificatesresolvers.le.acme.email=${TRAEFIK_ACME_EMAIL:?set TRAEFIK_ACME_EMAIL}
+      - --entrypoints.websecure.http.middlewares=passkey-auth@file
+      # Certificates. Without TRAEFIK_DNS_PROVIDER: one per host, by TLS-ALPN on
+      # :443 (no credentials). With it: a wildcard by DNS challenge ("le-dns"),
+      # requested on the gateway's routers for TRAEFIK_CERT_DOMAIN (default: the
+      # protected zone) and covering every service one label below it.
+      - --entrypoints.websecure.http.tls.certresolver=le${TRAEFIK_DNS_PROVIDER:+-dns}
+      - --certificatesresolvers.le.acme.email=${TRAEFIK_ACME_EMAIL:-}
       - --certificatesresolvers.le.acme.storage=/letsencrypt/acme.json
       - --certificatesresolvers.le.acme.caserver=${TRAEFIK_ACME_CA_SERVER:-https://acme-v02.api.letsencrypt.org/directory}
-      - --certificatesresolvers.le.acme.dnschallenge.provider=${TRAEFIK_DNS_PROVIDER:?set TRAEFIK_DNS_PROVIDER}
+      - --certificatesresolvers.le.acme.tlschallenge=true
+      - --certificatesresolvers.le-dns.acme.email=${TRAEFIK_ACME_EMAIL:-}
+      - --certificatesresolvers.le-dns.acme.storage=/letsencrypt/acme.json
+      - --certificatesresolvers.le-dns.acme.caserver=${TRAEFIK_ACME_CA_SERVER:-https://acme-v02.api.letsencrypt.org/directory}
+      - --certificatesresolvers.le-dns.acme.dnschallenge.provider=${TRAEFIK_DNS_PROVIDER:-}
     environment:
-      # Read by deploy/traefik/dynamic.yml. Deliberately not named TRAEFIK_*,
-      # which Traefik would try to parse as static configuration.
-      CERT_DOMAIN: ${TRAEFIK_CERT_DOMAIN}
       # DNS challenge credentials. Cloudflare shown; other lego providers take
       # other variables, add them here or in docker-compose.override.yml.
       CF_DNS_API_TOKEN: ${CF_DNS_API_TOKEN:-}
@@ -51,7 +59,7 @@ services:
       - "443:443"
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock:ro
-      - ./deploy/traefik/dynamic.yml:/etc/traefik/dynamic/00-tls.yml:ro
+      - traefik-dynamic:/etc/traefik/dynamic
       - letsencrypt:/letsencrypt
     networks: [edge]
 
@@ -66,7 +74,7 @@ services:
       GATEWAY_COOKIE_DOMAIN: ${GATEWAY_COOKIE_DOMAIN:-}
       GATEWAY_COOKIE_NAME: ${GATEWAY_COOKIE_NAME:-pkg_session}
       GATEWAY_ADMIN_COOKIE_NAME: ${GATEWAY_ADMIN_COOKIE_NAME:-pkg_admin}
-      GATEWAY_FORWARDAUTH_MIDDLEWARE: ${GATEWAY_FORWARDAUTH_MIDDLEWARE:-passkey-auth@docker}
+      GATEWAY_FORWARDAUTH_MIDDLEWARE: ${GATEWAY_FORWARDAUTH_MIDDLEWARE:-passkey-auth@file}
       # Peers whose X-Forwarded-For is believed: Traefik's network (the edge
       # network's subnet; see README), plus any CDN/tunnel ranges in front of it.
       TRUSTED_PROXIES: ${TRUSTED_PROXIES:-172.16.0.0/12}
@@ -80,31 +88,24 @@ services:
       GATEWAY_DEFAULT_MAX_PASSKEYS: ${GATEWAY_DEFAULT_MAX_PASSKEYS:-2}
       ADMIN_LAN_ENABLED: ${ADMIN_LAN_ENABLED:-true}
       ADMIN_PASSWORD: ${ADMIN_PASSWORD:-}
+      # The gateway writes its Traefik routes here, matching the resolvers above.
+      TRAEFIK_DYNAMIC_DIR: /traefik-dynamic
+      TRAEFIK_CERT_RESOLVER: le${TRAEFIK_DNS_PROVIDER:+-dns}
+      TRAEFIK_CERT_WILDCARD: ${TRAEFIK_DNS_PROVIDER:+true}
+      TRAEFIK_CERT_DOMAIN: ${TRAEFIK_CERT_DOMAIN:-}
     volumes:
       - gateway-data:/data
+      - traefik-dynamic:/traefik-dynamic
     # LAN break-glass admin UI. Docker-published ports bypass ufw/firewalld INPUT
     # rules, so bind to a LAN address rather than relying on the host firewall.
     ports:
       - "${ADMIN_LAN_BIND:-127.0.0.1}:8081:8081"
-    labels:
-      - traefik.enable=true
-      - traefik.http.routers.auth.rule=Host(`${GATEWAY_AUTH_HOST}`) && !PathPrefix(`/verify`)
-      - traefik.http.routers.auth.entrypoints=websecure
-      - traefik.http.routers.auth.service=auth
-      - traefik.http.services.auth.loadbalancer.server.port=8080
-      # Admin UI over 443. It enforces its own authorization (session with "*",
-      # then a passkey step-up), so it stays closed even without the middleware.
-      - traefik.http.routers.admin.rule=Host(`${GATEWAY_ADMIN_HOST}`)
-      - traefik.http.routers.admin.entrypoints=websecure
-      - traefik.http.routers.admin.service=admin
-      - traefik.http.services.admin.loadbalancer.server.port=8082
-      - traefik.http.middlewares.passkey-auth.forwardauth.address=http://gateway:8080/verify
-      - traefik.http.middlewares.passkey-auth.forwardauth.authResponseHeaders=Cookie,X-Gateway-User,X-Gateway-Scopes
     networks: [edge]
 
 volumes:
   letsencrypt:
   gateway-data:
+  traefik-dynamic:
 
 networks:
   edge:

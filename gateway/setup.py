@@ -132,6 +132,34 @@ def apply(env: dict[str, str], store: Store, form: dict[str, str]) -> Result | l
     return Result(cfg, invite, admin_name)
 
 
+def traefik_steps(c: Config) -> str:
+    """What is left outside the gateway for its hosts to answer over HTTPS."""
+    hosts = [h for h in (c.auth_host, c.admin_host) if h]
+    if not c.traefik_dynamic_dir:
+        lines = "\n".join([f"GATEWAY_AUTH_HOST={c.auth_host}", f"GATEWAY_ADMIN_HOST={c.admin_host}"])
+        return f"""<h2>Traefik</h2>
+<p>The gateway's routes come from its Docker labels, which read <code>.env</code>. Make sure it
+has these lines, then run <code>docker compose up -d</code>:</p><pre>{escape(lines)}</pre>
+<p class=muted>The link only works once that host answers over HTTPS through Traefik.</p>"""
+    if c.cert_wildcard:
+        records = f"*.{c.cert_domain}"
+        cert = (f"Traefik requests the wildcard certificate <code>*.{escape(c.cert_domain)}</code> "
+                "with the DNS challenge.")
+    else:
+        records = " and ".join(hosts)
+        cert = ("Traefik requests a certificate for each host with the TLS-ALPN challenge, so port "
+                "443 must be reachable from the internet. For a wildcard certificate instead (no "
+                "inbound port needed, host names stay out of certificate logs), set "
+                "<code>TRAEFIK_DNS_PROVIDER</code> and its credentials in <code>.env</code>.")
+    return f"""<h2>Traefik</h2>
+<p>Traefik has the gateway's routes already: the gateway wrote them to its configuration
+directory. What remains:</p>
+<ul><li>DNS: <code>{escape(records)}</code> must point at this server. A wildcard record
+<code>*.{escape(c.cookie_domain)}</code> covers every service you add later.</li>
+<li>{cert}</li></ul>
+<p class=muted>The link works once <code>{escape(c.auth_origin)}</code> answers.</p>"""
+
+
 def setup_url(cfg: Config, token: str) -> str:
     return f"http://localhost:{cfg.admin_lan_listen[1]}/setup?token={token}"
 
@@ -243,19 +271,10 @@ link. It works once, for 7 days, and is shown only now, so copy it:</p>
 <p class=muted>Lost it? <code>gatewayctl list-accounts</code> shows the account's id, and
 <code>gatewayctl issue-invite --account &lt;id&gt; --preapprove</code> issues another (run both
 with <code>docker compose exec gateway</code>).</p>""" if result.invite else "")
-        env_lines = "\n".join([f"GATEWAY_AUTH_HOST={c.auth_host}",
-                               f"GATEWAY_ADMIN_HOST={c.admin_host}",
-                               f"TRAEFIK_CERT_DOMAIN={c.cookie_domain}"])
         return html(f"""<div class=card><h1>Setup saved</h1>
 <p>The gateway is restarting with these settings. Signing in happens at
 <code>{escape(c.auth_origin)}</code>, the admin panel at <code>{escape(c.admin_origin)}</code>.</p>
-{invite}
-<h2>Traefik</h2>
-<p>Traefik's routes for the gateway still come from <code>.env</code>. Make sure it has these lines,
-then run <code>docker compose up -d</code>:</p>
-<pre>{escape(env_lines)}</pre>
-<p class=muted>The link only works once that host answers over HTTPS through Traefik.</p>
-</div>""")
+{invite}{traefik_steps(c)}</div>""")
 
     async def setup_get(request: Request) -> Response:
         given = request.query_params.get("token")

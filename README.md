@@ -38,35 +38,40 @@ by pairing code is optional. Design and rationale: [spec.md](spec.md).
 ## Deploy
 
 ```sh
-python3 configure.py              # asks a few questions, writes the site files
 docker compose up -d --build
-docker compose exec gateway gatewayctl issue-invite --scope '*' --label me --admin
+docker compose logs gateway        # prints the one-time setup link
 ```
 
-`configure.py` (standard library only, Python 3.8+) asks for your domain, DNS provider,
-email and services, derives the rest, checks the result with the gateway's own startup
-validation, and writes `.env` (mode 600), `docker-compose.override.yml`, `config.toml`
-(the first-start seed) and, for services on other machines, `traefik-services.yml`. Re-run
-it to change anything: your previous answers (never the secrets, which stay in `.env`)
-are the defaults, and replaced files are backed up. `--dry-run` shows the files instead.
+That is all the bundled stack needs to start. Without a domain the gateway runs in
+**setup mode**: it lets nothing through and logs a link,
+`http://localhost:8081/setup?token=…` (also in `/data/setup-token` in the container; on a
+headless server, `ssh -L 8081:localhost:8081 <server>` first). The wizard asks for the
+**protected zone**, say `h.example.com`: every service under it is protected, sign-in is
+at `auth.h.example.com`, the admin panel at `admin.h.example.com`, and hosts outside the
+zone are left alone. It creates the first admin and shows that person's passkey invite
+link, optionally sets a break-glass password for the LAN admin, and restarts the gateway
+with the new settings. The gateway then writes its own routes and certificate request into
+Traefik's file provider directory (the shared `traefik-dynamic` volume), so nothing else
+needs editing. What remains is outside the machine: DNS for the zone must point here,
+and, for the default per-host certificates, port 443 must be reachable from the internet
+(see *Certificates*). `gatewayctl settings` shows the stored settings; `--clear` returns
+the next start to setup mode. Details: *Onboarding* in [spec.md](spec.md).
 
-**Setup in the browser** (work in progress, see *Onboarding* in [spec.md](spec.md)). If
-`.env` leaves the gateway's identity (`GATEWAY_RP_ID`, `GATEWAY_AUTH_HOST`,
-`GATEWAY_COOKIE_DOMAIN`, …) blank, the gateway starts in setup mode: it lets nothing
-through and logs a one-time link, `http://localhost:8081/setup?token=…`
-(`docker compose logs gateway`; over SSH, `ssh -L 8081:localhost:8081 <server>`). The
-wizard asks for the protected zone, say `h.example.com`, derives the rest, creates the
-first admin with its invite link and an optional break-glass password, and restarts the
-gateway with those settings. `gatewayctl settings` shows them. For now Traefik's labels still
-read `GATEWAY_AUTH_HOST`, `GATEWAY_ADMIN_HOST` and `TRAEFIK_CERT_DOMAIN` from `.env`, which
-the wizard reminds you of.
+`configure.py` (standard library only, Python 3.8+) is the scripted alternative: it asks
+for your domain, DNS provider, email and services, checks the result with the gateway's
+own startup validation, and writes `.env` (mode 600), `docker-compose.override.yml`,
+`config.toml` (the first-start seed) and, for services on other machines,
+`traefik-services.yml`. Re-run it to change anything: your previous answers (never the
+secrets, which stay in `.env`) are the defaults, and replaced files are backed up.
+`--dry-run` shows the files instead.
 
 To configure by hand instead, copy `.env.example` to `.env`,
 `docker-compose.override.example.yml` to `docker-compose.override.yml` and, optionally,
 `config.example.toml` to `config.toml`, and edit them.
 
-Open the printed link on your device, create the passkey, then sign in at
-`https://$GATEWAY_ADMIN_HOST/`. Everything site-specific lives in `.env` and
+Either way, open the invite link on your device (by hand:
+`docker compose exec gateway gatewayctl issue-invite --scope '*' --label me --admin`),
+create the passkey, then sign in at `https://<admin host>/`. Everything site-specific lives in `.env` and
 `docker-compose.override.yml`, both gitignored; the tracked files contain no domain.
 
 ### Using an existing Traefik
@@ -149,26 +154,30 @@ A service joins by putting a router on the `edge` network with
 `entrypoints=websecure` (see the override example). It is unscoped (only `*` reaches it) until its host is
 given a scope (admin UI → Scopes, or `gatewayctl scopes add`), or put on the public list.
 
-### Certificates: Cloudflare DNS challenge, staging first
+### Certificates
 
-Traefik requests one wildcard certificate, `TRAEFIK_CERT_DOMAIN` + `*.TRAEFIK_CERT_DOMAIN`,
-through the ACME DNS challenge (wildcards keep service names out of certificate
-transparency logs). For Cloudflare:
+**By default** Traefik requests one certificate per host with the TLS-ALPN challenge on
+port 443: no credentials, but :443 must be reachable from the internet, and every host
+name appears in certificate transparency logs. `TRAEFIK_ACME_EMAIL` is optional.
+
+**A wildcard certificate** keeps service names out of those logs and needs no inbound
+port. Set a DNS provider and its credentials; the gateway then requests
+`TRAEFIK_CERT_DOMAIN` + `*.TRAEFIK_CERT_DOMAIN` (default: the protected zone; a wildcard
+covers exactly one label) with the DNS challenge, and every service one label below the
+zone shares it. For Cloudflare:
 
 ```sh
 TRAEFIK_DNS_PROVIDER=cloudflare
-CF_DNS_API_TOKEN=...       # API token with Zone:DNS:Edit on the zone
-TRAEFIK_ACME_EMAIL=admin@example.com
-TRAEFIK_CERT_DOMAIN=example.com
+CF_DNS_API_TOKEN=...       # API token with Zone:DNS:Edit on the zone, held by Traefik only
 TRAEFIK_ACME_CA_SERVER=https://acme-staging-v02.api.letsencrypt.org/directory
 ```
 
-Start on the **staging CA** (as `.env.example` does): Let's Encrypt's production rate
-limits are easy to hit while DNS or tokens are wrong. Once staging issues a certificate,
-remove `TRAEFIK_ACME_CA_SERVER` (production is the default), delete the staging
-`acme.json` (`docker compose down && docker volume rm edge_letsencrypt`) and start again.
-Other lego DNS providers work the same way; add their credential variables to the
-`traefik` service in your override.
+Start on the **staging CA**: Let's Encrypt's production rate limits are easy to hit while
+DNS or tokens are wrong. Once staging issues a certificate, remove
+`TRAEFIK_ACME_CA_SERVER` (production is the default), delete the staging `acme.json`
+(`docker compose down && docker volume rm edge_letsencrypt`) and start again. Other lego
+DNS providers work the same way; add their credential variables to the `traefik` service
+in your override. The gateway itself never sees DNS credentials.
 
 `acme.json` holds the account key and certificates. It lives in the `letsencrypt` named
 volume so it survives container rebuilds; Traefik creates it with mode `600` and refuses
@@ -295,14 +304,14 @@ in the admin UI or with `gatewayctl`.
 
 | Variable | Default | |
 | --- | --- | --- |
-| `GATEWAY_RP_ID` | required | WebAuthn relying party ID; must equal or be a parent of the auth and admin hosts |
+| `GATEWAY_RP_ID` | env or setup | WebAuthn relying party ID; must equal or be a parent of the auth and admin hosts |
 | `GATEWAY_RP_NAME` | RP ID | name shown in passkey prompts |
-| `GATEWAY_AUTH_HOST` | required | login and enrollment host |
-| `GATEWAY_ADMIN_HOST` | required in compose | admin UI host over 443 (inside the RP ID and cookie domain) |
-| `GATEWAY_COOKIE_DOMAIN` | required | session cookie domain; must cover the auth host, admin host and all gated services |
+| `GATEWAY_AUTH_HOST` | env or setup | login and enrollment host |
+| `GATEWAY_ADMIN_HOST` | env or setup | admin UI host over 443 (inside the RP ID and cookie domain) |
+| `GATEWAY_COOKIE_DOMAIN` | env or setup | session cookie domain; must cover the auth host, admin host and all gated services |
 | `GATEWAY_COOKIE_NAME` | `pkg_session` | session cookie |
 | `GATEWAY_ADMIN_COOKIE_NAME` | `pkg_admin` | admin session cookie (host-only) |
-| `GATEWAY_FORWARDAUTH_MIDDLEWARE` | `passkey-auth@docker` | middleware name discovery/lint look for |
+| `GATEWAY_FORWARDAUTH_MIDDLEWARE` | `passkey-auth@docker` (compose: `passkey-auth@file`) | middleware name; the gateway defines it in the file it writes, discovery/lint look for it |
 | `GATEWAY_REDIRECT_DOMAINS` | cookie domain | where `?rd=` may send users after login |
 | `GATEWAY_SESSION_IDLE_DAYS` / `_MAX_DAYS` | `7` / `30` | normal session lifetime |
 | `GATEWAY_RATE_LIMIT_PER_MINUTE` | `20` | passkey login/enrollment, per client IP |
@@ -315,7 +324,7 @@ in the admin UI or with `gatewayctl`.
 | `GATEWAY_DEFAULT_MAX_PASSKEYS` | `2` | default passkey limit for new accounts |
 | `ADMIN_LAN_ENABLED` | `true` | break-glass LAN listener on :8081 |
 | `ADMIN_LAN_BIND` | `127.0.0.1` | host address the LAN port is published on (compose) |
-| `ADMIN_PASSWORD` | — | LAN admin password; required while the LAN listener is on |
+| `ADMIN_PASSWORD` | — | LAN admin password; overrides the one set in setup. With neither, the LAN admin does not start |
 | `TRUSTED_PROXIES` | none (compose: `172.16.0.0/12`) | CIDRs whose forwarding headers are believed |
 | `TRAEFIK_API_URL` | off (compose: `http://traefik:8080`) | discovery source |
 | `TRAEFIK_POLL_SECONDS` | `60` | discovery interval |
@@ -323,11 +332,20 @@ in the admin UI or with `gatewayctl`.
 | `PROTECT_MODE` | `entrypoint` (external compose: `router`) | `entrypoint`: middleware on the whole entrypoint; `router`: opt-in per router, lint enforces the cookie domain |
 | `GATEWAY_DB` | `/data/gateway.db` | SQLite file |
 | `GATEWAY_SEED_CONFIG` | `/config/config.toml` | optional first-start seed |
-| `TRAEFIK_ACME_EMAIL`, `TRAEFIK_CERT_DOMAIN`, `TRAEFIK_DNS_PROVIDER`, `TRAEFIK_ACME_CA_SERVER`, `CF_DNS_API_TOKEN` | | Traefik static config (compose) |
+| `TRAEFIK_DYNAMIC_DIR` | off (compose: `/traefik-dynamic`) | where the gateway writes its Traefik routes and middleware |
+| `GATEWAY_INTERNAL_HOST` | `gateway` | how Traefik reaches the gateway, in that file |
+| `TRAEFIK_ENTRYPOINT` | `websecure` | entrypoint of the gateway's own routes |
+| `TRAEFIK_CERT_RESOLVER` | none (compose: `le`, or `le-dns` with a DNS provider) | certificate resolver on the gateway's routes |
+| `TRAEFIK_CERT_WILDCARD` | `false` (compose: on with a DNS provider) | request `TRAEFIK_CERT_DOMAIN` and `*.TRAEFIK_CERT_DOMAIN` |
+| `TRAEFIK_CERT_DOMAIN` | the cookie domain | the wildcard certificate's domain |
+| `TRAEFIK_ACME_EMAIL`, `TRAEFIK_DNS_PROVIDER`, `TRAEFIK_ACME_CA_SERVER`, `CF_DNS_API_TOKEN` | | Traefik static config (compose); all optional |
 
-The gateway validates identity settings at startup and refuses to start on any mismatch
-(RP ID vs hosts, cookie domain coverage, stored scope patterns outside the cookie domain,
-equal cookie names, missing LAN password).
+The identity settings (`GATEWAY_RP_ID`, `GATEWAY_RP_NAME`, `GATEWAY_AUTH_HOST`,
+`GATEWAY_ADMIN_HOST`, `GATEWAY_COOKIE_DOMAIN`) come from `.env` if set there, otherwise from
+the setup wizard. The gateway validates them at startup (RP ID vs hosts, cookie domain
+coverage, stored scope patterns outside the cookie domain, wildcard coverage). On a
+mismatch it starts in setup mode, or refuses to start if `.env` alone sets them; other
+invalid settings, such as equal cookie names, always refuse to start.
 
 ## More than one gateway under one parent domain
 
