@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
+import hmac
 import json
 import re
 import secrets
@@ -11,6 +12,8 @@ import sqlite3
 import threading
 import time
 from dataclasses import dataclass
+
+SCRYPT = {"n": 2 ** 14, "r": 8, "p": 1}
 
 SCHEMA = """
 -- A person: what they may reach and how many passkeys they may hold.
@@ -776,6 +779,41 @@ class Store:
     def set_meta(self, key: str, value) -> None:
         self.q("INSERT INTO meta (key, value) VALUES (?, ?)"
                " ON CONFLICT(key) DO UPDATE SET value=excluded.value", key, json.dumps(value))
+
+    # ---- settings (setup wizard) -----------------------------------------
+
+    def settings(self) -> dict[str, str]:
+        """Identity settings stored by the setup wizard (env var name -> value)."""
+        return self.get_meta("settings", {})
+
+    def save_settings(self, values: dict[str, str]) -> None:
+        self.set_meta("settings", {k: v for k, v in values.items() if v})
+
+    def clear_settings(self) -> None:
+        self.q("DELETE FROM meta WHERE key='settings'")
+
+    def set_lan_password(self, password: str | None) -> None:
+        """Store the break-glass password as an scrypt hash, or remove it (None)."""
+        if not password:
+            self.q("DELETE FROM meta WHERE key='lan_password'")
+            return
+        salt = secrets.token_bytes(16)
+        digest = hashlib.scrypt(password.encode(), salt=salt, **SCRYPT)
+        self.set_meta("lan_password", f"scrypt${salt.hex()}${digest.hex()}")
+
+    def has_lan_password(self) -> bool:
+        return self.get_meta("lan_password") is not None
+
+    def check_lan_password(self, password: str) -> bool:
+        stored = self.get_meta("lan_password")
+        if not stored:
+            return False
+        _, salt, digest = stored.split("$")
+        got = hashlib.scrypt(password.encode(), salt=bytes.fromhex(salt), **SCRYPT)
+        return hmac.compare_digest(got.hex(), digest)
+
+    def has_admin(self) -> bool:
+        return self.one("SELECT 1 FROM accounts WHERE admin=1 AND revoked=0") is not None
 
     def sync_services(self, routers: list, forwardauth_middlewares: list[dict]) -> None:
         """Upsert every router seen in this poll; mark the rest stale, never delete."""

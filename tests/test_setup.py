@@ -1,0 +1,169 @@
+from __future__ import annotations
+
+import os
+import re
+
+import pytest
+from starlette.testclient import TestClient
+
+from gateway import admin, cli, setup
+from gateway.config import load
+from gateway.store import Store
+
+from .test_cli import redeem
+
+LAN = "http://localhost:8081"
+TOKEN = "setup-token-for-tests"
+
+
+@pytest.fixture
+def bare_env(tmp_path) -> dict[str, str]:
+    """No identity at all: a fresh `docker compose up` without .env."""
+    return {"GATEWAY_DB": str(tmp_path / "gateway.db"), "GATEWAY_SEED_CONFIG": "/nonexistent",
+            "GATEWAY_ADMIN_RATE_LIMIT_PER_MINUTE": "1000", "GATEWAY_RATE_LIMIT_PER_MINUTE": "1000"}
+
+
+@pytest.fixture
+def wizard(bare_env):
+    store = Store(bare_env["GATEWAY_DB"])
+    finished = []
+
+    def make(env=None):
+        env = env or bare_env
+        cfg, problems = load(env, store.settings())
+        app = setup.wizard_app(env, cfg, store, problems, TOKEN, lambda: finished.append(True))
+        return TestClient(app, base_url=LAN, headers={"Origin": LAN}, follow_redirects=False)
+    yield make, store, finished
+    store.db.close()
+
+
+def signed_in(client: TestClient) -> str:
+    """Exchange the token for the setup cookie; returns the form's CSRF token."""
+    r = client.get(f"/setup?token={TOKEN}")
+    assert r.status_code == 303 and r.headers["location"] == "/setup"
+    page = client.get("/setup")
+    assert page.status_code == 200 and "Protected zone" in page.text
+    return re.search(r"name=csrf value='([^']+)'", page.text).group(1)
+
+
+def test_fresh_start_is_setup_mode(bare_env):
+    cfg, problems = load(bare_env)
+    assert problems
+    auth = TestClient(setup.auth_app(cfg))
+    assert auth.get("/verify", headers={"X-Forwarded-Host": "app.example.com"}).status_code == 503
+    assert auth.get("/healthz").status_code == 200
+    assert auth.get("/anything").status_code == 503
+
+
+def test_wizard_needs_the_token(wizard):
+    make, _, _ = wizard
+    c = make()
+    assert c.get("/setup").status_code == 401
+    assert c.get("/setup?token=wrong").status_code == 403
+    assert c.post("/setup", data={"zone": "h.example.com"}).status_code == 401
+    csrf = signed_in(c)
+    assert c.post("/setup", data={"zone": "h.example.com", "csrf": "x"}).status_code == 403
+    assert c.post("/setup", data={"zone": "h.example.com", "csrf": csrf},
+                  headers={"Origin": "https://evil.example.net"}).status_code == 403
+
+
+def test_zone_sets_everything_and_enrolls_the_first_admin(wizard, bare_env):
+    make, store, finished = wizard
+    c = make()
+    csrf = signed_in(c)
+    r = c.post("/setup", data={"csrf": csrf, "zone": "H.Example.com", "admin_name": "Jo",
+                               "password": "correct horse battery", "password2": "correct horse battery"})
+    assert r.status_code == 200, r.text
+    assert finished == [True]
+    assert store.settings() == {
+        "GATEWAY_RP_ID": "h.example.com", "GATEWAY_COOKIE_DOMAIN": "h.example.com",
+        "GATEWAY_AUTH_HOST": "auth.h.example.com", "GATEWAY_ADMIN_HOST": "admin.h.example.com",
+        "GATEWAY_RP_NAME": "h.example.com"}
+    link = re.search(r"https://auth\.h\.example\.com/enroll#[\w-]+", r.text).group(0)
+    assert "GATEWAY_AUTH_HOST=auth.h.example.com" in r.text
+
+    # The wizard is closed once setup is saved, even with the old cookie.
+    assert c.get("/setup").status_code == 401
+
+    cfg, problems = load(bare_env, store.settings())
+    assert problems == []
+    _, resp = redeem(cfg, store, link)
+    assert resp.status_code == 200, resp.text
+    acct = store.q("SELECT * FROM accounts WHERE name='Jo'")[0]
+    assert acct["admin"] == 1 and acct["scopes"] == "*"
+    assert store.q("SELECT status FROM credentials")[0]["status"] == "approved"
+
+    # The break-glass password works on the LAN admin.
+    lan = TestClient(admin.create_app(cfg, store, "lan"), base_url=LAN, headers={"Origin": LAN},
+                     follow_redirects=False)
+    assert lan.post("/login", data={"password": "wrong password!!"}).status_code == 401
+    assert lan.post("/login", data={"password": "correct horse battery"}).status_code == 303
+
+
+def test_problems_are_shown_and_nothing_is_stored(wizard):
+    make, store, finished = wizard
+    c = make()
+    csrf = signed_in(c)
+    for data, fragment in [
+        ({"zone": ""}, "Enter the protected zone"),
+        ({"zone": "h.example.com", "GATEWAY_AUTH_HOST": "auth.example.org"}, "suffix of"),
+        ({"zone": "https://h.example.com"}, "not a lowercase hostname"),
+        ({"zone": "h.example.com", "admin_name": ""}, "name for the first admin"),
+        ({"zone": "h.example.com", "password": "short", "password2": "short"}, "at least 12"),
+        ({"zone": "h.example.com", "password": "a" * 12, "password2": "b" * 12}, "differ"),
+    ]:
+        r = c.post("/setup", data={"csrf": csrf, "admin_name": "Jo", **data})
+        assert r.status_code == 400 and fragment in r.text, (data, r.text)
+        assert "password" not in data or data["password"] not in r.text
+    assert store.settings() == {} and not store.has_admin() and finished == []
+
+
+def test_environment_values_are_locked(wizard, bare_env):
+    make, store, _ = wizard
+    env = {**bare_env, "GATEWAY_RP_NAME": "Home"}
+    c = make(env)
+    csrf = signed_in(c)
+    assert "set by GATEWAY_RP_NAME" in c.get("/setup").text
+    r = c.post("/setup", data={"csrf": csrf, "zone": "h.example.com", "admin_name": "Jo",
+                               "GATEWAY_RP_NAME": "Ignored"})
+    assert r.status_code == 200
+    assert "GATEWAY_RP_NAME" not in store.settings()
+    cfg, _ = load(env, store.settings())
+    assert cfg.rp_name == "Home"
+
+
+def test_existing_admin_is_kept(wizard):
+    make, store, _ = wizard
+    store.create_account("Old", "*", 2, None, admin=True)
+    c = make()
+    csrf = signed_in(c)
+    r = c.post("/setup", data={"csrf": csrf, "zone": "h.example.com"})
+    assert r.status_code == 200 and "/enroll#" not in r.text
+    assert store.q("SELECT COUNT(*) AS n FROM accounts")[0]["n"] == 1
+
+
+def test_token_file(bare_env, tmp_path):
+    cfg, problems = load(bare_env)
+    setup.announce(cfg, problems, TOKEN)
+    path = tmp_path / "setup-token"
+    assert path.read_text().strip() == TOKEN and (os.stat(path).st_mode & 0o077) == 0
+    setup.remove_token(cfg)
+    assert not path.exists()
+
+
+def test_cli_settings(bare_env, capsys):
+    assert cli.main(["list-accounts"], bare_env) == 2
+    assert "not set up" in capsys.readouterr().err
+    store = Store(bare_env["GATEWAY_DB"])
+    store.save_settings({"GATEWAY_RP_ID": "h.example.com", "GATEWAY_COOKIE_DOMAIN": "h.example.com",
+                         "GATEWAY_AUTH_HOST": "auth.h.example.com"})
+    store.db.close()
+    env = {**bare_env, "GATEWAY_ADMIN_HOST": "admin.h.example.com"}
+    assert cli.main(["settings"], env) == 0
+    out = capsys.readouterr().out
+    assert re.search(r"GATEWAY_AUTH_HOST\s+auth\.h\.example\.com\s+setup", out)
+    assert re.search(r"GATEWAY_ADMIN_HOST\s+admin\.h\.example\.com\s+environment", out)
+    assert cli.main(["list-accounts"], env) == 0
+    assert cli.main(["settings", "--clear"], env) == 0
+    capsys.readouterr()
+    assert cli.main(["list-accounts"], env) == 2

@@ -1,5 +1,8 @@
-"""Gateway configuration. Identity and routing come from the environment and are
-validated at startup; the gateway refuses to start on any mismatch."""
+"""Gateway configuration. The identity settings (IDENTITY_VARS) come from the
+environment if set there, else from the database, where the setup wizard stores
+them; everything else comes from the environment. Invalid non-identity settings
+refuse to start; an incomplete or inconsistent identity starts setup mode, unless
+the environment alone configures it (see load)."""
 
 from __future__ import annotations
 
@@ -13,6 +16,11 @@ DAY = 86400
 HOSTNAME_RE = re.compile(r"^(?=.{1,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*$")
 PROTECT_MODES = ("entrypoint", "router")
 COOKIE_NAME_RE = re.compile(r"^[A-Za-z0-9_\-]{1,64}$")
+# Settable in the setup wizard; a non-blank environment value always wins.
+IDENTITY_VARS = ("GATEWAY_RP_ID", "GATEWAY_RP_NAME", "GATEWAY_AUTH_HOST", "GATEWAY_ADMIN_HOST",
+                 "GATEWAY_COOKIE_DOMAIN")
+# Set together in the environment, these mean a deployment configured by hand.
+HAND_CONFIGURED = {"GATEWAY_RP_ID", "GATEWAY_AUTH_HOST", "GATEWAY_COOKIE_DOMAIN"}
 
 
 def within(host: str, domain: str) -> bool:
@@ -87,6 +95,11 @@ class Config:
 
     def problems(self) -> list[str]:
         """Every configuration mismatch, as human-readable lines. Empty means valid."""
+        return self.identity_problems() + self.other_problems()
+
+    def identity_problems(self) -> list[str]:
+        """Mismatches among the identity settings (and the redirect domains, which
+        must lie inside the cookie domain)."""
         out = []
         names = {"GATEWAY_RP_ID": self.rp_id, "GATEWAY_AUTH_HOST": self.auth_host,
                  "GATEWAY_COOKIE_DOMAIN": self.cookie_domain}
@@ -118,6 +131,10 @@ class Config:
             if not within(d, self.cookie_domain):
                 out.append(f"redirect domain {d} is outside GATEWAY_COOKIE_DOMAIN="
                            f"{self.cookie_domain}; a login there could never carry a session")
+        return out
+
+    def other_problems(self) -> list[str]:
+        out = []
         for var, value in (("GATEWAY_COOKIE_NAME", self.cookie_name),
                            ("GATEWAY_ADMIN_COOKIE_NAME", self.admin_cookie_name)):
             if not COOKIE_NAME_RE.match(value):
@@ -128,8 +145,6 @@ class Config:
             out.append(f"PROTECT_MODE={self.protect_mode!r} must be one of: {', '.join(PROTECT_MODES)}")
         if self.scheme not in ("https", "http"):
             out.append("GATEWAY_SCHEME must be https (or http for local testing only)")
-        if self.admin_lan_enabled and not self.admin_password:
-            out.append("ADMIN_PASSWORD must be set while ADMIN_LAN_ENABLED is true")
         if self.self_invite_ttl < 60 or self.self_invite_ttl > DAY:
             out.append("GATEWAY_SELF_INVITE_MINUTES must be between 1 and 1440")
         if self.default_max_passkeys < 1:
@@ -229,8 +244,29 @@ def read_seed(path: str) -> dict:
         return {}
 
 
-def load(env: dict[str, str] | None = None) -> Config:
-    cfg = from_env(env)
-    problems = cfg.problems()
-    refuse(problems)
-    return cfg
+def env_identity(env: dict[str, str]) -> dict[str, str]:
+    """The identity settings the environment sets (non-blank), which lock them."""
+    return {k: env[k].strip() for k in IDENTITY_VARS if (env.get(k) or "").strip()}
+
+
+def merged_env(env: dict[str, str], settings: dict[str, str]) -> dict[str, str]:
+    """The environment, with identity settings it leaves blank taken from the database."""
+    out = dict(env)
+    for k in IDENTITY_VARS:
+        if not (env.get(k) or "").strip() and settings.get(k):
+            out[k] = settings[k]
+    return out
+
+
+def load(env: dict[str, str] | None = None,
+         settings: dict[str, str] | None = None) -> tuple[Config, list[str]]:
+    """(config, identity problems). Problems mean setup mode. Refuses to start on
+    invalid non-identity settings, and on identity problems when the environment
+    alone configures the identity (nothing a wizard could fix)."""
+    env = dict(os.environ if env is None else env)
+    cfg = from_env(merged_env(env, settings or {}))
+    refuse(cfg.other_problems())
+    problems = cfg.identity_problems()
+    if problems and HAND_CONFIGURED <= env_identity(env).keys():
+        refuse(problems)
+    return cfg, problems

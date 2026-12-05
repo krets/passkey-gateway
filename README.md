@@ -50,6 +50,17 @@ validation, and writes `.env` (mode 600), `docker-compose.override.yml`, `config
 it to change anything: your previous answers (never the secrets, which stay in `.env`)
 are the defaults, and replaced files are backed up. `--dry-run` shows the files instead.
 
+**Setup in the browser** (work in progress, see *Onboarding* in [spec.md](spec.md)). If
+`.env` leaves the gateway's identity (`GATEWAY_RP_ID`, `GATEWAY_AUTH_HOST`,
+`GATEWAY_COOKIE_DOMAIN`, …) blank, the gateway starts in setup mode: it lets nothing
+through and logs a one-time link, `http://localhost:8081/setup?token=…`
+(`docker compose logs gateway`; over SSH, `ssh -L 8081:localhost:8081 <server>`). The
+wizard asks for the protected zone, say `h.example.com`, derives the rest, creates the
+first admin with its invite link and an optional break-glass password, and restarts the
+gateway with those settings. `gatewayctl settings` shows them. For now Traefik's labels still
+read `GATEWAY_AUTH_HOST`, `GATEWAY_ADMIN_HOST` and `TRAEFIK_CERT_DOMAIN` from `.env`, which
+the wizard reminds you of.
+
 To configure by hand instead, copy `.env.example` to `.env`,
 `docker-compose.override.example.yml` to `docker-compose.override.yml` and, optionally,
 `config.example.toml` to `config.toml`, and edit them.

@@ -1307,8 +1307,9 @@ are still stripped before the backend.</p>
             return lan_login_form("Too many attempts. Wait a minute.")
         form_data = await request.form()
         ua = request.headers.get("user-agent", "")
-        if not hmac.compare_digest(str(form_data.get("password", "")).encode(),
-                                   cfg.admin_password.encode()):
+        given = str(form_data.get("password", ""))
+        if not (hmac.compare_digest(given.encode(), cfg.admin_password.encode())
+                if cfg.admin_password else store.check_lan_password(given)):
             store.audit("lan", "lan.login_failed", None, ip=ip(request), user_agent=ua)
             return lan_login_form("Wrong password.")
         token, _ = store.create_admin_session("lan", LAN_TTL)

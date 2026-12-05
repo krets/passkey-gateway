@@ -27,7 +27,8 @@ def test_within_requires_label_boundary():
 
 def test_valid_config():
     assert problems() == []
-    cfg = load(BASE)
+    cfg, setup_problems = load(BASE)
+    assert setup_problems == []
     assert cfg.rp_name == "example.com"
     assert cfg.redirect_domains == ["example.com"]
     assert cfg.cookie_name == "pkg_session" and cfg.admin_cookie_name == "pkg_admin"
@@ -52,17 +53,45 @@ def test_nested_gateway_config_is_valid():
     ({"GATEWAY_ADMIN_COOKIE_NAME": "pkg_session"}, "must differ"),
     ({"GATEWAY_COOKIE_NAME": "bad name;"}, "not a valid cookie name"),
     ({"GATEWAY_REDIRECT_DOMAINS": "example.org"}, "outside GATEWAY_COOKIE_DOMAIN"),
-    ({"ADMIN_PASSWORD": ""}, "ADMIN_PASSWORD must be set"),
 ])
 def test_mismatches_are_rejected(overrides, fragment):
     found = problems(**overrides)
     assert any(fragment in p for p in found), found
 
 
-def test_lan_admin_disabled_needs_no_password():
-    assert problems(ADMIN_PASSWORD="", ADMIN_LAN_ENABLED="false") == []
+def test_lan_admin_needs_no_password_in_the_environment():
+    # Setup can store one; without either, the LAN admin simply does not start.
+    assert problems(ADMIN_PASSWORD="") == []
 
 
 def test_load_refuses_to_start(tmp_path):
     with pytest.raises(SystemExit, match="Refusing to start"):
         load({**BASE, "GATEWAY_RP_ID": "example.org"})
+
+
+def test_settings_fill_what_the_environment_leaves_blank():
+    stored = {"GATEWAY_RP_ID": "h.example.com", "GATEWAY_AUTH_HOST": "auth.h.example.com",
+              "GATEWAY_ADMIN_HOST": "admin.h.example.com", "GATEWAY_COOKIE_DOMAIN": "h.example.com"}
+    cfg, setup_problems = load({"GATEWAY_RP_ID": "", "ADMIN_PASSWORD": "x"}, stored)
+    assert setup_problems == [] and cfg.auth_host == "auth.h.example.com"
+    assert cfg.redirect_domains == ["h.example.com"] and cfg.rp_name == "h.example.com"
+
+
+def test_environment_wins_over_settings():
+    cfg, setup_problems = load(BASE, {"GATEWAY_AUTH_HOST": "auth.h.example.com"})
+    assert setup_problems == [] and cfg.auth_host == "auth.example.com"
+
+
+def test_incomplete_identity_means_setup_mode():
+    cfg, setup_problems = load({})
+    assert any("GATEWAY_RP_ID must be set" in p for p in setup_problems)
+    # Partly configured by settings, inconsistent: setup mode too, not a refusal.
+    _, setup_problems = load({}, {"GATEWAY_RP_ID": "example.org",
+                                  "GATEWAY_AUTH_HOST": "auth.example.com",
+                                  "GATEWAY_COOKIE_DOMAIN": "example.com"})
+    assert any("suffix of GATEWAY_AUTH_HOST" in p for p in setup_problems)
+
+
+def test_non_identity_problems_always_refuse():
+    with pytest.raises(SystemExit, match="cookie name"):
+        load({"GATEWAY_COOKIE_NAME": "bad name;"})

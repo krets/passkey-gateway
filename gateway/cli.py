@@ -23,7 +23,7 @@ import re
 import sys
 import time
 
-from .config import from_env, refuse
+from .config import IDENTITY_VARS, env_identity, from_env, load
 from .discovery import Discovery, lint
 from .store import Store, normalize_scopes, now
 
@@ -107,6 +107,11 @@ def parser() -> argparse.ArgumentParser:
     sub.add_parser("lint", help="check Traefik routers against the gateway; exit 1 on findings "
                    "(PROTECT_MODE=router: on errors only)")
 
+    s = sub.add_parser("settings", help="the identity settings and where each comes from; "
+                       "--clear forgets the ones the setup wizard stored")
+    s.add_argument("--clear", action="store_true",
+                   help="the next start runs setup mode (unless the environment sets them)")
+
     s = sub.add_parser("audit", help="show the audit log")
     s.add_argument("--since", type=duration, default=None, help="e.g. 24h")
     s.add_argument("--json", action="store_true")
@@ -115,9 +120,9 @@ def parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None, env: dict[str, str] | None = None) -> int:
     args = parser().parse_args(argv)
-    cfg = from_env(os.environ if env is None else env)
-    refuse(cfg.problems())
-    store = Store(cfg.db_path)
+    env = dict(os.environ if env is None else env)
+    store = Store(from_env(env).db_path)
+    cfg, problems = load(env, store.settings())
     out = sys.stdout
 
     def audit(action: str, target: str | None = None, before=None, after=None) -> None:
@@ -128,6 +133,26 @@ def main(argv: list[str] | None = None, env: dict[str, str] | None = None) -> in
         return 2
 
     try:
+        if args.cmd == "settings":
+            locked, stored = env_identity(env), store.settings()
+            if args.clear:
+                if not stored:
+                    return fail("no settings stored by setup")
+                store.clear_settings()
+                audit("settings.clear", None, before=stored)
+                print("cleared; the next start runs setup mode unless the environment sets "
+                      "the identity", file=out)
+                return 0
+            rows = [[k, locked.get(k) or stored.get(k) or "-",
+                     "environment" if k in locked else "setup" if k in stored else "unset"]
+                    for k in IDENTITY_VARS]
+            print(table(rows, ["SETTING", "VALUE", "FROM"]), file=out)
+            for p in problems:
+                print(f"problem: {p}", file=out)
+            return 0
+        if problems:
+            return fail("the gateway is not set up yet; finish setup in the wizard "
+                        "(docker compose logs gateway shows its link)")
         if args.cmd == "issue-invite":
             if args.account is not None:
                 if args.scope or args.max_passkeys or args.access or args.admin:

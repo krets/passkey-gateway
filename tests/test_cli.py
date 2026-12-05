@@ -37,11 +37,12 @@ def redeem(cfg, store, link: str):
     """Enroll a fresh soft authenticator through an invite link. Returns (device, response)."""
     token = link.strip().split("#", 1)[1]
     dev = SoftAuthenticator(cfg.rp_id)
-    auth = TestClient(public.create_app(cfg, store), base_url=AUTH)
+    auth = TestClient(public.create_app(cfg, store), base_url=cfg.auth_origin)
     opts = auth.post("/api/enroll/options", json={"token": token})
     if opts.status_code != 200:
         return dev, opts
-    return dev, auth.post("/api/enroll/verify", json={"credential": dev.register(opts.json(), AUTH)})
+    return dev, auth.post("/api/enroll/verify",
+                          json={"credential": dev.register(opts.json(), cfg.auth_origin)})
 
 
 def test_recovery_invite_end_to_end(ctl, cfg, store):
