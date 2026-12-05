@@ -6,7 +6,7 @@ import re
 import pytest
 from starlette.testclient import TestClient
 
-from gateway import admin, checks, cli, setup
+from gateway import admin, checks, cli, detect, setup
 from gateway.config import load
 from gateway.store import Store
 
@@ -28,6 +28,8 @@ def no_dns(monkeypatch):
     """The wizard runs the DNS checks on its last page; no real lookups in tests."""
     monkeypatch.setattr(checks, "resolve", lambda host: checks.Lookup([], "does not exist in DNS"))
     monkeypatch.setattr(checks, "caa_problem", lambda domain, wildcard: None)
+    monkeypatch.setattr(detect, "detect", lambda cfg, api_url="": detect.Traefik(
+        api_url or "http://traefik:8080", error="URLError: no such host"))
 
 
 @pytest.fixture
@@ -187,3 +189,45 @@ def test_bundled_stack_needs_only_dns(wizard, bare_env, tmp_path):
     assert "auth.h.example.com and admin.h.example.com" in r.text and "TLS-ALPN" in r.text
     assert "GATEWAY_AUTH_HOST=" not in r.text
     assert "auth.h.example.com does not exist in DNS" in r.text
+
+
+def fake_traefik(api_url: str = "http://traefik:8080") -> detect.Traefik:
+    from gateway.discovery import parse_routers
+    raw = [{"name": n, "rule": f"Host(`{h}`)", "entryPoints": ["https"], "middlewares": mw,
+            "status": "enabled", "provider": "docker", "service": n.split("@")[0],
+            "tls": {"certResolver": "myresolver"}}
+           for n, h, mw in [("wiki@docker", "wiki.h.example.com", []),
+                            ("blog@docker", "blog.example.com", [])]]
+    return detect.Traefik(api_url, version="3.7.19", entrypoint="https", entrypoints=["http", "https"],
+                          resolver="myresolver", providers=["Docker", "File"],
+                          routers=parse_routers(raw, "passkey-auth@docker"))
+
+
+def test_existing_traefik_gets_a_snippet(wizard, bare_env, monkeypatch):
+    make, store, _ = wizard
+    monkeypatch.setattr(detect, "detect", lambda cfg, api_url="": fake_traefik(api_url or "http://traefik:8080"))
+    env = {**bare_env, "PROTECT_MODE": "router"}
+    c = make(env)
+    csrf = signed_in(c)
+    page = c.get("/setup").text
+    assert "Traefik 3.7.19" in page and "<code>https</code>" in page and "myresolver" in page
+    r = c.post("/setup", data={"csrf": csrf, "zone": "h.example.com", "admin_name": "Jo",
+                               "TRAEFIK_API_URL": "http://proxy:8080"})
+    assert r.status_code == 200, r.text
+    for line in ("GATEWAY_AUTH_HOST=auth.h.example.com", "TRAEFIK_ENTRYPOINT=https",
+                 "TRAEFIK_CERT_RESOLVER=myresolver"):
+        assert line in r.text
+    assert "wiki.h.example.com is in h.example.com but the router lacks passkey-auth" in r.text
+    assert "blog" not in r.text                      # outside the zone, not gated: left alone
+    assert store.settings()["TRAEFIK_API_URL"] == "http://proxy:8080"
+    cfg, _ = load(env, store.settings())
+    assert cfg.traefik_api_url == "http://proxy:8080"
+
+
+def test_traefik_api_address_is_validated(wizard):
+    make, store, _ = wizard
+    c = make()
+    csrf = signed_in(c)
+    r = c.post("/setup", data={"csrf": csrf, "zone": "h.example.com", "admin_name": "Jo",
+                               "TRAEFIK_API_URL": "traefik:8080"})
+    assert r.status_code == 400 and "starts with http://" in r.text and store.settings() == {}

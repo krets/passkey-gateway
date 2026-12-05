@@ -19,6 +19,9 @@ COOKIE_NAME_RE = re.compile(r"^[A-Za-z0-9_\-]{1,64}$")
 # Settable in the setup wizard; a non-blank environment value always wins.
 IDENTITY_VARS = ("GATEWAY_RP_ID", "GATEWAY_RP_NAME", "GATEWAY_AUTH_HOST", "GATEWAY_ADMIN_HOST",
                  "GATEWAY_COOKIE_DOMAIN")
+# Everything the setup wizard can store: the identity, plus where Traefik's API is
+# (detected by the wizard on an existing Traefik).
+SETTINGS_VARS = IDENTITY_VARS + ("TRAEFIK_API_URL",)
 # Set together in the environment, these mean a deployment configured by hand.
 HAND_CONFIGURED = {"GATEWAY_RP_ID", "GATEWAY_AUTH_HOST", "GATEWAY_COOKIE_DOMAIN"}
 
@@ -281,15 +284,15 @@ def read_seed(path: str) -> dict:
         return {}
 
 
-def env_identity(env: dict[str, str]) -> dict[str, str]:
-    """The identity settings the environment sets (non-blank), which lock them."""
-    return {k: env[k].strip() for k in IDENTITY_VARS if (env.get(k) or "").strip()}
+def env_settings(env: dict[str, str]) -> dict[str, str]:
+    """The wizard's settings that the environment sets (non-blank), which lock them."""
+    return {k: env[k].strip() for k in SETTINGS_VARS if (env.get(k) or "").strip()}
 
 
 def merged_env(env: dict[str, str], settings: dict[str, str]) -> dict[str, str]:
-    """The environment, with identity settings it leaves blank taken from the database."""
+    """The environment, with wizard settings it leaves blank taken from the database."""
     out = dict(env)
-    for k in IDENTITY_VARS:
+    for k in SETTINGS_VARS:
         if not (env.get(k) or "").strip() and settings.get(k):
             out[k] = settings[k]
     return out
@@ -304,6 +307,6 @@ def load(env: dict[str, str] | None = None,
     cfg = from_env(merged_env(env, settings or {}))
     refuse(cfg.other_problems())
     problems = cfg.identity_problems()
-    if problems and HAND_CONFIGURED <= env_identity(env).keys():
+    if problems and HAND_CONFIGURED <= env_settings(env).keys():
         refuse(problems)
     return cfg, problems

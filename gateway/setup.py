@@ -25,8 +25,9 @@ from starlette.requests import Request
 from starlette.responses import HTMLResponse, PlainTextResponse, RedirectResponse, Response
 from starlette.routing import Route
 
-from . import checks, pages
-from .config import Config, env_identity, from_env, merged_env
+from . import checks, detect, pages
+from .config import Config, env_settings, from_env, merged_env
+from .discovery import lint
 from .public import RateLimit
 from .store import Store
 
@@ -86,14 +87,19 @@ class Result:
     cfg: Config
     invite: str | None
     admin_name: str
+    traefik: detect.Traefik | None = None   # an existing Traefik, as detected
 
 
-def apply(env: dict[str, str], store: Store, form: dict[str, str]) -> Result | list[str]:
+def apply(env: dict[str, str], store: Store, form: dict[str, str],
+          traefik: detect.Traefik | None = None) -> Result | list[str]:
     """Validate the wizard's form and, if it is consistent, store it. Returns the
-    problems otherwise; nothing is written then."""
-    locked = env_identity(env)
+    problems otherwise; nothing is written then. `traefik` is what detection found
+    on an existing Traefik; its API address is stored for discovery."""
+    locked = env_settings(env)
     zone = form.get("zone", "")
     values = derive(zone, {k: form.get(k, "") for k in ADVANCED})
+    if traefik is not None and traefik.found:
+        values["TRAEFIK_API_URL"] = traefik.api_url
     values = {k: v for k, v in values.items() if k not in locked}
     cfg = from_env(merged_env(env, values))
     problems = cfg.identity_problems()
@@ -129,17 +135,67 @@ def apply(env: dict[str, str], store: Store, form: dict[str, str]) -> Result | l
         invite = f"{cfg.auth_origin}/enroll#{token}"
         store.audit("setup", "account.create", admin_name, None,
                     {"scopes": "*", "admin": True}, account_id=account)
-    return Result(cfg, invite, admin_name)
+    return Result(cfg, invite, admin_name, traefik)
 
 
-def traefik_steps(c: Config) -> str:
+def traefik_summary(t: detect.Traefik | None) -> str:
+    """What detection found on an existing Traefik, for the form page."""
+    if t is None:
+        return ""
+    if not t.found:
+        return f"""<p><span class='pill warning'>not found</span> No Traefik API answered at
+<code>{escape(t.api_url)}</code> ({escape(t.error)}). Give its address below if it runs under
+another name. Without it the gateway still works, but cannot read your entrypoint and
+certificate resolver or check your routers. The API must be on an internal entrypoint
+(<code>--api=true --api.insecure=true</code>, never published).</p>"""
+    labels = ("" if t.reads_labels else "<p class=err>This Traefik does not read Docker labels "
+              "(<code>providers.docker</code>), which the gateway's routes and middleware use.</p>")
+    return f"""<p><span class='pill ok'>found</span> Traefik {escape(t.version)} at
+<code>{escape(t.api_url)}</code>: HTTPS entrypoint <code>{escape(t.entrypoint or "?")}</code>,
+certificate resolver <code>{escape(t.resolver or "none in use")}</code>, {len(t.routers)} routers,
+providers {escape(", ".join(t.providers) or "none")}.</p>{labels}"""
+
+
+def env_snippet(c: Config, env: dict[str, str], t: detect.Traefik | None) -> list[str]:
+    """The .env lines an existing Traefik's labels need, from what was detected."""
+    lines = [f"GATEWAY_AUTH_HOST={c.auth_host}", f"GATEWAY_ADMIN_HOST={c.admin_host}"]
+    if t is not None and t.found:
+        if t.entrypoint and t.entrypoint != (env.get("TRAEFIK_ENTRYPOINT") or "websecure"):
+            lines.append(f"TRAEFIK_ENTRYPOINT={t.entrypoint}")
+        if t.resolver and t.resolver != env.get("TRAEFIK_CERT_RESOLVER"):
+            lines.append(f"TRAEFIK_CERT_RESOLVER={t.resolver}")
+        if (any(m.split("@")[0] == c.forwardauth_middleware.split("@")[0] for m in t.entrypoint_middlewares)
+                and c.protect_mode != "entrypoint"):
+            lines.append("PROTECT_MODE=entrypoint")
+    return lines
+
+
+def traefik_steps(c: Config, env: dict[str, str] | None = None, t: detect.Traefik | None = None,
+                  store: Store | None = None) -> str:
     """What is left outside the gateway for its hosts to answer over HTTPS."""
     hosts = [h for h in (c.auth_host, c.admin_host) if h]
     if not c.traefik_dynamic_dir:
-        lines = "\n".join([f"GATEWAY_AUTH_HOST={c.auth_host}", f"GATEWAY_ADMIN_HOST={c.admin_host}"])
+        lines = "\n".join(env_snippet(c, env or {}, t))
+        fixes = ""
+        if t is not None and t.found and store is not None:
+            found = [f for f in lint(t.routers, store.load_policy((c.auth_host, c.admin_host)), c)
+                     if f.kind in ("ungated", "bypass", "outside-zone")]
+            if found:
+                fixes = ("<p>Routers on your Traefik that serve the zone without a login, or "
+                         "carry it where it cannot work:</p><ul class=checks>"
+                         + "".join(f"<li><code>{escape(f.router)}</code>: {escape(f.message)}</li>"
+                                   for f in found) + "</ul>")
+            elif c.protect_mode == "router":
+                fixes = (f"<p class=muted>No router serves {escape(c.cookie_domain)} yet. To protect "
+                         "a service, add <code>traefik.http.routers.&lt;name&gt;.middlewares="
+                         f"{escape(c.forwardauth_middleware)}</code> to its labels.</p>")
+        stored_api = (f"<p class=muted>The gateway will read Traefik's API at "
+                      f"<code>{escape(t.api_url)}</code> to check your routers.</p>"
+                      if t is not None and t.found else "")
         return f"""<h2>Traefik</h2>
-<p>The gateway's routes come from its Docker labels, which read <code>.env</code>. Make sure it
-has these lines, then run <code>docker compose up -d</code>:</p><pre>{escape(lines)}</pre>
+<p>The gateway's routes come from its Docker labels, which read <code>.env</code>. Add these
+lines to it, then run <code>docker compose up -d</code>:</p><pre>{escape(lines)}</pre>
+{stored_api}{fixes}
 <p class=muted>The link only works once that host answers over HTTPS through Traefik.</p>"""
     if c.cert_wildcard:
         records = f"*.{c.cert_domain}"
@@ -227,10 +283,16 @@ def wizard_app(env: dict[str, str], cfg: Config, store: Store, problems: list[st
         ph = f" placeholder='{escape(placeholder)}'" if placeholder else ""
         return f"{label}<input id={var} name={var} value='{escape(value)}'{ph}>"
 
+    external = not cfg.traefik_dynamic_dir
+
+    def api_url_of(form: dict[str, str]) -> str:
+        return (env_settings(env).get("TRAEFIK_API_URL") or form.get("TRAEFIK_API_URL", "").strip()
+                or store.settings().get("TRAEFIK_API_URL", ""))
+
     def form_page(csrf: str, form: dict[str, str] | None = None, errors: list[str] | None = None,
-                  status: int = 200) -> HTMLResponse:
+                  status: int = 200, traefik: detect.Traefik | None = None) -> HTMLResponse:
         form = form or {}
-        locked = env_identity(env)
+        locked = env_settings(env)
         stored = store.settings()
         zone = form.get("zone") if form else (
             stored.get("GATEWAY_COOKIE_DOMAIN") or locked.get("GATEWAY_COOKIE_DOMAIN")
@@ -260,6 +322,7 @@ are left alone. Use a subdomain you keep for protected services, not your whole 
 <details{open_adv}><summary>Advanced</summary>
 <p class=muted>Leave blank to derive from the zone. Changing the passkey domain later
 invalidates every passkey.</p>{advanced}</details>
+{traefik_section(form, traefik)}
 <h2>People</h2>{admin}
 <h2>Break-glass password</h2>
 <p class=muted>Optional. Signs in to this LAN admin page (port {cfg.admin_lan_listen[1]}) when no
@@ -273,6 +336,20 @@ autocomplete=new-password>
 <br><br><button class=primary>Save and finish setup</button>
 </form></div>""", status)
 
+    def traefik_section(form: dict[str, str], traefik: detect.Traefik | None) -> str:
+        if not external:
+            return ""
+        locked = env_settings(env)
+        if "TRAEFIK_API_URL" in locked:
+            api = (f"<label>Traefik API</label><input value='{escape(locked['TRAEFIK_API_URL'])}' "
+                   f"readonly disabled> {locked_note('TRAEFIK_API_URL')}")
+        else:
+            value = form.get("TRAEFIK_API_URL") or (traefik.api_url if traefik else "")
+            api = ("<label for=TRAEFIK_API_URL>Traefik API</label><input id=TRAEFIK_API_URL "
+                   f"name=TRAEFIK_API_URL value='{escape(value)}' "
+                   f"placeholder='{escape(detect.CANDIDATES[0])}'>")
+        return f"<h2>Your Traefik</h2>{traefik_summary(traefik)}{api}"
+
     def done_page(result: Result, found: list) -> HTMLResponse:
         c = result.cfg
         invite = (f"""<p>Create the passkey for <strong>{escape(result.admin_name)}</strong> with this
@@ -284,7 +361,7 @@ with <code>docker compose exec gateway</code>).</p>""" if result.invite else "")
         return html(f"""<div class=card><h1>Setup saved</h1>
 <p>The gateway is restarting with these settings. Signing in happens at
 <code>{escape(c.auth_origin)}</code>, the admin panel at <code>{escape(c.admin_origin)}</code>.</p>
-{invite}{traefik_steps(c)}{dns_report(c, found)}</div>""")
+{invite}{traefik_steps(c, env, result.traefik, store)}{dns_report(c, found)}</div>""")
 
     async def setup_get(request: Request) -> Response:
         given = request.query_params.get("token")
@@ -306,7 +383,8 @@ current one. Run <code>docker compose logs gateway</code> for the current link.<
             return html("""<div class=card><h1>Gateway setup</h1><p>Open the setup link from the log:
 <code>docker compose logs gateway</code>. It is also in the file <code>setup-token</code> next to the
 database.</p></div>""", 401)
-        return form_page(csrf)
+        traefik = await asyncio.to_thread(detect.detect, cfg, api_url_of({})) if external else None
+        return form_page(csrf, traefik=traefik)
 
     async def setup_post(request: Request) -> Response:
         nonlocal done
@@ -318,10 +396,16 @@ database.</p></div>""", 401)
         form = {k: str(v) for k, v in (await request.form()).items()}
         if not hmac.compare_digest(form.get("csrf", ""), csrf):
             return PlainTextResponse("Invalid CSRF token", 403, headers=headers)
-        result = apply(env, store, form)
+        api = api_url_of(form)
+        problems = []
+        if api and not api.startswith(("http://", "https://")):
+            problems.append("The Traefik API address starts with http:// (or https://).")
+        traefik = (await asyncio.to_thread(detect.detect, cfg, api)
+                   if external and not problems else None)
+        result = problems or apply(env, store, form, traefik)
         if isinstance(result, list):
             kept = {k: v for k, v in form.items() if k not in ("password", "password2", "csrf")}
-            return form_page(csrf, kept, result, 400)
+            return form_page(csrf, kept, result, 400, traefik)
         done = True
         sessions.clear()
         log.info("Setup saved: auth host %s, admin host %s; restarting", result.cfg.auth_host,

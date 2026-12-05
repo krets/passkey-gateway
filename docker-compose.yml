@@ -22,7 +22,7 @@ services:
       - --providers.docker.network=edge
       # A directory shared with the gateway, which writes passkey-gateway.yml
       # there: its middleware, routes and certificate request. Routes to services
-      # on other machines can be mounted in too (configure.py does).
+      # on other machines can be mounted in too (see README).
       - --providers.file.directory=/etc/traefik/dynamic
       - --providers.file.watch=true
       - --entrypoints.web.address=:80

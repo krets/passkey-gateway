@@ -24,7 +24,7 @@ import sys
 import time
 
 from . import checks
-from .config import IDENTITY_VARS, env_identity, from_env, load
+from .config import SETTINGS_VARS, env_settings, from_env, load
 from .discovery import Discovery, lint
 from .store import Store, normalize_scopes, now
 
@@ -138,7 +138,7 @@ def main(argv: list[str] | None = None, env: dict[str, str] | None = None) -> in
 
     try:
         if args.cmd == "settings":
-            locked, stored = env_identity(env), store.settings()
+            locked, stored = env_settings(env), store.settings()
             if args.clear:
                 if not stored:
                     return fail("no settings stored by setup")
@@ -149,7 +149,7 @@ def main(argv: list[str] | None = None, env: dict[str, str] | None = None) -> in
                 return 0
             rows = [[k, locked.get(k) or stored.get(k) or "-",
                      "environment" if k in locked else "setup" if k in stored else "unset"]
-                    for k in IDENTITY_VARS]
+                    for k in SETTINGS_VARS]
             print(table(rows, ["SETTING", "VALUE", "FROM"]), file=out)
             for p in problems:
                 print(f"problem: {p}", file=out)

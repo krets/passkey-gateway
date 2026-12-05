@@ -185,6 +185,7 @@ class Router:
     status: str = "enabled"
     gated: bool = False
     service: str = ""  # provider-qualified, e.g. grafana-edge@docker
+    cert_resolver: str = ""
 
     @property
     def base_name(self) -> str:
@@ -205,7 +206,8 @@ def parse_router(raw: dict, forwardauth: str) -> Router:
         name=raw.get("name", "?"), provider=raw.get("provider", ""), rule=raw.get("rule", ""),
         hosts=parse_rule(raw.get("rule", "")), entrypoints=list(raw.get("entryPoints") or []),
         middlewares=mws, status=raw.get("status", ""),
-        gated=any(middleware_matches(m, forwardauth) for m in mws))
+        gated=any(middleware_matches(m, forwardauth) for m in mws),
+        cert_resolver=(raw.get("tls") or {}).get("certResolver", ""))
 
 
 def parse_routers(raw: list[dict], forwardauth: str) -> list[Router]:

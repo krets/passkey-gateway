@@ -1,12 +1,15 @@
 # The passkey gateway alone, for a Traefik v3 you already run on this machine.
 # docker-compose.yml is the full stack (Traefik included); use one or the other.
-# Select this file from .env, so plain `docker compose` commands use it:
+# Two lines in .env select this file and your Traefik's Docker network:
 #
-#   COMPOSE_FILE=docker-compose.external.yml:docker-compose.override.yml
-#   TRAEFIK_NETWORK=proxy          # the Docker network your Traefik reaches containers on
-#   TRAEFIK_ENTRYPOINT=websecure   # its HTTPS entrypoint
-#   TRAEFIK_API_URL=               # optional: its API, for router discovery and lint
-#   PROTECT_MODE=router            # or entrypoint
+#   COMPOSE_FILE=docker-compose.external.yml   # :docker-compose.override.yml if you have one
+#   TRAEFIK_NETWORK=proxy                      # the network your Traefik reaches containers on
+#
+# then `docker compose up -d` and open the setup link from `docker compose logs gateway`.
+# The wizard reads your Traefik's API (http://traefik:8080 unless you give another
+# address), and prints the rest of .env: the gateway's hosts, your HTTPS entrypoint
+# (TRAEFIK_ENTRYPOINT) and certificate resolver (TRAEFIK_CERT_RESOLVER). Run
+# `docker compose up -d` once more with those lines.
 #
 # Your Traefik must read Docker labels (providers.docker). Nothing changes for your
 # existing routers: protection is opt-in, one label on each router to lock:
@@ -14,7 +17,7 @@
 #   traefik.http.routers.<name>.middlewares=passkey-auth@docker
 #
 # (append passkey-auth@docker if the router already has middlewares). gatewayctl lint
-# requires it on every router serving a host inside GATEWAY_COOKIE_DOMAIN.
+# requires it on every router serving a host inside the protected zone.
 # PROTECT_MODE=entrypoint instead expects the middleware on the whole entrypoint
 # (--entrypoints.<ep>.http.middlewares=passkey-auth@docker), like the full stack.
 #
@@ -38,7 +41,8 @@ services:
       # Peers whose X-Forwarded-For is believed: your Traefik's network, plus any
       # CDN/tunnel ranges in front of it.
       TRUSTED_PROXIES: ${TRUSTED_PROXIES:-172.16.0.0/12}
-      # Discovery is off unless set, e.g. http://traefik:8080 (never a public URL).
+      # Your Traefik's API on its internal entrypoint (never a public URL). Blank: the
+      # address the setup wizard found, if any; discovery and lint are off without one.
       TRAEFIK_API_URL: ${TRAEFIK_API_URL:-}
       TRAEFIK_POLL_SECONDS: ${TRAEFIK_POLL_SECONDS:-60}
       TRAEFIK_PUBLIC_ENTRYPOINTS: ${TRAEFIK_ENTRYPOINT:-websecure}
@@ -61,16 +65,18 @@ services:
       # Router names are prefixed: a shared Traefik may already have an "auth" router.
       - traefik.enable=true
       - traefik.docker.network=${TRAEFIK_NETWORK:?set TRAEFIK_NETWORK}
-      - traefik.http.routers.passkey-gateway-auth.rule=Host(`${GATEWAY_AUTH_HOST}`) && !PathPrefix(`/verify`)
+      - traefik.http.routers.passkey-gateway-auth.rule=Host(`${GATEWAY_AUTH_HOST:-}`) && !PathPrefix(`/verify`)
       - traefik.http.routers.passkey-gateway-auth.entrypoints=${TRAEFIK_ENTRYPOINT:-websecure}
       - traefik.http.routers.passkey-gateway-auth.tls=true
+      - traefik.http.routers.passkey-gateway-auth.tls.certresolver=${TRAEFIK_CERT_RESOLVER:-}
       - traefik.http.routers.passkey-gateway-auth.service=passkey-gateway-auth
       - traefik.http.services.passkey-gateway-auth.loadbalancer.server.port=8080
       # Admin UI over 443. It enforces its own authorization (session with "*",
       # then a passkey step-up), so it stays closed even without the middleware.
-      - traefik.http.routers.passkey-gateway-admin.rule=Host(`${GATEWAY_ADMIN_HOST}`)
+      - traefik.http.routers.passkey-gateway-admin.rule=Host(`${GATEWAY_ADMIN_HOST:-}`)
       - traefik.http.routers.passkey-gateway-admin.entrypoints=${TRAEFIK_ENTRYPOINT:-websecure}
       - traefik.http.routers.passkey-gateway-admin.tls=true
+      - traefik.http.routers.passkey-gateway-admin.tls.certresolver=${TRAEFIK_CERT_RESOLVER:-}
       - traefik.http.routers.passkey-gateway-admin.service=passkey-gateway-admin
       - traefik.http.services.passkey-gateway-admin.loadbalancer.server.port=8082
       - traefik.http.middlewares.passkey-auth.forwardauth.address=http://passkey-gateway:8080/verify

@@ -8,5 +8,4 @@ docker-compose.override.yml
 acme.json
 deploy/dev/certs/
 traefik-services.yml
-.configure.json
 *.bak-*

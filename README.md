@@ -60,40 +60,47 @@ checks that its hosts reach it over HTTPS and logs the result, and the admin pan
 changes DNS records). `gatewayctl settings` shows the stored settings; `--clear` returns
 the next start to setup mode. Details: *Onboarding* in [spec.md](spec.md).
 
-`configure.py` (standard library only, Python 3.8+) is the scripted alternative: it asks
-for your domain, DNS provider, email and services, checks the result with the gateway's
-own startup validation, and writes `.env` (mode 600), `docker-compose.override.yml`,
-`config.toml` (the first-start seed) and, for services on other machines,
-`traefik-services.yml`. Re-run it to change anything: your previous answers (never the
-secrets, which stay in `.env`) are the defaults, and replaced files are backed up.
-`--dry-run` shows the files instead.
-
-To configure by hand instead, copy `.env.example` to `.env`,
-`docker-compose.override.example.yml` to `docker-compose.override.yml` and, optionally,
-`config.example.toml` to `config.toml`, and edit them.
-
-Either way, open the invite link on your device (by hand:
-`docker compose exec gateway gatewayctl issue-invite --scope '*' --label me --admin`),
-create the passkey, then sign in at `https://<admin host>/`. Everything site-specific lives in `.env` and
+Open the invite link on your device, create the passkey, then sign in at
+`https://<admin host>/`. To add services, copy `docker-compose.override.example.yml` to
+`docker-compose.override.yml` and edit it; give their hosts scopes or a place on the
+public list in the admin panel. `.env.example` lists every setting you can change, and
+`config.example.toml` can seed scopes and the public list on the first start. To skip
+the wizard, set the identity in `.env` instead (`GATEWAY_RP_ID`, `GATEWAY_AUTH_HOST`,
+`GATEWAY_ADMIN_HOST`, `GATEWAY_COOKIE_DOMAIN`) and issue the first invite with
+`docker compose exec gateway gatewayctl issue-invite --scope '*' --label me --admin`. Everything site-specific lives in `.env` and
 `docker-compose.override.yml`, both gitignored; the tracked files contain no domain.
 
 ### Using an existing Traefik
 
 `docker-compose.yml` runs Traefik itself, on ports 80 and 443, and gets the certificate.
 If you already run Traefik v3 on the machine, use `docker-compose.external.yml` instead:
-it runs only the gateway, on your Traefik's Docker network. The wizard asks which you
-want; it detects a running Traefik and reads its network, HTTPS entrypoint, certificate
-resolver and API from its command line. By hand, set in `.env`:
+it runs only the gateway, on your Traefik's Docker network. That network has to be known
+before the gateway starts, so `.env` needs two lines:
 
 ```
-COMPOSE_FILE=docker-compose.external.yml:docker-compose.override.yml
-TRAEFIK_NETWORK=proxy            # the network your Traefik reaches containers on
-TRAEFIK_ENTRYPOINT=websecure     # its HTTPS entrypoint
-TRAEFIK_API_URL=                 # optional, e.g. http://traefik:8080, for discovery and lint
-PROTECT_MODE=router              # the default with this file
+COMPOSE_FILE=docker-compose.external.yml    # :docker-compose.override.yml if you have one
+TRAEFIK_NETWORK=proxy                       # the network your Traefik reaches containers on
 ```
 
-and leave out the `TRAEFIK_ACME_*`, `TRAEFIK_CERT_DOMAIN` and DNS variables.
+To find the network: `docker inspect -f '{{range $n, $_ := .NetworkSettings.Networks}}{{$n}} {{end}}' <traefik container>`.
+Then `docker compose up -d` and open the setup link as above. The wizard reads your
+Traefik's API (`http://traefik:8080` unless you give another address) and shows what it
+found: version, HTTPS entrypoint, the certificate resolver your routers use, and whether
+Traefik reads Docker labels. After saving it prints the rest of `.env`, for example:
+
+```
+GATEWAY_AUTH_HOST=auth.h.example.com
+GATEWAY_ADMIN_HOST=admin.h.example.com
+TRAEFIK_ENTRYPOINT=https          # only if it is not websecure
+TRAEFIK_CERT_RESOLVER=le          # the resolver your routers use, if any
+```
+
+and lists the routers in the zone that still need the gateway's label. Add the lines and
+run `docker compose up -d` again: the gateway's routes are Docker labels, which need the
+host names when the container is created. The API address is stored for discovery and
+lint; for those, the API must be on an internal entrypoint (`--api=true
+--api.insecure=true`), never published or routed. The gateway never takes the Docker
+socket.
 
 **Protection is opt-in.** Adding the gateway changes nothing for the routers already on
 your Traefik: no static configuration changes, nothing on the entrypoint. To put a login
@@ -105,8 +112,7 @@ traefik.http.routers.<name>.middlewares=passkey-auth@docker
 
 If the router already has middlewares, append it to the comma-separated list
 (`...middlewares=compress@docker,passkey-auth@docker`). A file-provider route lists it
-under `middlewares:`; `configure.py` does this in `traefik-services.yml` and in the labels
-it writes. A service meant to be open but living inside the private zone still gets the
+under `middlewares:`. A service meant to be open but living inside the private zone still gets the
 label, plus its host on the public list: the gateway then lets everyone in but strips its
 cookies before the request reaches the service.
 
@@ -135,9 +141,8 @@ Your Traefik must:
 
 - read Docker labels (`providers.docker`). If it uses `providers.docker.constraints`,
   give the gateway matching labels in the override;
-- have certificates for the auth and admin hosts. The gateway's routers set `tls=true`;
-  add `traefik.http.routers.passkey-gateway-auth.tls.certresolver=<name>` (and the same for
-  `passkey-gateway-admin`) in the override if your entrypoint does not choose a resolver;
+- have certificates for the auth and admin hosts. The gateway's routers set `tls=true`
+  and `tls.certresolver=$TRAEFIK_CERT_RESOLVER` (none when blank);
 - for discovery and lint, serve its API on the internal `traefik` entrypoint
   (`--api=true --api.insecure=true`), never published or routed.
 
@@ -156,6 +161,36 @@ after switching to stop the old Traefik.
 A service joins by putting a router on the `edge` network with
 `entrypoints=websecure` (see the override example). It is unscoped (only `*` reaches it) until its host is
 given a scope (admin UI → Scopes, or `gatewayctl scopes add`), or put on the public list.
+
+### Services on other machines
+
+Traefik can route to a service that is not a container here through its file provider.
+On the bundled stack, mount a file into Traefik's dynamic configuration directory from
+`docker-compose.override.yml`:
+
+```yaml
+services:
+  traefik:
+    volumes:
+      - ./traefik-services.yml:/etc/traefik/dynamic/services.yml:ro
+```
+
+```yaml
+# traefik-services.yml (gitignored)
+http:
+  routers:
+    nas:
+      rule: Host(`nas.h.example.com`)
+      entryPoints: [websecure]
+      service: nas
+  services:
+    nas:
+      loadBalancer:
+        servers: [{url: "http://192.0.2.20:5000"}]
+```
+
+Every router on `websecure` already passes the gateway. Give the host a scope in the admin
+panel, as for any other service.
 
 ### Certificates
 
@@ -329,7 +364,7 @@ in the admin UI or with `gatewayctl`.
 | `ADMIN_LAN_BIND` | `127.0.0.1` | host address the LAN port is published on (compose) |
 | `ADMIN_PASSWORD` | — | LAN admin password; overrides the one set in setup. With neither, the LAN admin does not start |
 | `TRUSTED_PROXIES` | none (compose: `172.16.0.0/12`) | CIDRs whose forwarding headers are believed |
-| `TRAEFIK_API_URL` | off (compose: `http://traefik:8080`) | discovery source |
+| `TRAEFIK_API_URL` | off (compose: `http://traefik:8080`; external: what the wizard found) | discovery source |
 | `TRAEFIK_POLL_SECONDS` | `60` | discovery interval |
 | `TRAEFIK_PUBLIC_ENTRYPOINTS` | `websecure` | entrypoints lint treats as internet-facing (entrypoint mode) |
 | `PROTECT_MODE` | `entrypoint` (external compose: `router`) | `entrypoint`: middleware on the whole entrypoint; `router`: opt-in per router, lint enforces the cookie domain |
