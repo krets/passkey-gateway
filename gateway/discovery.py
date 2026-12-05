@@ -15,11 +15,13 @@ import re
 import urllib.request
 from dataclasses import dataclass, field
 
-from .config import Config
+from .config import Config, within
 
 log = logging.getLogger("gateway.discovery")
 
 HOST_MATCHERS = {"Host", "HostHeader"}
+# The gateway's own routers in docker-compose.external.yml (router protection mode).
+GATEWAY_ROUTERS = ("passkey-gateway-auth", "passkey-gateway-admin")
 REQUIRED_AUTH_RESPONSE_HEADERS = ("Cookie", "X-Gateway-User", "X-Gateway-Scopes")
 
 
@@ -182,6 +184,11 @@ class Router:
     middlewares: list[str] = field(default_factory=list)
     status: str = "enabled"
     gated: bool = False
+    service: str = ""  # provider-qualified, e.g. grafana-edge@docker
+
+    @property
+    def base_name(self) -> str:
+        return self.name.split("@")[0]
 
     @property
     def unparsed(self) -> bool:
@@ -190,7 +197,11 @@ class Router:
 
 def parse_router(raw: dict, forwardauth: str) -> Router:
     mws = list(raw.get("middlewares") or [])
+    service, provider = raw.get("service", ""), raw.get("provider", "")
+    if service and "@" not in service and provider:
+        service = f"{service}@{provider}"  # the API leaves same-provider services unqualified
     return Router(
+        service=service,
         name=raw.get("name", "?"), provider=raw.get("provider", ""), rule=raw.get("rule", ""),
         hosts=parse_rule(raw.get("rule", "")), entrypoints=list(raw.get("entryPoints") or []),
         middlewares=mws, status=raw.get("status", ""),
@@ -213,14 +224,12 @@ class Finding:
 
 def lint(routers: list[Router], policy, cfg: Config,
          middlewares: list[dict] | None = None) -> list[Finding]:
-    """Routers on public entrypoints that are neither gated nor public, gated
-    routers whose hosts match no scope (effectively unscoped), and a
-    forwardAuth middleware missing the headers that strip cookies.
+    """A forwardAuth middleware missing the headers that strip cookies, then, by
+    PROTECT_MODE, the routers that skip the gateway (see lint_entrypoint_mode and
+    lint_router_mode). Errors are misconfigurations; warnings need a look.
 
     `policy` needs is_public(host) -> bool and scopes_for(host) -> set[str]."""
     findings: list[Finding] = []
-    own = {cfg.auth_host, cfg.admin_host} - {""}
-    public_eps = set(cfg.public_entrypoints)
 
     if middlewares is not None:
         mw = next((m for m in middlewares
@@ -236,7 +245,16 @@ def lint(routers: list[Router], policy, cfg: Config,
                     "error", "middleware-headers", mw["name"],
                     f"authResponseHeaders lacks {', '.join(missing)}: backends would receive "
                     "gateway cookies or spoofable identity headers"))
+    if cfg.protect_mode == "router":
+        return findings + lint_router_mode(routers, policy, cfg)
+    return findings + lint_entrypoint_mode(routers, policy, cfg)
 
+
+def lint_entrypoint_mode(routers: list[Router], policy, cfg: Config) -> list[Finding]:
+    """Routers on public entrypoints that are neither gated nor public, and gated
+    routers whose hosts match no scope (effectively unscoped)."""
+    findings: list[Finding] = []
+    public_eps = set(cfg.public_entrypoints)
     for r in routers:
         if r.status == "disabled" or not public_eps.intersection(r.entrypoints):
             continue
@@ -255,17 +273,88 @@ def lint(routers: list[Router], policy, cfg: Config,
             findings.append(Finding("warning", "unparsed", r.name,
                                     f"rule {r.rule!r} has no resolvable host; treated as unscoped"))
             continue
-        for h in r.hosts:
-            if h["kind"] == "regex":
-                if not policy.scopes_for_regex(h["value"]):
-                    findings.append(Finding(
-                        "warning", "unscoped", r.name,
-                        f"HostRegexp {h['value']} matches no scope's identical regex pattern; "
-                        "hosts it serves may be unscoped"))
-            elif h["value"] not in own and not policy.is_public(h["value"]) \
-                    and not policy.scopes_for(h["value"]):
-                findings.append(Finding("warning", "unscoped", r.name,
-                                        f"{h['value']} matches no scope pattern; only '*' reaches it"))
+        findings += unscoped_findings(r, r.hosts, policy, cfg)
+    return findings
+
+
+def unscoped_findings(r: Router, hosts: list[dict], policy, cfg: Config) -> list[Finding]:
+    own = {cfg.auth_host, cfg.admin_host} - {""}
+    out = []
+    for h in hosts:
+        if h["kind"] == "regex":
+            if not policy.scopes_for_regex(h["value"]):
+                out.append(Finding(
+                    "warning", "unscoped", r.name,
+                    f"HostRegexp {h['value']} matches no scope's identical regex pattern; "
+                    "hosts it serves may be unscoped"))
+        elif h["value"] not in own and not policy.is_public(h["value"]) \
+                and not policy.scopes_for(h["value"]):
+            out.append(Finding("warning", "unscoped", r.name,
+                               f"{h['value']} matches no scope pattern; only '*' reaches it"))
+    return out
+
+
+def lint_router_mode(routers: list[Router], policy, cfg: Config) -> list[Finding]:
+    """Opt-in protection on an existing Traefik. Only hosts inside the cookie domain
+    (the private zone) must carry the middleware; anything else is not the gateway's
+    business. Also: the gateway's own routers must exist, and no Traefik service may be
+    reachable through both a protected and an unprotected router."""
+    zone, mw = cfg.cookie_domain, cfg.forwardauth_middleware.split("@")[0]
+    label = f"traefik.http.routers.<name>.middlewares={cfg.forwardauth_middleware}"
+    findings: list[Finding] = []
+    live = [r for r in routers if r.status != "disabled"]
+
+    for want in GATEWAY_ROUTERS:
+        found = [r for r in routers if r.base_name == want]
+        if not found:
+            findings.append(Finding("error", "gateway-router-missing", want,
+                                    "the gateway's router is not in Traefik; is the gateway container "
+                                    "running with the labels from docker-compose.external.yml?"))
+        elif all(r.status == "disabled" for r in found):
+            findings.append(Finding("error", "gateway-router-broken", found[0].name,
+                                    "the gateway's router is disabled in Traefik (see its error "
+                                    "in the Traefik API or logs)"))
+
+    protected_in_zone = 0
+    for r in live:
+        if r.base_name in GATEWAY_ROUTERS or service_is_gateway_host(r.hosts, cfg):
+            continue
+        if r.hosts is None or any(h["kind"] == "regex" for h in r.hosts):
+            findings.append(Finding(
+                "warning", "unparsed", r.name,
+                f"cannot tell from rule {r.rule!r} whether it serves hosts in {zone}; "
+                f"if it does, give it {label}"))
+        in_zone = [h for h in r.hosts or [] if h["kind"] == "exact" and within(h["value"], zone)]
+        if not in_zone:
+            continue
+        if not r.gated:
+            fix = (f"add the label {label.replace('<name>', r.base_name)}" if r.provider == "docker"
+                   else f"add {cfg.forwardauth_middleware} to its middlewares")
+            findings.append(Finding(
+                "error", "ungated", r.name,
+                f"{', '.join(h['value'] for h in in_zone)} is in {zone} but the router lacks "
+                f"{mw}; {fix} (append it if the router has middlewares)"))
+            continue
+        protected_in_zone += 1
+        findings += unscoped_findings(r, in_zone, policy, cfg)
+
+    by_service: dict[str, list[Router]] = {}
+    for r in live:
+        if r.service:
+            by_service.setdefault(r.service, []).append(r)
+    for service, rs in sorted(by_service.items()):
+        open_ = sorted(r.name for r in rs if not r.gated)
+        if open_ and any(r.gated for r in rs) \
+                and not all(r.base_name in GATEWAY_ROUTERS for r in rs):
+            findings.append(Finding(
+                "error", "bypass", ", ".join(open_),
+                f"service {service} is protected on {', '.join(sorted(r.name for r in rs if r.gated))} "
+                f"but reachable without {mw} through {', '.join(open_)}; protect or remove "
+                "the open router"))
+
+    if not protected_in_zone:
+        findings.append(Finding("warning", "nothing-protected", cfg.forwardauth_middleware,
+                                f"no router serving {zone} uses {mw} yet; label the routers to protect"))
     return findings
 
 

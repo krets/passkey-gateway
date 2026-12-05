@@ -132,6 +132,7 @@ CREATE TABLE IF NOT EXISTS services (
     middlewares TEXT NOT NULL,        -- JSON list
     status      TEXT NOT NULL,        -- Traefik's router status
     gated       INTEGER NOT NULL,     -- the gateway forwardAuth middleware is attached
+    service     TEXT NOT NULL DEFAULT '',     -- Traefik service, provider-qualified
     stale       INTEGER NOT NULL DEFAULT 0,   -- gone from Traefik since last_seen
     first_seen  INTEGER NOT NULL,
     last_seen   INTEGER NOT NULL
@@ -228,6 +229,8 @@ class Store:
         if "cancelled_at" not in cols("invites"):
             self.db.execute("ALTER TABLE invites ADD COLUMN cancelled_at INTEGER")
             self.db.execute("UPDATE invites SET cancelled_at=created_at WHERE cancelled=1")
+        if "service" not in cols("services"):
+            self.db.execute("ALTER TABLE services ADD COLUMN service TEXT NOT NULL DEFAULT ''")
         if "flash" not in cols("admin_sessions"):
             self.db.execute("ALTER TABLE admin_sessions ADD COLUMN flash TEXT")
         if "account_id" not in cols("audit"):
@@ -783,14 +786,16 @@ class Store:
                 for r in routers:
                     self.db.execute(
                         "INSERT INTO services (name, provider, rule, hosts, entrypoints, middlewares,"
-                        " status, gated, stale, first_seen, last_seen) VALUES (?,?,?,?,?,?,?,?,0,?,?)"
+                        " status, gated, service, stale, first_seen, last_seen)"
+                        " VALUES (?,?,?,?,?,?,?,?,?,0,?,?)"
                         " ON CONFLICT(name) DO UPDATE SET provider=excluded.provider,"
                         " rule=excluded.rule, hosts=excluded.hosts, entrypoints=excluded.entrypoints,"
                         " middlewares=excluded.middlewares, status=excluded.status,"
-                        " gated=excluded.gated, stale=0, last_seen=excluded.last_seen",
+                        " gated=excluded.gated, service=excluded.service, stale=0,"
+                        " last_seen=excluded.last_seen",
                         (r.name, r.provider, r.rule, None if r.hosts is None else json.dumps(r.hosts),
                          json.dumps(r.entrypoints), json.dumps(r.middlewares), r.status,
-                         int(r.gated), t, t))
+                         int(r.gated), r.service, t, t))
                 seen = [r.name for r in routers]
                 self.db.execute("UPDATE services SET stale=1 WHERE name NOT IN"
                                 f" ({','.join('?' * len(seen))})" if seen else
@@ -816,7 +821,7 @@ class Store:
                        hosts=None if r["hosts"] is None else json.loads(r["hosts"]),
                        entrypoints=json.loads(r["entrypoints"]),
                        middlewares=json.loads(r["middlewares"]), status=r["status"],
-                       gated=bool(r["gated"])) for r in rows]
+                       gated=bool(r["gated"]), service=r["service"]) for r in rows]
 
     def purge_expired(self, session_idle: int | None = None, admin_idle: int | None = None) -> None:
         """Hourly cleanup: expired or idle sessions, admin sessions (and with them

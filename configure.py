@@ -40,6 +40,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent
 STATE_FILE = ".configure.json"
 CF_API = "https://api.cloudflare.com/client/v4"
+MIDDLEWARE = "passkey-auth@docker"
 EXTERNAL_COMPOSE_FILE = "docker-compose.external.yml:docker-compose.override.yml"
 STAGING_CA = "https://acme-staging-v02.api.letsencrypt.org/directory"
 HOST_RE = re.compile(r"^(?=.{1,253}$)[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$")
@@ -86,6 +87,7 @@ class Answers:
     ext_entrypoint: str = "websecure"  # external: its HTTPS entrypoint
     ext_resolver: str = ""    # external: certificate resolver for our routers, if it needs one
     ext_api_url: str = ""     # external: its API, for discovery (optional)
+    protect_mode: str = "router"  # external: "router" (opt-in label) or "entrypoint" (all routers)
     domain: str = ""
     site_name: str = ""
     auth_label: str = "auth"
@@ -111,6 +113,11 @@ class Answers:
     @property
     def external(self) -> bool:
         return self.traefik == "external"
+
+    @property
+    def per_router(self) -> bool:
+        """Routers opt in with the middleware label (an existing Traefik's default)."""
+        return self.external and self.protect_mode == "router"
 
     @property
     def entrypoint(self) -> str:
@@ -513,8 +520,8 @@ def traefik_section(p: Prompter, a: Answers, fresh: bool) -> FoundTraefik | None
         return found
     found = found or FoundTraefik(name="")
     p.say("  The gateway will run alone and join that Traefik's Docker network. Your Traefik must")
-    p.say("  read Docker labels (providers.docker); at the end you get one line to add to its")
-    p.say(f"  configuration. Its certificates must cover {a.auth_host} and {a.admin_host}.")
+    p.say("  read Docker labels (providers.docker), and its certificates must cover")
+    p.say(f"  {a.auth_host} and {a.admin_host}.")
     if found.configured_by_flags and not found.docker_provider:
         p.say(f"  ! {found.name}'s command line has no --providers.docker. If it reads Docker labels")
         p.say("    through a configuration file, that is fine; otherwise turn the provider on.")
@@ -543,6 +550,16 @@ def traefik_section(p: Prompter, a: Answers, fresh: bool) -> FoundTraefik | None
                           help="Optional. Lets the admin panel list your routers and flag any that skip "
                                "the login. Needs --api.insecure=true, which serves the API on Traefik's "
                                "internal port 8080; never publish that port.")
+
+    p.say("\n  Which routes should need a login?")
+    p.say("    router:     only the routers you give the label")
+    p.say(f"                traefik.http.routers.<name>.middlewares={MIDDLEWARE}. Everything")
+    p.say("                already on this Traefik keeps working exactly as it does now.")
+    p.say(f"    entrypoint: every router on {a.ext_entrypoint}, including ones you add later. You add")
+    p.say("                one line to Traefik's static configuration; anything that must stay")
+    p.say("                open then needs to go on the gateway's public list.")
+    a.protect_mode = p.choose("Protect", ["router", "entrypoint"],
+                              a.protect_mode if a.protect_mode in ("router", "entrypoint") else "router")
     return found
 
 
@@ -688,7 +705,8 @@ def render_env(a: Answers, sec: dict[str, str]) -> str:
     if a.external:
         groups.append(("Your existing Traefik (docker-compose.external.yml)", [
             ("COMPOSE_FILE", EXTERNAL_COMPOSE_FILE), ("TRAEFIK_NETWORK", a.ext_network),
-            ("TRAEFIK_ENTRYPOINT", a.ext_entrypoint), ("TRAEFIK_API_URL", a.ext_api_url)]))
+            ("TRAEFIK_ENTRYPOINT", a.ext_entrypoint), ("TRAEFIK_API_URL", a.ext_api_url),
+            ("PROTECT_MODE", a.protect_mode)]))
     else:
         groups.append(("Traefik / ACME", [
             ("TRAEFIK_ACME_EMAIL", a.acme_email), ("TRAEFIK_CERT_DOMAIN", a.domain),
@@ -718,6 +736,8 @@ def router_labels(a: Answers, name: str, host: str) -> list[str]:
     if a.external:
         labels += [f"traefik.docker.network={a.network}", f"traefik.http.routers.{name}.tls=true"]
         labels += tls_resolver_labels(a, name)
+    if a.per_router:
+        labels.append(f"traefik.http.routers.{name}.middlewares={MIDDLEWARE}")
     return labels
 
 
@@ -767,6 +787,8 @@ def render_traefik_services(a: Answers) -> str | None:
     for s in remote:
         lines += [f"    {s.name}:  # {describe_access(s)}", f"      rule: {json.dumps(f'Host(`{s.host}`)')}",
                   f"      entryPoints: [{a.entrypoint}]", f"      service: {s.name}"]
+        if a.per_router:
+            lines.append(f"      middlewares: [{MIDDLEWARE}]")
         if a.external:
             lines.append(f"      tls: {{certResolver: {a.ext_resolver}}}" if a.ext_resolver else "      tls: {}")
     lines.append("  services:")
@@ -857,6 +879,13 @@ def answers_from_env(env: dict[str, str]) -> Answers:
         a.staging = "staging" in env.get("TRAEFIK_ACME_CA_SERVER", "")
     if env.get("ADMIN_LAN_BIND") and not check_ip(env["ADMIN_LAN_BIND"]):
         a.lan_bind = env["ADMIN_LAN_BIND"]
+    if "docker-compose.external.yml" in env.get("COMPOSE_FILE", ""):
+        a.traefik = "external"
+        a.ext_network = env.get("TRAEFIK_NETWORK", "")
+        a.ext_entrypoint = env.get("TRAEFIK_ENTRYPOINT") or a.ext_entrypoint
+        a.ext_api_url = env.get("TRAEFIK_API_URL", "")
+    if env.get("PROTECT_MODE") in ("router", "entrypoint"):
+        a.protect_mode = env["PROTECT_MODE"]
     return a
 
 
@@ -909,9 +938,17 @@ def dns_report(a: Answers) -> list[str]:
 
 
 def external_steps(p: Prompter, a: Answers, found: FoundTraefik | None) -> None:
-    ep, mw = a.ext_entrypoint, "passkey-auth@docker"
+    ep, mw = a.ext_entrypoint, MIDDLEWARE
     p.say("\n== Your Traefik ==")
-    if found and mw in found.middlewares.get(ep, []):
+    if a.per_router:
+        p.say("Your existing routers are left alone. To put a login in front of one, give its")
+        p.say("router this label (in that service's compose file), and recreate the container:")
+        p.say(f"  traefik.http.routers.<name>.middlewares={mw}")
+        p.say(f"If the router already has middlewares, append {mw} to its comma-separated list.")
+        p.say(f"In a file-provider route, add {mw} to its middlewares list.")
+        p.say(f"gatewayctl lint requires the label on every router serving a host in {a.domain},")
+        p.say("and flags a service that another, unlabelled router still reaches.")
+    elif found and mw in found.middlewares.get(ep, []):
         p.say(f"{found.name} already puts every router on {ep} behind {mw}.")
     else:
         p.say(f"Add this to its static configuration and restart it, so every router on {ep}")
@@ -964,6 +1001,8 @@ def main(argv=None) -> int:
         p.say(f"  traefik      your own, on network {a.ext_network}, entrypoint {a.ext_entrypoint}"
               + (f", resolver {a.ext_resolver}" if a.ext_resolver else ""))
         p.say(f"  discovery    {a.ext_api_url or 'off'}")
+        p.say("  protection   " + ("routers labelled with the middleware" if a.per_router
+                                 else f"every router on {a.ext_entrypoint}"))
     else:
         p.say(f"  certificate  {a.domain} + *.{a.domain} via {a.dns_provider}"
               f" ({'staging' if a.staging else 'production'})")

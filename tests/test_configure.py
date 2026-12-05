@@ -274,7 +274,7 @@ def test_services_can_be_skipped_and_reserved_names_renamed(site, monkeypatch):
 EXTERNAL_RUN = [
     ("Domain", "home.example.com"), ("Name shown", ""), ("already run", "y"),
     ("Docker network", "proxy"), ("HTTPS entrypoint", "https"), ("resolver", "le"),
-    ("API URL", "http://traefik:8080"),
+    ("API URL", "http://traefik:8080"), ("Choice", ""),
 ] + FIRST_RUN[FIRST_RUN.index(("Enable it?", "y")):]
 
 
@@ -284,8 +284,8 @@ def test_existing_traefik_runs_the_gateway_alone(site, monkeypatch):
     assert code == 0, out
     env = configure.read_env(site / ".env")
     assert env["COMPOSE_FILE"] == "docker-compose.external.yml:docker-compose.override.yml"
-    assert (env["TRAEFIK_NETWORK"], env["TRAEFIK_ENTRYPOINT"], env["TRAEFIK_API_URL"]) == \
-        ("proxy", "https", "http://traefik:8080")
+    assert (env["TRAEFIK_NETWORK"], env["TRAEFIK_ENTRYPOINT"], env["TRAEFIK_API_URL"], env["PROTECT_MODE"]) == \
+        ("proxy", "https", "http://traefik:8080", "router")
     assert not any(k.startswith(("TRAEFIK_ACME", "TRAEFIK_CERT", "TRAEFIK_DNS", "CF_")) for k in env)
     assert from_env(env).problems() == []
 
@@ -296,11 +296,18 @@ def test_existing_traefik_runs_the_gateway_alone(site, monkeypatch):
     for label in ("routers.grafana.entrypoints=https", "routers.grafana.tls=true",
                   "routers.grafana.tls.certresolver=le", "traefik.docker.network=proxy"):
         assert label in override
+    assert '"traefik.http.routers.grafana.middlewares=passkey-auth@docker"' in override
     routes = (site / "traefik-services.yml").read_text()
     assert "entryPoints: [https]" in routes and "tls: {certResolver: le}" in routes
+    assert "middlewares: [passkey-auth@docker]" in routes
 
-    assert "--entrypoints.https.http.middlewares=passkey-auth@docker" in out
+    steps = out.split("== Your Traefik ==")[1]
+    assert "traefik.http.routers.<name>.middlewares=passkey-auth@docker" in steps
+    assert "append passkey-auth@docker" in steps
+    assert "--entrypoints" not in steps and "entryPoints:" not in steps
+    assert "protection   routers labelled with the middleware" in out
     assert "Copy traefik-services.yml" in out and "--api.insecure=true" in out
+    assert "routers.blog.middlewares=passkey-auth@docker" in out                     # labels snippet
     assert "networks: [proxy]" in out and "routers.blog.entrypoints=https" in out   # labels snippet
     assert "staging" not in out.split("== Summary ==")[1] and "--remove-orphans" not in out
 
@@ -311,7 +318,8 @@ def test_existing_traefik_defaults_come_from_the_running_container(site, monkeyp
                                    middlewares={"https": ["passkey-auth@docker"]})
     monkeypatch.setattr(configure, "find_traefik", lambda: found)
     answers = [("Domain", "home.example.com"), ("Name shown", ""), ("already run", ""),
-               ("Docker network", ""), ("HTTPS entrypoint", ""), ("resolver", ""), ("API URL", "")]
+               ("Docker network", ""), ("HTTPS entrypoint", ""), ("resolver", ""), ("API URL", ""),
+               ("Choice", "entrypoint")]
     answers += FIRST_RUN[FIRST_RUN.index(("Enable it?", "y")):FIRST_RUN.index(("Add a service", "y"))]
     answers += [("Add a service", ""), ("Your name", ""), ("advanced", ""), ("Write these files?", "")]
     code, script = run(monkeypatch, answers)
@@ -330,7 +338,8 @@ def test_switching_to_an_existing_traefik_removes_the_bundled_one(site, monkeypa
     run(monkeypatch, FIRST_RUN)
     code, script = run(monkeypatch, [
         ("Domain", ""), ("Name shown", ""), ("already run", "y"), ("Docker network", "proxy"),
-        ("HTTPS entrypoint", ""), ("resolver", ""), ("API URL", ""), ("Enable it?", ""), ("Publish it on", ""),
+        ("HTTPS entrypoint", ""), ("resolver", ""), ("API URL", ""), ("Choice", ""), ("Enable it?", ""),
+        ("Publish it on", ""),
         ("Keep the current", ""), ("Keep grafana", ""), ("Keep homeassistant", "n"), ("Keep blog", ""),
         ("Add a service", ""), ("Your name", ""), ("advanced", ""), ("Write these files?", "")])
     out = script.out.getvalue()
@@ -397,3 +406,49 @@ def test_docker_compose_accepts_the_external_result(site, monkeypatch):
     assert labels["traefik.http.routers.passkey-gateway-auth.tls.certresolver"] == "le"
     assert labels["traefik.docker.network"] == "proxy"
     assert cfg["services"]["gateway"]["environment"]["TRAEFIK_PUBLIC_ENTRYPOINTS"] == "https"
+    assert cfg["services"]["gateway"]["environment"]["PROTECT_MODE"] == "router"
+
+
+def test_protect_mode_entrypoint_keeps_the_entrypoint_instruction(site, monkeypatch):
+    answers = list(EXTERNAL_RUN)
+    answers[answers.index(("Choice", ""))] = ("Choice", "2")
+    code, script = run(monkeypatch, answers)
+    out = script.out.getvalue()
+    assert code == 0, out
+    assert configure.read_env(site / ".env")["PROTECT_MODE"] == "entrypoint"
+    steps = out.split("== Your Traefik ==")[1]
+    assert "--entrypoints.https.http.middlewares=passkey-auth@docker" in steps
+    assert "middlewares=passkey-auth@docker" not in (site / "docker-compose.override.yml").read_text()
+    assert "middlewares:" not in (site / "traefik-services.yml").read_text()
+
+
+def test_saved_protect_mode_beats_the_default(site, monkeypatch):
+    answers = list(EXTERNAL_RUN)
+    answers[answers.index(("Choice", ""))] = ("Choice", "entrypoint")
+    run(monkeypatch, answers)
+    code, _ = run(monkeypatch, [
+        ("Domain", ""), ("Name shown", ""), ("already run", ""), ("Docker network", ""),
+        ("HTTPS entrypoint", ""), ("resolver", ""), ("API URL", ""), ("Choice", ""), ("Enable it?", ""),
+        ("Publish it on", ""), ("Keep the current", ""), ("Keep grafana", ""), ("Keep homeassistant", ""),
+        ("Keep blog", ""), ("Add a service", ""), ("Your name", ""), ("advanced", ""), ("Write these files?", "")])
+    assert code == 0 and configure.read_env(site / ".env")["PROTECT_MODE"] == "entrypoint"
+    # A hand-written .env is read the same way.
+    a = configure.answers_from_env({"COMPOSE_FILE": configure.EXTERNAL_COMPOSE_FILE, "TRAEFIK_NETWORK": "proxy",
+                                    "PROTECT_MODE": "entrypoint"})
+    assert (a.traefik, a.ext_network, a.protect_mode) == ("external", "proxy", "entrypoint")
+    assert configure.answers_from_env({"COMPOSE_FILE": configure.EXTERNAL_COMPOSE_FILE}).protect_mode == "router"
+
+
+def test_bundled_stack_does_not_ask_or_write_protect_mode(site, monkeypatch):
+    code, script = run(monkeypatch, FIRST_RUN)
+    assert code == 0 and "Which routes should need a login" not in script.out.getvalue()
+    assert "PROTECT_MODE" not in configure.read_env(site / ".env")
+    assert "middlewares" not in (site / "docker-compose.override.yml").read_text()
+
+
+def test_compose_files_default_protect_mode():
+    def default(name):
+        import re
+        return re.search(r"PROTECT_MODE: \$\{PROTECT_MODE:-(\w+)\}", (ROOT / name).read_text()).group(1)
+    assert default("docker-compose.yml") == "entrypoint"
+    assert default("docker-compose.external.yml") == "router"

@@ -62,30 +62,71 @@ Open the printed link on your device, create the passkey, then sign in at
 
 `docker-compose.yml` runs Traefik itself, on ports 80 and 443, and gets the certificate.
 If you already run Traefik v3 on the machine, use `docker-compose.external.yml` instead:
-it runs only the gateway, on your Traefik's Docker network, with the same labels. The
-wizard asks which you want; it detects a running Traefik and reads its network,
-HTTPS entrypoint, certificate resolver and API from its command line. By hand, set in `.env`:
+it runs only the gateway, on your Traefik's Docker network. The wizard asks which you
+want; it detects a running Traefik and reads its network, HTTPS entrypoint, certificate
+resolver and API from its command line. By hand, set in `.env`:
 
 ```
 COMPOSE_FILE=docker-compose.external.yml:docker-compose.override.yml
 TRAEFIK_NETWORK=proxy            # the network your Traefik reaches containers on
 TRAEFIK_ENTRYPOINT=websecure     # its HTTPS entrypoint
 TRAEFIK_API_URL=                 # optional, e.g. http://traefik:8080, for discovery and lint
+PROTECT_MODE=router              # the default with this file
 ```
 
-and leave out the `TRAEFIK_ACME_*`, `TRAEFIK_CERT_DOMAIN` and DNS variables. Your Traefik must:
+and leave out the `TRAEFIK_ACME_*`, `TRAEFIK_CERT_DOMAIN` and DNS variables.
+
+**Protection is opt-in.** Adding the gateway changes nothing for the routers already on
+your Traefik: no static configuration changes, nothing on the entrypoint. To put a login
+in front of a service, give its router one label and recreate the container:
+
+```
+traefik.http.routers.<name>.middlewares=passkey-auth@docker
+```
+
+If the router already has middlewares, append it to the comma-separated list
+(`...middlewares=compress@docker,passkey-auth@docker`). A file-provider route lists it
+under `middlewares:`; `configure.py` does this in `traefik-services.yml` and in the labels
+it writes. A service meant to be open but living inside the private zone still gets the
+label, plus its host on the public list: the gateway then lets everyone in but strips its
+cookies before the request reaches the service.
+
+**Lint enforces the private zone.** `GATEWAY_COOKIE_DOMAIN` is the private zone (for
+example `private.example.com`). `gatewayctl lint` (also shown under Traefik in the admin panel)
+requires the label on every router whose `Host` is that domain or a name under it, and
+reports one that lacks it as an error (exit 1). Routers outside the zone are not checked.
+Rules whose hosts cannot be read (`HostRegexp`, no `Host`, `Host(...) || PathPrefix(...)`)
+are warnings: check them yourself. Lint also requires the gateway's own routers
+(`passkey-gateway-auth`, `passkey-gateway-admin`) to exist and be enabled, and warns
+while no router in the zone uses the middleware yet.
+
+**Watch for a second router.** Protection belongs to a router, not to the service
+behind it. If a Traefik service has one router with `passkey-auth` and another without it
+(an extra LAN hostname, a path-specific router, an HTTP twin), the unprotected one reaches
+the same backend without a login. Lint reports such a service as an error whatever the
+second router's host is; remove that router or label it too.
+
+**Existing services keep their own logins.** The gateway's cookies are scoped to the
+private zone, so browsers never send them to hosts outside it, and the gateway never sees
+those requests. Services elsewhere on the same Traefik, and their user management, are
+left exactly as they were. Inside the zone, an unlabelled router would receive the
+gateway's session cookie, which is one more reason lint treats it as an error.
+
+Your Traefik must:
 
 - read Docker labels (`providers.docker`). If it uses `providers.docker.constraints`,
   give the gateway matching labels in the override;
-- put the gateway on every router of that entrypoint (default-closed), in its static
-  configuration: `--entrypoints.websecure.http.middlewares=passkey-auth@docker`. Without it,
-  only routers labelled `traefik.http.routers.<name>.middlewares=passkey-auth@docker`
-  are protected;
 - have certificates for the auth and admin hosts. The gateway's routers set `tls=true`;
   add `traefik.http.routers.passkey-gateway-auth.tls.certresolver=<name>` (and the same for
   `passkey-gateway-admin`) in the override if your entrypoint does not choose a resolver;
-- for discovery, serve its API on the internal `traefik` entrypoint
+- for discovery and lint, serve its API on the internal `traefik` entrypoint
   (`--api=true --api.insecure=true`), never published or routed.
+
+To protect the whole entrypoint instead, as the full stack does, set
+`PROTECT_MODE=entrypoint` and add `--entrypoints.<ep>.http.middlewares=passkey-auth@docker`
+to your Traefik's static configuration. Every router on that entrypoint then needs a
+login or a place on the public list, and lint checks them all. The full stack
+(`docker-compose.yml`) always works this way.
 
 The gateway's routers are named `passkey-gateway-auth` and `passkey-gateway-admin`, and
 Traefik reaches it by the network alias `passkey-gateway`, so neither collides with
@@ -183,7 +224,7 @@ gatewayctl set-admin ID on|off
 gatewayctl revoke-sessions (--account ID | --all)
 gatewayctl scopes list | scopes add SCOPE PATTERN | scopes remove SCOPE [PATTERN]
 gatewayctl public list | public add PATTERN | public remove PATTERN
-gatewayctl lint            # exit 1 on findings
+gatewayctl lint            # exit 1 on findings (PROTECT_MODE=router: on errors)
 gatewayctl audit [--since 24h] [--json]
 ```
 
@@ -267,7 +308,8 @@ in the admin UI or with `gatewayctl`.
 | `TRUSTED_PROXIES` | none (compose: `172.16.0.0/12`) | CIDRs whose forwarding headers are believed |
 | `TRAEFIK_API_URL` | off (compose: `http://traefik:8080`) | discovery source |
 | `TRAEFIK_POLL_SECONDS` | `60` | discovery interval |
-| `TRAEFIK_PUBLIC_ENTRYPOINTS` | `websecure` | entrypoints lint treats as internet-facing |
+| `TRAEFIK_PUBLIC_ENTRYPOINTS` | `websecure` | entrypoints lint treats as internet-facing (entrypoint mode) |
+| `PROTECT_MODE` | `entrypoint` (external compose: `router`) | `entrypoint`: middleware on the whole entrypoint; `router`: opt-in per router, lint enforces the cookie domain |
 | `GATEWAY_DB` | `/data/gateway.db` | SQLite file |
 | `GATEWAY_SEED_CONFIG` | `/config/config.toml` | optional first-start seed |
 | `TRAEFIK_ACME_EMAIL`, `TRAEFIK_CERT_DOMAIN`, `TRAEFIK_DNS_PROVIDER`, `TRAEFIK_ACME_CA_SERVER`, `CF_DNS_API_TOKEN` | | Traefik static config (compose) |

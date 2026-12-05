@@ -104,7 +104,8 @@ def parser() -> argparse.ArgumentParser:
     ss.add_parser("add").add_argument("pattern")
     ss.add_parser("remove").add_argument("pattern")
 
-    sub.add_parser("lint", help="check Traefik routers against the gateway; exit 1 on findings")
+    sub.add_parser("lint", help="check Traefik routers against the gateway; exit 1 on findings "
+                   "(PROTECT_MODE=router: on errors only)")
 
     s = sub.add_parser("audit", help="show the audit log")
     s.add_argument("--since", type=duration, default=None, help="e.g. 24h")
@@ -268,7 +269,9 @@ def main(argv: list[str] | None = None, env: dict[str, str] | None = None) -> in
                 print(f"{f.severity:7}  {f.kind:18}  {f.router}: {f.message}", file=out)
             if not findings:
                 print("no findings", file=out)
-            return 1 if findings else 0
+            # Router mode warns about what it cannot judge (unparsed rules) without failing.
+            failing = [f for f in findings if cfg.protect_mode != "router" or f.severity == "error"]
+            return 1 if failing else 0
 
         elif args.cmd == "audit":
             entries = store.audit_log(since=now() - args.since if args.since else None, limit=10_000)

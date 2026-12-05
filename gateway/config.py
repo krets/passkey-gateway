@@ -11,6 +11,7 @@ from dataclasses import dataclass, field
 
 DAY = 86400
 HOSTNAME_RE = re.compile(r"^(?=.{1,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*$")
+PROTECT_MODES = ("entrypoint", "router")
 COOKIE_NAME_RE = re.compile(r"^[A-Za-z0-9_\-]{1,64}$")
 
 
@@ -49,6 +50,10 @@ class Config:
     traefik_api_url: str = ""
     traefik_poll_seconds: int = 60
     public_entrypoints: list[str] = field(default_factory=lambda: ["websecure"])
+    # "entrypoint": the middleware sits on the HTTPS entrypoint, every router passes it
+    # (the bundled stack). "router": routers opt in with the middleware label, and lint
+    # requires it only for hosts inside the cookie domain (an existing Traefik).
+    protect_mode: str = "entrypoint"
     require_approval: bool = False      # new passkeys wait for the admin and a pairing code
     self_invites: bool = True           # signed-in people may invite another passkey of their own
     self_invite_ttl: int = 15 * 60
@@ -119,6 +124,8 @@ class Config:
                 out.append(f"{var}={value!r} is not a valid cookie name")
         if self.cookie_name == self.admin_cookie_name:
             out.append("GATEWAY_COOKIE_NAME and GATEWAY_ADMIN_COOKIE_NAME must differ")
+        if self.protect_mode not in PROTECT_MODES:
+            out.append(f"PROTECT_MODE={self.protect_mode!r} must be one of: {', '.join(PROTECT_MODES)}")
         if self.scheme not in ("https", "http"):
             out.append("GATEWAY_SCHEME must be https (or http for local testing only)")
         if self.admin_lan_enabled and not self.admin_password:
@@ -199,6 +206,7 @@ def from_env(env: dict[str, str] | None = None) -> Config:
         traefik_api_url=g("TRAEFIK_API_URL").rstrip("/"),
         traefik_poll_seconds=int(g("TRAEFIK_POLL_SECONDS", "60")),
         public_entrypoints=_list(g("TRAEFIK_PUBLIC_ENTRYPOINTS", "websecure")),
+        protect_mode=g("PROTECT_MODE", "entrypoint").lower(),
         require_approval=_bool(env.get("GATEWAY_REQUIRE_APPROVAL"), False),
         self_invites=_bool(env.get("GATEWAY_SELF_INVITES"), True),
         self_invite_ttl=int(float(g("GATEWAY_SELF_INVITE_MINUTES", "15")) * 60),

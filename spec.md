@@ -137,14 +137,25 @@ Every admin, LAN and CLI change records timestamp, actor (account name/passkey l
 
 The gateway polls `TRAEFIK_API_URL` (`/api/http/routers`, `/api/http/middlewares`, following pagination) every `TRAEFIK_POLL_SECONDS`. The API is served on Traefik's internal `traefik` entrypoint, which is not published and never routed on `websecure`.
 
-Router rules are parsed into hosts: `Host(...)` (including multi-argument v2 style), `HostRegexp(...)`, `||`, `&&` with non-host matchers, parentheses and negated non-host matchers. A rule whose hosts cannot be determined (no host matcher, a negated host, `Host || PathPrefix`, v2 `HostRegexp` syntax, …) is stored as `unparsed` and treated as unscoped. Each router is stored with name, hosts, provider, entrypoints, middlewares, Traefik status, whether the gateway middleware is attached, `first_seen` and `last_seen`; routers that disappear are marked stale, never deleted. Note that the API reports entrypoint-level middlewares on each router, and a router without explicit entrypoints appears once per entrypoint (`<entrypoint>-<name>`).
+Router rules are parsed into hosts: `Host(...)` (including multi-argument v2 style), `HostRegexp(...)`, `||`, `&&` with non-host matchers, parentheses and negated non-host matchers. A rule whose hosts cannot be determined (no host matcher, a negated host, `Host || PathPrefix`, v2 `HostRegexp` syntax, …) is stored as `unparsed` and treated as unscoped. Each router is stored with name, hosts, provider, entrypoints, middlewares, Traefik status, whether the gateway middleware is attached, its Traefik service (provider-qualified), `first_seen` and `last_seen`; routers that disappear are marked stale, never deleted. Note that the API reports entrypoint-level middlewares on each router, and a router without explicit entrypoints appears once per entrypoint (`<entrypoint>-<name>`).
 
-Lint findings:
+Lint findings with `PROTECT_MODE=entrypoint` (the bundled stack, the middleware on the entrypoint):
 
 - **ungated** (error): a router on a public entrypoint (`TRAEFIK_PUBLIC_ENTRYPOINTS`) without the gateway middleware whose hosts are not all public.
 - **unscoped** (warning): a gated router host that matches no scope pattern; a `HostRegexp` counts as covered only by an identical regex pattern.
 - **unparsed** (warning): a gated router whose hosts cannot be determined.
 - **middleware-missing / middleware-headers** (error): the forwardAuth middleware does not exist, or its `authResponseHeaders` lack `Cookie`, `X-Gateway-User` or `X-Gateway-Scopes`.
+
+With `PROTECT_MODE=router` (an existing Traefik; routers opt in with the middleware label), the middleware checks stay and the router checks are scoped to the private zone, `GATEWAY_COOKIE_DOMAIN`:
+
+- **ungated** (error): a router serving an exact host equal to or under the cookie domain without the gateway middleware. Routers outside the zone are never checked.
+- **bypass** (error): a Traefik service reached by at least one router with the middleware and at least one without it, wherever the second router's host is.
+- **gateway-router-missing / gateway-router-broken** (error): `passkey-gateway-auth` or `passkey-gateway-admin` is not in Traefik, or is disabled.
+- **unparsed** (warning): a router whose hosts cannot be determined or include a `HostRegexp`, so zone membership is unknown.
+- **unscoped** (warning): as above, for protected routers in the zone.
+- **nothing-protected** (warning): no router in the zone carries the middleware yet.
+
+`gatewayctl lint` exits 1 on any finding in entrypoint mode, and only on errors in router mode.
 
 Discovery failures are logged and shown in the admin UI. They never affect authorization: the forwardAuth path does not read discovered data or call the Traefik API.
 

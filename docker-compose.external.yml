@@ -6,11 +6,17 @@
 #   TRAEFIK_NETWORK=proxy          # the Docker network your Traefik reaches containers on
 #   TRAEFIK_ENTRYPOINT=websecure   # its HTTPS entrypoint
 #   TRAEFIK_API_URL=               # optional: its API, for router discovery and lint
+#   PROTECT_MODE=router            # or entrypoint
 #
-# Your Traefik must read Docker labels (providers.docker) and, for default-closed,
-# put the gateway on every router of its HTTPS entrypoint (static configuration):
+# Your Traefik must read Docker labels (providers.docker). Nothing changes for your
+# existing routers: protection is opt-in, one label on each router to lock:
 #
-#   --entrypoints.websecure.http.middlewares=passkey-auth@docker
+#   traefik.http.routers.<name>.middlewares=passkey-auth@docker
+#
+# (append passkey-auth@docker if the router already has middlewares). gatewayctl lint
+# requires it on every router serving a host inside GATEWAY_COOKIE_DOMAIN.
+# PROTECT_MODE=entrypoint instead expects the middleware on the whole entrypoint
+# (--entrypoints.<ep>.http.middlewares=passkey-auth@docker), like the full stack.
 #
 # See README: "Using an existing Traefik". The project name matches
 # docker-compose.yml, so switching between the two keeps the gateway's database.
@@ -36,6 +42,9 @@ services:
       TRAEFIK_API_URL: ${TRAEFIK_API_URL:-}
       TRAEFIK_POLL_SECONDS: ${TRAEFIK_POLL_SECONDS:-60}
       TRAEFIK_PUBLIC_ENTRYPOINTS: ${TRAEFIK_ENTRYPOINT:-websecure}
+      # router: routers opt in with the middleware label; entrypoint: it is on the
+      # whole entrypoint. Decides what gatewayctl lint requires.
+      PROTECT_MODE: ${PROTECT_MODE:-router}
       GATEWAY_REQUIRE_APPROVAL: ${GATEWAY_REQUIRE_APPROVAL:-false}
       GATEWAY_SELF_INVITES: ${GATEWAY_SELF_INVITES:-true}
       GATEWAY_SELF_INVITE_MINUTES: ${GATEWAY_SELF_INVITE_MINUTES:-15}
