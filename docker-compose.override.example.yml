@@ -2,7 +2,9 @@
 # docker-compose.yml automatically. Site-specific services live here.
 #
 # Every router on the websecure entrypoint passes through the gateway
-# (default-closed). What differs is how the gateway treats the host:
+# (default-closed). Hosts here use the zone h.example.com from the setup wizard;
+# a host outside the zone works too once it has a scope (it signs in by handoff).
+# What differs is how the gateway treats the host:
 #   - gated:  give the host a scope in the admin UI (or with gatewayctl);
 #             until then it is unscoped (only the "*" scope reaches it).
 #   - public: add the host to the public list; requests pass unchecked, but
@@ -22,8 +24,10 @@ services:
       GF_AUTH_PROXY_HEADER_NAME: X-Gateway-User
     labels:
       - traefik.enable=true
-      - traefik.http.routers.grafana.rule=Host(`grafana.example.com`)
+      - traefik.http.routers.grafana.rule=Host(`grafana.h.example.com`)
       - traefik.http.routers.grafana.entrypoints=websecure
+      # Only needed when the image exposes several ports, or none:
+      # - traefik.http.services.grafana.loadbalancer.server.port=3000
 
   # A public service: same labels; its host goes on the gateway's public list.
   www:

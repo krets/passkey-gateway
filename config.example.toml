@@ -7,5 +7,7 @@ hosts = ["www.example.com"]
 
 # Host -> scope. A gated host not listed here needs the "*" scope (admin only).
 [hosts]
-"grafana.example.com" = "grafana"
-"*.media.example.com" = "media"
+"grafana.h.example.com" = "grafana"
+"*.media.h.example.com" = "media"
+# Outside the zone: signs in through the auth host (handoff).
+"shop.example.org" = "shop"
