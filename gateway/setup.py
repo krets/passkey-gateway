@@ -186,7 +186,9 @@ def traefik_steps(c: Config, env: dict[str, str] | None = None, t: detect.Traefi
             elif c.protect_mode == "router":
                 fixes = (f"<p class=muted>No router serves {escape(c.cookie_domain)} yet. To protect "
                          "a service, add <code>traefik.http.routers.&lt;name&gt;.middlewares="
-                         f"{escape(c.forwardauth_middleware)}</code> to its labels.</p>")
+                         f"{escape(c.forwardauth_middleware)}</code> to its labels. A host outside "
+                         f"{escape(c.cookie_domain)} also needs a scope pattern in the admin panel "
+                         "before anyone can sign in to it.</p>")
         stored_api = (f"<p class=muted>The gateway will read Traefik's API at "
                       f"<code>{escape(t.api_url)}</code> to check your routers.</p>"
                       if t is not None and t.found else "")

@@ -316,7 +316,8 @@ def create_app(cfg: Config, store: Store, mode: str = "web") -> Starlette:
         ident, parent = principal(request)
         if ident is None:
             if is_get:
-                target = cfg.admin_origin + request.url.path
+                target = cfg.admin_origin + request.url.path + (
+                    f"?{request.url.query}" if request.url.query else "")
                 return RedirectResponse(f"{cfg.auth_origin}/?rd={quote(target, safe='')}", 302,
                                         headers=headers)
             return deny(401, "Authentication required")
@@ -843,8 +844,10 @@ including this browser. Passkeys stay valid; everyone signs in again.</p>{revoke
                     note = ", ".join(sorted(policy.scopes_for(h["value"])))
                     if not note and r["gated"]:  # on an open router a scope would change nothing
                         q = quote(h["value"], safe="")
-                        note = (f"unscoped · <a href='/scopes?pattern={q}'>give it a scope</a> · "
-                                f"<a href='/public?pattern={q}'>make public</a>")
+                        state = ("unscoped" if cfg.in_zone(h["value"])
+                                 else "<span class=error>outside zone, no scope: nobody can sign in</span>")
+                        note = (f"{state} · <a href='/scopes?pattern={q}#add'>give it a scope</a> · "
+                                f"<a href='/public?pattern={q}#add'>make public</a>")
                 host_cells.append(f"<code>{escape(h['value'])}</code> → {note or 'unscoped'}")
             rows.append(f"""<tr><td>{escape(r['name'])}</td>
 <td>{'<br>'.join(host_cells) or f"<code>{escape(r['rule'])}</code>"}</td>
@@ -890,7 +893,9 @@ more labels · <code>^regex$</code> anchored regex (whole host, case-insensitive
 <p class=muted>A gated host that matches no pattern is unscoped: only <code>*</code> reaches it.
 <code>*</code> itself is built in and needs no patterns. A host outside
 <code>{escape(cfg.cookie_domain)}</code> signs in through <code>{escape(cfg.auth_host)}</code>,
-and only once a pattern here matches it.</p>
+and only once a pattern here matches it: a pattern also lets the auth host send signed-in people
+on to every host it matches, so keep patterns for outside hosts narrow (a regex such as
+<code>^.*$</code> would match any site).</p>
 <div class=card><table><tr><th>Scope</th><th>Pattern</th><th>Kind</th><th></th></tr>
 {rows or "<tr><td colspan=4 class=muted>No scope patterns yet: every gated host is unscoped (only <code>*</code> reaches it).</td></tr>"}</table></div>
 <h2 id=add>Add a pattern</h2>{pattern_form(ctx, '/scopes', '/scopes', fields or prefill(qp), True, matches)}"""

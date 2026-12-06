@@ -95,6 +95,9 @@ def test_no_session_redirects_to_login(app):
     r = TestClient(app, base_url=ADMIN, follow_redirects=False).get("/audit")
     assert r.status_code == 302
     assert r.headers["location"] == f"{AUTH}/?rd=https%3A%2F%2Fadmin.example.com%2Faudit"
+    r = TestClient(app, base_url=ADMIN, follow_redirects=False).get("/scopes?pattern=a.example.org")
+    assert r.headers["location"] == (f"{AUTH}/?rd=https%3A%2F%2Fadmin.example.com%2Fscopes"
+                                     "%3Fpattern%3Da.example.org")
 
 
 def test_normal_session_alone_never_grants_admin(boss, app):
@@ -384,13 +387,15 @@ def test_services_offer_a_scope_or_the_public_list_for_unscoped_hosts(entered, s
     raw = [{"name": n, "rule": r, "entryPoints": ["websecure"], "status": "enabled",
             "middlewares": ["passkey-auth@docker"]}
            for n, r in (("grafana@docker", "Host(`grafana.example.com`)"),
-                        ("notes@docker", "Host(`notes.example.com`)"))]
+                        ("notes@docker", "Host(`notes.example.com`)"),
+                        ("blog@docker", "Host(`blog.example.org`)"))]
     raw.append({"name": "open@docker", "rule": "Host(`open.example.com`)", "entryPoints": ["plain"],
                 "status": "enabled", "middlewares": []})
     store.sync_services(parse_routers(raw, cfg.forwardauth_middleware), [])
     page = entered.get("/services").text
-    assert "<a href='/scopes?pattern=notes.example.com'>give it a scope</a>" in page
-    assert "<a href='/public?pattern=notes.example.com'>make public</a>" in page
+    assert "unscoped · <a href='/scopes?pattern=notes.example.com#add'>give it a scope</a>" in page
+    assert "<a href='/public?pattern=notes.example.com#add'>make public</a>" in page
+    assert "outside zone, no scope: nobody can sign in</span> · <a href='/scopes?pattern=blog.example.org#add'>" in page
     assert "pattern=grafana.example.com" not in page          # already has a scope
     assert "pattern=open.example.com" not in page             # no gateway: a scope changes nothing
     assert "value='notes.example.com'" in entered.get("/scopes?pattern=notes.example.com").text

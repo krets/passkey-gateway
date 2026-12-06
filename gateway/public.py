@@ -244,10 +244,13 @@ def create_app(cfg: Config, store: Store) -> Starlette:
                 return RedirectResponse(f"{cfg.auth_origin}/?rd={quote(target, safe='')}", 302,
                                         headers=headers)
             if not handoff_host(host):
+                fix = (f"{cfg.admin_origin}/scopes?pattern={quote(host, safe='')}#add"
+                       if cfg.admin_host else None)
                 return page(pages.message_page(
                     "Not set up", f"{host} is not inside {cfg.cookie_domain} and has no scope "
                     "yet, so nobody can sign in to it. The administrator can give it one.",
-                    asset_base=cfg.auth_origin), 403)
+                    fix, asset_base=cfg.auth_origin,
+                    link_text="Give it a scope in the admin panel"), 403)
             return start_handoff(raw, target)
 
         if not policy.allows(ident.scopes, host):
