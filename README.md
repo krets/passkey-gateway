@@ -241,7 +241,9 @@ TRAEFIK_ACME_CA_SERVER=https://acme-staging-v02.api.letsencrypt.org/directory
 ```
 
 Start on the **staging CA**: Let's Encrypt's production rate limits are easy to hit while
-DNS or tokens are wrong. Once staging issues a certificate, remove
+DNS or tokens are wrong. Browsers do not trust staging certificates, and passkeys refuse
+to work on a page with a certificate error, so nobody can sign in yet. Once staging issues
+a certificate, remove
 `TRAEFIK_ACME_CA_SERVER` (production is the default), delete the staging `acme.json`
 (`docker compose down && docker volume rm edge_letsencrypt`) and start again. Other lego
 DNS providers work the same way; add their credential variables to the `traefik` service
