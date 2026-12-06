@@ -39,8 +39,6 @@ function needsStepUp(form) {
 document.addEventListener('click', e => {
   const btn = e.target.closest('button[name=op]');
   if (btn && btn.form) btn.form.dataset.op = btn.value;
-  const copy = e.target.closest('[data-copy]');
-  if (copy) navigator.clipboard.writeText(document.getElementById(copy.dataset.copy).textContent);
 });
 
 document.addEventListener('submit', async e => {

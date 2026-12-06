@@ -649,6 +649,7 @@ def create_app(cfg: Config, store: Store) -> Starlette:
         Route("/logout", logout, methods=["POST"]),
         Route("/healthz", health),
         Route(PROBE_PREFIX + "{key}", probe),
+        Route("/favicon.ico", pages.favicon),
         Route("/static/{name}", pages.static),
         Route("/api/login/options", login_options, methods=["POST"]),
         Route("/api/login/verify", login_verify, methods=["POST"]),

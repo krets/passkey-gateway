@@ -52,6 +52,7 @@ def signed_in(client: TestClient) -> str:
     assert r.status_code == 303 and r.headers["location"] == "/setup"
     page = client.get("/setup")
     assert page.status_code == 200 and "Protected zone" in page.text
+    assert "<main class='mid'>" in page.text and "favicon.svg" in page.text
     return re.search(r"name=csrf value='([^']+)'", page.text).group(1)
 
 
@@ -61,6 +62,8 @@ def test_fresh_start_is_setup_mode(bare_env):
     auth = TestClient(setup.auth_app(cfg))
     assert auth.get("/verify", headers={"X-Forwarded-Host": "app.example.com"}).status_code == 503
     assert auth.get("/healthz").status_code == 200
+    assert auth.get("/favicon.ico").status_code == 200
+    assert auth.get("/static/favicon.svg").headers["content-type"].startswith("image/svg+xml")
     assert auth.get("/anything").status_code == 503
 
 
@@ -89,6 +92,10 @@ def test_zone_sets_everything_and_enrolls_the_first_admin(wizard, bare_env):
         "GATEWAY_AUTH_HOST": "auth.h.example.com", "GATEWAY_ADMIN_HOST": "admin.h.example.com",
         "GATEWAY_RP_NAME": "h.example.com"}
     link = re.search(r"https://auth\.h\.example\.com/enroll#[\w-]+", r.text).group(0)
+    assert "<main class='mid'>" in r.text and "<main class='narrow'>" not in r.text
+    assert f"<div class=link id=newlink>{link}</div>" in r.text
+    assert "data-copy=newlink" in r.text and "class=ic-copy" in r.text
+    assert "/static/copy.js" in r.text and c.get("/static/copy.js").status_code == 200
     assert "GATEWAY_AUTH_HOST=auth.h.example.com" in r.text
 
     # The wizard is closed once setup is saved, even with the old cookie.

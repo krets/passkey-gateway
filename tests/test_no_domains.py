@@ -26,6 +26,7 @@ ALLOWED = re.compile(r"""^(
   | (.+\.)?pythonhosted\.org | pypi\.org
   | claude\.ai
   | (.+\.)?cloudflare\.com | go-acme\.github\.io
+  | (www\.)?w3\.org
 )$""", re.X | re.I)
 
 SKIP = {"tests/test_no_domains.py"}

@@ -7,6 +7,7 @@
 html { scrollbar-gutter: stable; }
 body { margin:0; font:15px/1.5 system-ui, sans-serif; color:var(--fg); background:var(--bg); }
 main { max-width: 980px; margin: 0 auto; padding: 32px 16px; }
+main.mid { max-width: 720px; }
 main.narrow { max-width: 420px; padding-top: 12vh; }
 .card.mid { max-width: 620px; margin: 6vh auto 0; }
 h1 { font-size: 22px; margin: 0 0 16px; } h2 { font-size: 17px; margin: 28px 0 10px; }
@@ -32,7 +33,7 @@ th { font-weight:600; color:var(--muted); font-size:12px; text-transform:upperca
 .grid { display:grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 0 14px; }
 .row { display:flex; gap:6px; flex-wrap:wrap; align-items:center; }
 .row form { display:inline-flex; gap:4px; } .row input { width:auto; }
-.link { font-family: ui-monospace, monospace; word-break: break-all; padding:10px;
+.link { font: 13px/1.45 ui-monospace, monospace; word-break: break-all; padding:10px;
   background:var(--bg); border-radius:7px; border:1px dashed var(--line); }
 a { color: var(--accent); }
 code { font: 13px ui-monospace, monospace; }
@@ -50,6 +51,8 @@ form.inline { display:inline; }
 .filters { display:flex; gap:8px; flex-wrap:wrap; align-items:end; margin-bottom:12px; }
 .filters div { min-width:140px; }
 pre.diff { margin:0; white-space:pre-wrap; font-size:12px; }
+pre:not(.diff) { padding:10px 12px; background:var(--bg); border:1px solid var(--line);
+  border-radius:7px; overflow-x:auto; font:13px/1.5 ui-monospace, monospace; }
 
 /* People list: one table, a <tbody> per section, one line per row */
 table.people { table-layout: fixed; }
@@ -162,8 +165,17 @@ details.other input.unknown-input { border-color: var(--warn); }
 .newgrid .span2 { grid-column: span 2; }
 label.check { display: flex; align-items: baseline; gap: 8px; color: var(--fg); font-size: 14px; margin: 14px 0 4px; }
 label.check input { width: auto; margin: 0; }
-.linkrow { display: flex; gap: 8px; align-items: center; }
-.linkrow .link { flex: 1; }
+.linkrow { position: relative; }
+.linkrow .link { padding-right: 44px; min-height: 44px; display: flex; align-items: center; }
+.copybtn { position: absolute; right: 6px; top: 50%; transform: translateY(-50%);
+  padding: 6px; line-height: 0; border-radius: 6px; border: 1px solid var(--line);
+  background: var(--card); color: var(--muted); }
+.copybtn:hover, .copybtn:focus-visible { color: var(--fg); border-color: var(--muted); }
+.copybtn svg { width: 16px; height: 16px; display: block; }
+.copybtn .ic-ok { display: none; color: var(--ok); }
+.copybtn.copied { border-color: var(--ok); }
+.copybtn.copied .ic-copy { display: none; }
+.copybtn.copied .ic-ok { display: block; }
 .warnflash { border-color: var(--warn); color: var(--warn); }
 .dangerzone { border-color: color-mix(in srgb, var(--bad) 45%, var(--line)); }
 .dangerzone .row.between { margin: 0; flex-wrap: nowrap; gap: 16px; }

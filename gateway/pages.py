@@ -13,8 +13,27 @@ from starlette.requests import Request
 from starlette.responses import PlainTextResponse, Response
 
 STATIC_DIR = pathlib.Path(__file__).parent / "static"
-STATIC_TYPES = {".css": "text/css; charset=utf-8", ".js": "text/javascript; charset=utf-8"}
+STATIC_TYPES = {
+    ".css": "text/css; charset=utf-8",
+    ".js": "text/javascript; charset=utf-8",
+    ".svg": "image/svg+xml",
+}
 STATIC_FILES = {p.name: p.read_bytes() for p in STATIC_DIR.iterdir() if p.suffix in STATIC_TYPES}
+
+COPY_ICON = (
+    "<svg class=ic-copy viewBox='0 0 24 24' fill=none stroke=currentColor stroke-width=2 "
+    "stroke-linecap=round stroke-linejoin=round aria-hidden=true>"
+    "<rect x=9 y=9 width=13 height=13 rx=2 />"
+    "<path d='M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1'/></svg>"
+    "<svg class=ic-ok viewBox='0 0 24 24' fill=none stroke=currentColor stroke-width=2.2 "
+    "stroke-linecap=round stroke-linejoin=round aria-hidden=true>"
+    "<path d='M20 6 9 17l-5-5'/></svg>"
+)
+
+
+def copy_button(target_id: str, label: str = "Copy link") -> str:
+    return (f"<button class=copybtn type=button data-copy={escape(target_id)} "
+            f"aria-label='{escape(label)}' title='{escape(label)}'>{COPY_ICON}</button>")
 
 
 def static(request: Request) -> Response:
@@ -22,18 +41,30 @@ def static(request: Request) -> Response:
     if name not in STATIC_FILES:
         return PlainTextResponse("Not found", 404)
     headers = {"Cache-Control": "no-cache"}
-    if name.endswith(".css"):
-        # Denial pages on hosts outside the zone load it cross-site; a proxy-wide
-        # Cross-Origin-Resource-Policy: same-site would otherwise block it there.
+    if name.endswith((".css", ".svg")):
+        # Denial pages on hosts outside the zone load assets cross-site; a proxy-wide
+        # Cross-Origin-Resource-Policy: same-site would otherwise block them there.
         headers["Cross-Origin-Resource-Policy"] = "cross-origin"
+    if name.endswith(".svg"):
+        headers["Content-Security-Policy"] = "default-src 'none'"
+        headers["X-Content-Type-Options"] = "nosniff"
     return Response(STATIC_FILES[name], media_type=STATIC_TYPES[pathlib.Path(name).suffix],
                     headers=headers)
 
 
+def favicon(request: Request) -> Response:
+    return Response(STATIC_FILES["favicon.svg"], media_type="image/svg+xml", headers={
+        "Cache-Control": "no-cache",
+        "Cross-Origin-Resource-Policy": "cross-origin",
+        "Content-Security-Policy": "default-src 'none'",
+        "X-Content-Type-Options": "nosniff",
+    })
+
+
 def csp(style_origin: str = "") -> str:
-    styles = f"'self' {style_origin}".strip()
-    return ("default-src 'none'; script-src 'self'; connect-src 'self'; img-src 'self';"
-            f" style-src {styles}; form-action 'self'; base-uri 'none'; frame-ancestors 'none'")
+    assets = f"'self' {style_origin}".strip()
+    return (f"default-src 'none'; script-src 'self'; connect-src 'self'; img-src {assets};"
+            f" style-src {assets}; form-action 'self'; base-uri 'none'; frame-ancestors 'none'")
 
 
 def security_headers(style_origin: str = "", *, no_store: bool = True) -> dict[str, str]:
@@ -44,16 +75,19 @@ def security_headers(style_origin: str = "", *, no_store: bool = True) -> dict[s
     return h
 
 
-def page(title: str, body: str, *, narrow: bool = False, scripts: tuple[str, ...] = (),
-         asset_base: str = "", meta: dict[str, str] | None = None, header: str = "") -> str:
+def page(title: str, body: str, *, narrow: bool = False, mid: bool = False,
+         scripts: tuple[str, ...] = (), asset_base: str = "",
+         meta: dict[str, str] | None = None, header: str = "") -> str:
     js = "".join(f"<script src='{asset_base}/static/{s}' defer></script>" for s in scripts)
     metas = "".join(f"<meta name={k} content='{escape(v)}'>" for k, v in (meta or {}).items())
+    cls = "narrow" if narrow else "mid" if mid else ""
     return (f"<!doctype html><html lang=en><head><meta charset=utf-8>"
             f"<meta name=viewport content='width=device-width,initial-scale=1'>"
             f"<meta name=referrer content=no-referrer>{metas}"
             f"<title>{escape(title)}</title>"
+            f"<link rel=icon href='{asset_base}/static/favicon.svg' type=image/svg+xml>"
             f"<link rel=stylesheet href='{asset_base}/static/app.css'>{js}</head>"
-            f"<body>{header}<main class='{'narrow' if narrow else ''}'>{body}</main></body></html>")
+            f"<body>{header}<main class='{cls}'>{body}</main></body></html>")
 
 
 def topbar(site: str, admin_url: str | None, current: str = "") -> str:
@@ -151,10 +185,10 @@ Open it on the new device (or send it to yourself) and create the passkey there.
   <div id=newinvite hidden>
     <p>Open this link on the new device. It works once, for {ttl_minutes} minutes:</p>
     <div class=linkrow><div class=link id=newlink></div>
-    <button class=small id=copy type=button>Copy</button></div>
+    {copy_button("newlink")}</div>
   </div>
   <div id=err class=err></div>
-</div>""", scripts=("webauthn.js", "account.js"),
+</div>""", scripts=("webauthn.js", "copy.js", "account.js"),
                 header=topbar(site, admin_url, "/account"))
 
 

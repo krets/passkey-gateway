@@ -280,6 +280,27 @@ def test_landing_page_links(cfg, store):
     assert "href='/account'" in page and f"href='{cfg.admin_origin}/'" in page
     anon = TestClient(public.create_app(cfg, store), base_url=AUTH).get("/").text
     assert "id=go" in anon and "/account" not in anon
+    assert "<link rel=icon href='/static/favicon.svg' type=image/svg+xml>" in anon
+
+
+def test_auth_favicon_and_denial_icon_csp(cfg, store):
+    auth = TestClient(public.create_app(cfg, store), base_url=AUTH)
+    for path in ("/static/favicon.svg", "/favicon.ico"):
+        r = auth.get(path)
+        assert r.status_code == 200
+        assert r.headers["content-type"].startswith("image/svg+xml")
+        assert r.headers["cross-origin-resource-policy"] == "cross-origin"
+    token, _ = approved_session(store, cfg, "Limited", "grafana")
+    denial = auth.get("/verify", headers={
+        "X-Forwarded-Host": "secret.example.com",
+        "X-Forwarded-Proto": "https",
+        "X-Forwarded-Uri": "/",
+        "Accept": "text/html",
+        "Cookie": f"pkg_session={token}",
+    })
+    assert denial.status_code == 403
+    assert f"<link rel=icon href='{AUTH}/static/favicon.svg'" in denial.text
+    assert f"img-src 'self' {AUTH}" in denial.headers["content-security-policy"]
 
 
 def test_v2_database_gets_admin_flag_from_star(tmp_path):

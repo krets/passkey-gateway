@@ -20,8 +20,6 @@ if (add) add.addEventListener('click', async () => {
   } catch (e) { setErr(explain(e)); }
 });
 document.addEventListener('click', async e => {
-  if (e.target.id === 'copy')
-    navigator.clipboard.writeText(document.getElementById('newlink').textContent);
   const revoke = e.target.closest('[data-revoke]');
   if (revoke) {
     if (!confirm('Revoke the passkey "' + revoke.dataset.name + '"? It stops working everywhere at once.')) return;

@@ -350,7 +350,11 @@ def test_security_headers(entered, boss, app):
         assert "unsafe-inline" not in h["content-security-policy"]
         assert h["cache-control"] == "no-store"
         assert h["referrer-policy"] == "no-referrer"
+        assert "<link rel=icon href='/static/favicon.svg' type=image/svg+xml>" in r.text
         assert "<script>" not in r.text and " style=" not in r.text and "onclick" not in r.text
+    for path in ("/static/favicon.svg", "/favicon.ico"):
+        icon = boss.client(app).get(path)
+        assert icon.status_code == 200 and icon.headers["content-type"].startswith("image/svg+xml")
 
 
 # ---- audit and pages -------------------------------------------------------
@@ -407,6 +411,7 @@ def test_account_lifecycle_through_admin(entered, store, boss):
     r = entered.post("/accounts", data={"csrf": csrf, "back": "/", "name": "Ann",
                                         "scopes": "grafana", "max_passkeys": "2", "link_hours": "1"})
     assert "/enroll#" in r.text and "enrolls one passkey" in r.text
+    assert "data-copy=newlink" in r.text and "class=ic-copy" in r.text and " style=" not in r.text
     acct = store.q("SELECT * FROM accounts WHERE name='Ann'")[0]
     assert acct["max_passkeys"] == 2 and len(store.open_invites(acct["id"])) == 1
     # A second link fills the limit of 2; a third is refused.

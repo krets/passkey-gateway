@@ -275,7 +275,8 @@ def auth_app(cfg: Config) -> Starlette:
                                        narrow=True), 503, headers=headers)
 
     return Starlette(routes=[
-        Route("/verify", verify), Route("/healthz", health), Route("/static/{name}", pages.static),
+        Route("/verify", verify), Route("/healthz", health),
+        Route("/favicon.ico", pages.favicon), Route("/static/{name}", pages.static),
         Route("/{path:path}", other, methods=["GET", "HEAD", "POST"]),
     ])
 
@@ -289,7 +290,8 @@ def wizard_app(env: dict[str, str], cfg: Config, store: Store, problems: list[st
     done = False
 
     def html(body: str, status: int = 200) -> HTMLResponse:
-        return HTMLResponse(pages.page("Gateway setup", body, narrow=True), status, headers=headers)
+        return HTMLResponse(pages.page("Gateway setup", body, mid=True, scripts=("copy.js",)),
+                            status, headers=headers)
 
     def csrf_of(request: Request) -> str | None:
         return sessions.get(request.cookies.get(SETUP_COOKIE, ""))
@@ -420,7 +422,8 @@ autocomplete=new-password>
         invite = (f"""<h2>First passkey</h2><p>{first} the passkey for
 <strong>{escape(result.admin_name)}</strong> with this link. It works once, for 7 days, and is
 shown only now, so copy it:</p>
-<div class=linkrow><div class=link>{escape(result.invite)}</div></div>
+<div class=linkrow><div class=link id=newlink>{escape(result.invite)}</div>
+{pages.copy_button("newlink")}</div>
 <p class=muted>Lost it? <code>gatewayctl list-accounts</code> shows the account's id, and
 <code>gatewayctl issue-invite --account &lt;id&gt; --preapprove</code> issues another (run both
 with <code>docker compose exec gateway</code>).</p>""" if result.invite else
@@ -503,7 +506,7 @@ database.</p></div>""", 401)
         return RedirectResponse("/setup", 303, headers=headers)
 
     return Starlette(routes=[
-        Route("/", root), Route("/static/{name}", pages.static),
+        Route("/", root), Route("/favicon.ico", pages.favicon), Route("/static/{name}", pages.static),
         Route("/setup", setup_get, methods=["GET", "HEAD"]),
         Route("/setup", setup_post, methods=["POST"]),
     ])

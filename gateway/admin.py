@@ -289,7 +289,7 @@ def create_app(cfg: Config, store: Store, mode: str = "web") -> Starlette:
         return client_ip(request, cfg.trusted_proxies)
 
     def html(body: str, status: int = 200, title: str = "Gateway admin", *, narrow: bool = False,
-             scripts: tuple[str, ...] = ("webauthn.js", "admin.js"), meta=None) -> HTMLResponse:
+             scripts: tuple[str, ...] = ("webauthn.js", "copy.js", "admin.js"), meta=None) -> HTMLResponse:
         return HTMLResponse(pages.page(title, body, narrow=narrow, scripts=scripts, meta=meta),
                             status, headers=headers)
 
@@ -1080,7 +1080,7 @@ headers are still stripped before the backend.</p>
 <p>Invite link for <strong>{escape(name)}</strong>: it enrolls one passkey and works until
 {fmt_date(now() + ttl)}. It is shown once, so copy it now:</p>
 <div class=linkrow><div class=link id=newlink>{escape(link)}</div>
-<button class=small data-copy=newlink type=button>Copy</button></div></div>"""
+{pages.copy_button("newlink")}</div></div>"""
 
     def credential_or_fail(params):
         try:
@@ -1521,6 +1521,7 @@ headers are still stripped before the backend.</p>
     routes = [Route(path, view(path)) for path in PAGES] + [
         Route("/people/{id:int}", person_view),
         Route("/invites", old_invites),
+        Route("/favicon.ico", pages.favicon),
         Route("/static/{name}", static),
         Route(PROBE_PREFIX + "{key}", lambda request: probe_answer(store, request.path_params["key"])),
         Route("/logout", logout, methods=["POST"]),
