@@ -75,6 +75,38 @@ the wizard, set the identity in `.env` instead (`GATEWAY_RP_ID`, `GATEWAY_AUTH_H
 `docker compose exec gateway gatewayctl issue-invite --scope '*' --label me --admin`. Everything site-specific lives in `.env` and
 `docker-compose.override.yml`, both gitignored; the tracked files contain no domain.
 
+### Protect a container
+
+With the zone `h.example.com`, putting a container behind the passkey takes three steps:
+
+1. Add it to `docker-compose.override.yml` on the `edge` network, with a router on
+   `websecure`:
+
+   ```yaml
+   services:
+     notes:
+       image: example/notes
+       networks: [edge]
+       labels:
+         - traefik.enable=true
+         - traefik.http.routers.notes.rule=Host(`notes.h.example.com`)
+         - traefik.http.routers.notes.entrypoints=websecure
+         # if the image exposes several ports, or none:
+         # - traefik.http.services.notes.loadbalancer.server.port=8080
+   ```
+
+   and run `docker compose up -d`.
+2. DNS: nothing to do if a wildcard record `*.h.example.com` points here; otherwise add
+   a record for `notes.h.example.com`.
+3. Admin panel → Scopes: add the pattern `notes.h.example.com` to a scope, say `notes`,
+   then grant `notes` to the people who should get in (People → Edit). Until then only
+   accounts with `*` can open it.
+
+It is closed from the start: anyone else who opens `https://notes.h.example.com` is sent
+to sign in. A host outside the zone works the same way once it has a scope (see
+*Protecting hosts outside the zone*). On a Traefik you already run, also add the
+middleware label (see the next section).
+
 ### Using an existing Traefik
 
 `docker-compose.yml` runs Traefik itself, on ports 80 and 443, and gets the certificate.
