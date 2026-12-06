@@ -38,6 +38,14 @@ services:
       GATEWAY_COOKIE_NAME: ${GATEWAY_COOKIE_NAME:-pkg_session}
       GATEWAY_ADMIN_COOKIE_NAME: ${GATEWAY_ADMIN_COOKIE_NAME:-pkg_admin}
       GATEWAY_FORWARDAUTH_MIDDLEWARE: ${GATEWAY_FORWARDAUTH_MIDDLEWARE:-passkey-auth@docker}
+      GATEWAY_REDIRECT_DOMAINS: ${GATEWAY_REDIRECT_DOMAINS:-}
+      GATEWAY_SESSION_IDLE_DAYS: ${GATEWAY_SESSION_IDLE_DAYS:-}
+      GATEWAY_SESSION_MAX_DAYS: ${GATEWAY_SESSION_MAX_DAYS:-}
+      GATEWAY_RATE_LIMIT_PER_MINUTE: ${GATEWAY_RATE_LIMIT_PER_MINUTE:-}
+      GATEWAY_ADMIN_RATE_LIMIT_PER_MINUTE: ${GATEWAY_ADMIN_RATE_LIMIT_PER_MINUTE:-}
+      ADMIN_IDLE_MINUTES: ${ADMIN_IDLE_MINUTES:-}
+      ADMIN_MAX_MINUTES: ${ADMIN_MAX_MINUTES:-}
+      ADMIN_STEPUP_SECONDS: ${ADMIN_STEPUP_SECONDS:-}
       # Peers whose X-Forwarded-For is believed: your Traefik's network, plus any
       # CDN/tunnel ranges in front of it.
       TRUSTED_PROXIES: ${TRUSTED_PROXIES:-172.16.0.0/12}
@@ -45,7 +53,7 @@ services:
       # address the setup wizard found, if any; discovery and lint are off without one.
       TRAEFIK_API_URL: ${TRAEFIK_API_URL:-}
       TRAEFIK_POLL_SECONDS: ${TRAEFIK_POLL_SECONDS:-60}
-      TRAEFIK_PUBLIC_ENTRYPOINTS: ${TRAEFIK_ENTRYPOINT:-websecure}
+      TRAEFIK_PUBLIC_ENTRYPOINTS: ${TRAEFIK_PUBLIC_ENTRYPOINTS:-${TRAEFIK_ENTRYPOINT:-websecure}}
       # router: routers opt in with the middleware label; entrypoint: it is on the
       # whole entrypoint. Decides what gatewayctl lint requires.
       PROTECT_MODE: ${PROTECT_MODE:-router}
@@ -55,6 +63,16 @@ services:
       GATEWAY_DEFAULT_MAX_PASSKEYS: ${GATEWAY_DEFAULT_MAX_PASSKEYS:-2}
       ADMIN_LAN_ENABLED: ${ADMIN_LAN_ENABLED:-true}
       ADMIN_PASSWORD: ${ADMIN_PASSWORD:-}
+      # Optional: for a Traefik that uses providers.file instead of Docker labels.
+      TRAEFIK_DYNAMIC_DIR: ${TRAEFIK_DYNAMIC_DIR:-}
+      GATEWAY_INTERNAL_HOST: ${GATEWAY_INTERNAL_HOST:-passkey-gateway}
+      TRAEFIK_ENTRYPOINT: ${TRAEFIK_ENTRYPOINT:-websecure}
+      TRAEFIK_CERT_RESOLVER: ${TRAEFIK_CERT_RESOLVER:-}
+      TRAEFIK_CERT_WILDCARD: ${TRAEFIK_CERT_WILDCARD:-}
+      TRAEFIK_CERT_DOMAIN: ${TRAEFIK_CERT_DOMAIN:-}
+      GATEWAY_CHECK_SECONDS: ${GATEWAY_CHECK_SECONDS:-}
+      GATEWAY_CHECK_CA_FILE: ${GATEWAY_CHECK_CA_FILE:-}
+      GATEWAY_SEED_CONFIG: ${GATEWAY_SEED_CONFIG:-}
     volumes:
       - gateway-data:/data
     # LAN break-glass admin UI. Docker-published ports bypass ufw/firewalld INPUT

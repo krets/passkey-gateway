@@ -33,10 +33,39 @@ def gateway_env(name: str) -> set[str]:
 
 def test_both_compose_files_give_the_gateway_the_same_settings():
     base, external = gateway_env("docker-compose.yml"), gateway_env("docker-compose.external.yml")
-    assert external - base == {"TRAEFIK_PUBLIC_ENTRYPOINTS"}
-    # Only the bundled gateway writes Traefik's file; the external one uses labels.
-    assert base - external == {"TRAEFIK_DYNAMIC_DIR", "TRAEFIK_CERT_RESOLVER",
-                               "TRAEFIK_CERT_WILDCARD", "TRAEFIK_CERT_DOMAIN"}
+    assert base == external
+    # Never expose Traefik DNS credentials to the gateway.
+    assert "CF_DNS_API_TOKEN" not in base
+
+
+def test_documented_gateway_env_vars_are_forwarded():
+    """Every gateway setting in README's Environment reference reaches the container."""
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    section = readme[readme.index("## Environment reference"):]
+    section = section[:section.index("\n## ")]
+    documented = set(re.findall(r"`([A-Z][A-Z0-9_]+)`", section))
+    # Host/Traefik-only settings, or internal container path fixed by volume mounts.
+    non_gateway = {"ADMIN_LAN_BIND", "GATEWAY_DB", "TRAEFIK_ACME_EMAIL", "TRAEFIK_DNS_PROVIDER",
+                   "TRAEFIK_ACME_CA_SERVER", "CF_DNS_API_TOKEN"}
+    forwarded = gateway_env("docker-compose.yml")
+    assert (documented - non_gateway) <= forwarded
+
+
+@needs_docker
+def test_optional_env_settings_pass_through():
+    cfg = rendered("docker-compose.yml", GATEWAY_SESSION_IDLE_DAYS="14",
+                   ADMIN_STEPUP_SECONDS="600", GATEWAY_CHECK_SECONDS="0")
+    env = cfg["services"]["gateway"]["environment"]
+    assert env["GATEWAY_SESSION_IDLE_DAYS"] == "14"
+    assert env["ADMIN_STEPUP_SECONDS"] == "600"
+    assert env["GATEWAY_CHECK_SECONDS"] == "0"
+    ext = rendered("docker-compose.external.yml", TRAEFIK_NETWORK="proxy",
+                   TRAEFIK_DYNAMIC_DIR="/traefik-dynamic", TRAEFIK_CERT_RESOLVER="cf",
+                   TRAEFIK_PUBLIC_ENTRYPOINTS="websecure,extra")
+    eenv = ext["services"]["gateway"]["environment"]
+    assert eenv["TRAEFIK_DYNAMIC_DIR"] == "/traefik-dynamic"
+    assert eenv["TRAEFIK_CERT_RESOLVER"] == "cf"
+    assert eenv["TRAEFIK_PUBLIC_ENTRYPOINTS"] == "websecure,extra"
 
 
 @needs_docker
