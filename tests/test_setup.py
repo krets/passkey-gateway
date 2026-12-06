@@ -150,7 +150,9 @@ def test_environment_values_are_locked(wizard, bare_env):
     env = {**bare_env, "GATEWAY_RP_NAME": "Home"}
     c = make(env)
     csrf = signed_in(c)
-    assert "set by GATEWAY_RP_NAME" in c.get("/setup").text
+    page = c.get("/setup").text
+    assert "set by GATEWAY_RP_NAME" in page
+    assert "<details open><summary>Advanced</summary>" in page
     r = c.post("/setup", data={"csrf": csrf, "zone": "h.example.com", "admin_name": "Jo",
                                "GATEWAY_RP_NAME": "Ignored"})
     assert r.status_code == 200
@@ -166,7 +168,41 @@ def test_existing_admin_is_kept(wizard):
     csrf = signed_in(c)
     r = c.post("/setup", data={"csrf": csrf, "zone": "h.example.com"})
     assert r.status_code == 200 and "/enroll#" not in r.text
+    assert "The link works once" not in r.text and "The passkey link below" not in r.text
+    assert "gatewayctl issue-invite" in r.text
     assert store.q("SELECT COUNT(*) AS n FROM accounts")[0]["n"] == 1
+
+
+def test_existing_admin_can_reissue_invite_on_rerun(wizard, bare_env):
+    make, store, finished = wizard
+    acct = store.create_account("Old", "*", 1, None, admin=True)
+    old_inv, _ = store.create_invite(acct, 3600, "setup", preapproved=True)
+    c = make()
+    csrf = signed_in(c)
+    page = c.get("/setup").text
+    assert "name=reissue_invite" in page and "Old" in page
+    r = c.post("/setup", data={"csrf": csrf, "zone": "new.example.com", "reissue_invite": "1"})
+    assert r.status_code == 200 and finished == [True]
+    link = re.search(r"https://auth\.new\.example\.com/enroll#[\w-]+", r.text).group(0)
+    assert store.invite(old_inv)["cancelled"] == 1
+    assert len(store.open_invites(acct)) == 1
+    cfg, problems = load(bare_env, store.settings())
+    assert problems == []
+    _, resp = redeem(cfg, store, link)
+    assert resp.status_code == 200 and resp.json()["approved"] is True
+
+
+def test_reissue_invite_respects_passkey_limit(wizard):
+    make, store, finished = wizard
+    acct = store.create_account("Old", "*", 1, None, admin=True)
+    inv, _ = store.create_invite(acct, 3600, "setup", preapproved=True)
+    store.add_credential(inv, b"k" * 16, b"pk", 0, "phone", "", True)
+    store.approve(b"k" * 16)
+    c = make()
+    csrf = signed_in(c)
+    r = c.post("/setup", data={"csrf": csrf, "zone": "new.example.com", "reissue_invite": "1"})
+    assert r.status_code == 400 and "passkey limit" in r.text
+    assert store.settings() == {} and finished == []
 
 
 def test_token_file(bare_env, tmp_path):
@@ -252,3 +288,30 @@ def test_traefik_api_address_is_validated(wizard):
     r = c.post("/setup", data={"csrf": csrf, "zone": "h.example.com", "admin_name": "Jo",
                                "TRAEFIK_API_URL": "traefik:8080"})
     assert r.status_code == 400 and "starts with http://" in r.text and store.settings() == {}
+
+
+def test_external_wizard_can_test_traefik_api_before_saving(wizard, bare_env, monkeypatch):
+    make, store, finished = wizard
+
+    def probe(cfg, api_url=""):
+        if api_url == "http://proxy:8080":
+            t = fake_traefik(api_url)
+            from gateway.discovery import parse_router
+            t.routers.append(parse_router({"name": "passkey-gateway-auth@docker",
+                                           "rule": "Host(``)", "status": "disabled"},
+                                          cfg.forwardauth_middleware))
+            return t
+        return detect.Traefik(api_url or "http://traefik:8080", error="URLError: no such host")
+
+    monkeypatch.setattr(detect, "detect", probe)
+    c = make({**bare_env, "PROTECT_MODE": "router"})
+    csrf = signed_in(c)
+    assert "not found" in c.get("/setup").text
+    r = c.post("/setup", data={"csrf": csrf, "op": "detect", "zone": "h.example.com",
+                               "admin_name": "Jo", "TRAEFIK_API_URL": "http://proxy:8080"})
+    assert r.status_code == 200
+    assert "Traefik 3.7.19" in r.text and "2 routers" in r.text
+    assert "value='h.example.com'" in r.text and "value='Jo'" in r.text
+    assert store.settings() == {} and finished == []
+    bad = c.post("/setup", data={"csrf": csrf, "op": "detect", "TRAEFIK_API_URL": "proxy:8080"})
+    assert bad.status_code == 400 and "starts with http://" in bad.text and finished == []

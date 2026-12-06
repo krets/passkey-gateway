@@ -27,7 +27,7 @@ from starlette.routing import Route
 
 from . import checks, detect, pages
 from .config import Config, env_settings, from_env, merged_env
-from .discovery import lint
+from .discovery import GATEWAY_ROUTERS, lint
 from .public import RateLimit
 from .store import Store
 
@@ -111,9 +111,20 @@ def apply(env: dict[str, str], store: Store, form: dict[str, str],
     elif not cfg.admin_host:
         problems.append("The admin host is required.")
     admin_name = form.get("admin_name", "").strip()
-    need_admin = not store.has_admin()
+    existing = store.q("SELECT id, name FROM accounts WHERE admin=1 AND revoked=0 ORDER BY id LIMIT 1")
+    existing_admin = existing[0] if existing else None
+    need_admin = existing_admin is None
+    reissue = not need_admin and form.get("reissue_invite") == "1"
+    open_setup_invites: list[int] = []
     if need_admin and not admin_name:
         problems.append("Enter a name for the first admin.")
+    elif reissue:
+        open_setup_invites = [i["id"] for i in store.open_invites(existing_admin["id"])
+                              if i["created_by"] == "setup"]
+        used, cap = store.slots(existing_admin["id"])
+        if used - len(open_setup_invites) >= cap:
+            problems.append(f"{existing_admin['name']} is already at its passkey limit ({cap}); "
+                            "leave the fresh invite unticked and use gatewayctl after setup.")
     password, again = form.get("password", ""), form.get("password2", "")
     if password or again:
         if password != again:
@@ -136,6 +147,15 @@ def apply(env: dict[str, str], store: Store, form: dict[str, str],
         invite = f"{cfg.auth_origin}/enroll#{token}"
         store.audit("setup", "account.create", admin_name, None,
                     {"scopes": "*", "admin": True}, account_id=account)
+    elif reissue:
+        for inv_id in open_setup_invites:
+            store.cancel_invite(inv_id)
+        inv_id, token = store.create_invite(existing_admin["id"], INVITE_TTL, "setup", preapproved=True)
+        invite = f"{cfg.auth_origin}/enroll#{token}"
+        admin_name = existing_admin["name"]
+        store.audit("setup", "invite.create", f"invite {inv_id} for account {existing_admin['id']}",
+                    after={"issued_by": "setup", "ttl_seconds": INVITE_TTL, "preapproved": True},
+                    account_id=existing_admin["id"])
     return Result(cfg, invite, admin_name, traefik)
 
 
@@ -151,9 +171,10 @@ certificate resolver or check your routers. The API must be on an internal entry
 (<code>--api=true --api.insecure=true</code>, never published).</p>"""
     labels = ("" if t.reads_labels else "<p class=err>This Traefik does not read Docker labels "
               "(<code>providers.docker</code>), which the gateway's routes and middleware use.</p>")
+    other = sum(r.base_name not in GATEWAY_ROUTERS for r in t.routers)
     return f"""<p><span class='pill ok'>found</span> Traefik {escape(t.version)} at
 <code>{escape(t.api_url)}</code>: HTTPS entrypoint <code>{escape(t.entrypoint or "?")}</code>,
-certificate resolver <code>{escape(t.resolver or "none in use")}</code>, {len(t.routers)} routers,
+certificate resolver <code>{escape(t.resolver or "none in use")}</code>, {other} routers,
 providers {escape(", ".join(t.providers) or "none")}.</p>{labels}"""
 
 
@@ -172,7 +193,7 @@ def env_snippet(c: Config, env: dict[str, str], t: detect.Traefik | None) -> lis
 
 
 def traefik_steps(c: Config, env: dict[str, str] | None = None, t: detect.Traefik | None = None,
-                  store: Store | None = None) -> str:
+                  store: Store | None = None, *, has_invite: bool = True) -> str:
     """What is left outside the gateway for its hosts to answer over HTTPS."""
     hosts = [h for h in (c.auth_host, c.admin_host) if h]
     if not c.traefik_dynamic_dir:
@@ -197,11 +218,12 @@ def traefik_steps(c: Config, env: dict[str, str] | None = None, t: detect.Traefi
         stored_api = (f"<p class=muted>The gateway will read Traefik's API at "
                       f"<code>{escape(t.api_url)}</code> to check your routers.</p>"
                       if t is not None and t.found else "")
+        link_note = ("<p class=muted>The passkey link below only works once the sign-in host "
+                     "answers over HTTPS through Traefik.</p>" if has_invite else "")
         return f"""<h2>Traefik</h2>
 <p>The gateway's routes come from its Docker labels, which read <code>.env</code>. Add these
 lines to it, then run <code>docker compose up -d</code>:</p><pre>{escape(lines)}</pre>
-{stored_api}{fixes}
-<p class=muted>The passkey link below only works once the sign-in host answers over HTTPS through Traefik.</p>"""
+{stored_api}{fixes}{link_note}"""
     if c.cert_wildcard:
         records = f"*.{c.cert_domain}"
         cert = (f"Traefik requests the wildcard certificate <code>*.{escape(c.cert_domain)}</code> "
@@ -212,13 +234,15 @@ lines to it, then run <code>docker compose up -d</code>:</p><pre>{escape(lines)}
                 "443 must be reachable from the internet. For a wildcard certificate instead (no "
                 "inbound port needed, host names stay out of certificate logs), set "
                 "<code>TRAEFIK_DNS_PROVIDER</code> and its credentials in <code>.env</code>.")
+    link_note = (f"<p class=muted>The link works once <code>{escape(c.auth_origin)}</code> answers.</p>"
+                 if has_invite else "")
     return f"""<h2>Traefik</h2>
 <p>Traefik has the gateway's routes already: the gateway wrote them to its configuration
 directory. What remains:</p>
 <ul><li>DNS: <code>{escape(records)}</code> must point at this server. A wildcard record
 <code>*.{escape(c.service_domain)}</code> covers every service you add later.</li>
 <li>{cert}</li></ul>
-<p class=muted>The link works once <code>{escape(c.auth_origin)}</code> answers.</p>"""
+{link_note}"""
 
 
 def dns_report(c: Config, found: list) -> str:
@@ -302,7 +326,7 @@ def wizard_app(env: dict[str, str], cfg: Config, store: Store, problems: list[st
         known = {**stored, **locked}
         was_host_only = bool(known.get("GATEWAY_COOKIE_DOMAIN")) and (
             known.get("GATEWAY_COOKIE_DOMAIN") == known.get("GATEWAY_AUTH_HOST"))
-        zone = form.get("zone") if form else (
+        zone = form.get("zone", "") if "zone" in form else (
             (known.get("GATEWAY_RP_ID") if was_host_only else known.get("GATEWAY_COOKIE_DOMAIN"))
             or known.get("GATEWAY_RP_ID") or "")
         host_only = form.get("cookie") == "host" if form else was_host_only
@@ -322,9 +346,21 @@ def wizard_app(env: dict[str, str], cfg: Config, store: Store, problems: list[st
                + "".join(f"<li>{escape(p)}</li>" for p in shown) + "</ul></div>") if shown else ""
         advanced = "".join(field(v, form.get(v, ""), locked, "derived from the zone")
                            for v in ADVANCED)
-        open_adv = " open" if any(form.get(v) for v in ADVANCED) else ""
-        if store.has_admin():
-            admin = "<p class=muted>An admin account already exists, so no new one is created.</p>"
+        has_locked_adv = any(v in locked for v in ADVANCED)
+        open_adv = " open" if (has_locked_adv or any(form.get(v) for v in ADVANCED)) else ""
+        locked_hint = ("<p class=muted>Fields marked <code>set by …</code> come from "
+                       "<code>.env</code>; edit or remove them there to change them.</p>"
+                       if has_locked_adv else "")
+        existing = store.q("SELECT id, name FROM accounts WHERE admin=1 AND revoked=0 ORDER BY id LIMIT 1")
+        if existing:
+            reissue = " checked" if form.get("reissue_invite") == "1" else ""
+            existing_name = escape(existing[0]["name"])
+            admin = (f"<p class=muted>An admin account (<strong>{existing_name}</strong>) already "
+                     "exists, so no new one is created.</p>"
+                     f"<label class=check><input type=checkbox name=reissue_invite value=1{reissue}> "
+                     f"Issue a fresh passkey invite link for <strong>{existing_name}</strong> "
+                     "<span class=muted>(useful if the domain changed or you lost the first link)</span>"
+                     "</label>")
         else:
             admin = (f"<label for=admin_name>First admin's name</label><input id=admin_name "
                      f"name=admin_name value='{escape(form.get('admin_name', 'admin'))}'>"
@@ -339,6 +375,7 @@ def wizard_app(env: dict[str, str], cfg: Config, store: Store, problems: list[st
             "public list.")
         return html(f"""{err}<div class=card><h1>Set up the gateway</h1>
 <form method=post action=/setup>
+<button class=sr tabindex=-1 aria-hidden=true>Save and finish setup</button>
 <input type=hidden name=csrf value='{escape(csrf)}'>
 <label for=zone>Protected zone</label>
 <input id=zone name=zone value='{escape(zone)}' placeholder='h.example.com' autofocus>
@@ -347,7 +384,7 @@ def wizard_app(env: dict[str, str], cfg: Config, store: Store, problems: list[st
 <fieldset><legend>Session cookie</legend>{cookie_choice}</fieldset>
 <details{open_adv}><summary>Advanced</summary>
 <p class=muted>Leave blank to derive from the zone. Changing the passkey domain later
-invalidates every passkey.</p>{advanced}</details>
+invalidates every passkey.</p>{locked_hint}{advanced}</details>
 {traefik_section(form, traefik)}
 <h2>People</h2>{admin}
 <h2>Break-glass password</h2>
@@ -374,7 +411,8 @@ autocomplete=new-password>
             api = ("<label for=TRAEFIK_API_URL>Traefik API</label><input id=TRAEFIK_API_URL "
                    f"name=TRAEFIK_API_URL value='{escape(value)}' "
                    f"placeholder='{escape(detect.CANDIDATES[0])}'>")
-        return f"<h2>Your Traefik</h2>{traefik_summary(traefik)}{api}"
+        test_btn = "<div class=mt><button name=op value=detect formnovalidate>Test Traefik API</button></div>"
+        return f"<h2>Your Traefik</h2>{traefik_summary(traefik)}{api}{test_btn}"
 
     def done_page(result: Result, found: list) -> HTMLResponse:
         c = result.cfg
@@ -385,10 +423,14 @@ shown only now, so copy it:</p>
 <div class=linkrow><div class=link>{escape(result.invite)}</div></div>
 <p class=muted>Lost it? <code>gatewayctl list-accounts</code> shows the account's id, and
 <code>gatewayctl issue-invite --account &lt;id&gt; --preapprove</code> issues another (run both
-with <code>docker compose exec gateway</code>).</p>""" if result.invite else "")
+with <code>docker compose exec gateway</code>).</p>""" if result.invite else
+                  """<h2>Admin access</h2><p class=muted>The existing admin account was kept. If
+the domain changed or you need a fresh passkey link, run
+<code>docker compose exec gateway gatewayctl list-accounts</code> and
+<code>docker compose exec gateway gatewayctl issue-invite --account &lt;id&gt; --preapprove</code>.</p>""")
         # With an existing Traefik the link is dead until .env has the hosts and the
         # gateway is recreated, so that comes first.
-        steps = traefik_steps(c, env, result.traefik, store)
+        steps = traefik_steps(c, env, result.traefik, store, has_invite=bool(result.invite))
         return html(f"""<div class=card><h1>Setup saved</h1>
 <p>The gateway is restarting with these settings. Signing in happens at
 <code>{escape(c.auth_origin)}</code>, the admin panel at <code>{escape(c.admin_origin)}</code>.</p>
@@ -433,9 +475,12 @@ database.</p></div>""", 401)
             problems.append("The Traefik API address starts with http:// (or https://).")
         traefik = (await asyncio.to_thread(detect.detect, cfg, api)
                    if external and not problems else None)
+        if external and form.get("op") == "detect":
+            kept = {k: v for k, v in form.items() if k not in ("password", "password2", "csrf", "op")}
+            return form_page(csrf, kept, problems or None, 400 if problems else 200, traefik)
         result = problems or apply(env, store, form, traefik)
         if isinstance(result, list):
-            kept = {k: v for k, v in form.items() if k not in ("password", "password2", "csrf")}
+            kept = {k: v for k, v in form.items() if k not in ("password", "password2", "csrf", "op")}
             return form_page(csrf, kept, result, 400, traefik)
         done = True
         sessions.clear()
