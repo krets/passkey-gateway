@@ -1,0 +1,30 @@
+# Changelog
+
+All notable changes to this project are recorded here. The format follows
+Keep a Changelog, versions follow Semantic Versioning, and each release is a
+`vX.Y.Z` git tag.
+
+## Unreleased
+
+## 0.2.0 - 2026-12-06
+
+First tagged release.
+
+### Added
+
+- Passkey (WebAuthn) forwardAuth gateway for Traefik, with sessions shared across
+  a parent domain and cookies stripped before requests reach backends.
+- People as accounts with single-use invites, an explicit admin flag, optional
+  pairing-code approval, access periods and self-service passkey management.
+- Admin panel on 443 behind passkey step-up, plus a break-glass LAN admin.
+- Host scopes and a public list stored in the database; the public list accepts
+  URL path patterns.
+- `gatewayctl` for shell administration and lockout recovery.
+- Traefik router discovery and lint, and reachability/DNS checks for the
+  gateway's own hosts.
+- Setup mode with a browser-based wizard that detects an existing Traefik and
+  lets the gateway write its own Traefik routes.
+- Running behind an existing Traefik, with protection opt-in per router.
+- Sign-in by handoff for hosts outside the cookie zone.
+- Version shown in the admin bar, logged at startup and printed by
+  `gatewayctl --version`.

@@ -23,7 +23,7 @@ import re
 import sys
 import time
 
-from . import checks
+from . import __version__, checks
 from .config import SETTINGS_VARS, env_settings, from_env, load
 from .discovery import Discovery, lint
 from .store import Store, normalize_scopes, now
@@ -54,6 +54,7 @@ def parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="gatewayctl", description=__doc__.split("\n\n")[0],
                                 formatter_class=argparse.RawDescriptionHelpFormatter,
                                 epilog=__doc__.split("\n\n", 1)[1])
+    p.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     sub = p.add_subparsers(dest="cmd", required=True)
 
     s = sub.add_parser("issue-invite",

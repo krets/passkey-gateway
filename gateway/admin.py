@@ -31,7 +31,7 @@ from webauthn import generate_authentication_options, options_to_json, verify_au
 from webauthn.helpers import base64url_to_bytes
 from webauthn.helpers.structs import PublicKeyCredentialDescriptor, UserVerificationRequirement
 
-from . import pages
+from . import __version__, pages
 from .config import Config
 from . import checks
 from .checks import PROBE_PREFIX
@@ -408,7 +408,7 @@ def create_app(cfg: Config, store: Store, mode: str = "web") -> Starlette:
             shown = flash(kept["text"], warn=kept.get("warn", False), account=kept.get("account")) + shown
         tab = dict(TABS).get(current, "")
         return html(f"""<header class=adminbar><div><a class=brand href=/><img src=/static/favicon.svg alt='' width=18 height=18> {escape(site)}
-<span class=muted>· passkey gateway admin</span></a><div class=muted>{identity()}</div></div>
+<span class=muted>· passkey gateway admin <span title=Version>v{__version__}</span></span></a><div class=muted>{identity()}</div></div>
 <span class=spacer></span><span class=muted>{who}</span>{signout}</header>
 <nav aria-label=Admin>{nav}</nav>
 <div id=err class=err></div>{shown}{body}""", status,

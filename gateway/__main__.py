@@ -11,7 +11,7 @@ import signal
 
 import uvicorn
 
-from . import admin, checks, public, setup, traefik
+from . import __version__, admin, checks, public, setup, traefik
 from .config import from_env, load, read_seed, refuse
 from .discovery import Discovery
 from .store import Store
@@ -92,6 +92,7 @@ async def run() -> bool:
 
 async def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(levelname)s:     %(name)s: %(message)s")
+    logging.info("passkey-gateway %s", __version__)
     while await run():
         logging.info("Restarting with the new settings")
 
