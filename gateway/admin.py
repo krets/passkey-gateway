@@ -1011,8 +1011,8 @@ Hosts Traefik does not route are not listed. Hover a router for its rule.</p>
         return form(ctx, action, inner, back=back, cls="card", stepup="save")
 
     def prefill(qp) -> dict:
-        """A pattern handed over in the query string, e.g. from the Services page."""
-        return {"pattern": qp.get("pattern", "")} if qp and qp.get("pattern") else {}
+        """A pattern or scope handed over in the query string, e.g. from the Services page."""
+        return {k: qp[k] for k in ("pattern", "scope") if qp and qp.get(k)}
 
     PATTERN_HELP = """<details class=help><summary>Pattern syntax</summary><p class=muted>
 <code>app.example.com</code> exact · <code>*.media.example.com</code> exactly one label ·
@@ -1030,12 +1030,43 @@ Hosts Traefik does not route are not listed. Hover a router for its rule.</p>
                         f"<code>{escape(cfg.auth_host)}</code>")
         empty = ("nobody can sign in to any host." if cfg.host_only
                  else "every gated host is unscoped (only <code>*</code> reaches it).")
-        rows = "".join(f"""<tr><td>{escape(r['scope'])}</td><td><code>{escape(r['pattern'])}</code></td>
-<td>{r['kind']}</td><td>{form(ctx, '/scopes/remove',
+        held = scope_holders()
+        routers = store.routers()
+
+        def people_link(scope: str, n: int) -> str:
+            return (f"<a href='/?q={quote(scope)}'>{n} {'person' if n == 1 else 'people'}</a>"
+                    if n else "<span class=muted>nobody yet</span>")
+
+        def hosts_now(pattern: str) -> str:
+            try:
+                found = sorted({h for h, _ in preview(compile_pattern(pattern), routers)})
+            except ValueError:
+                found = []
+            return (" ".join(f"<code>{escape(h)}</code>" for h in found)
+                    or "<span class=muted>no discovered host</span>")
+
+        by_scope: dict[str, list] = {}
+        for r in store.scope_patterns():
+            by_scope.setdefault(r["scope"], []).append(r)
+        star = sum("*" in sc for sc in held)
+        star_reach = ("every gated host with a scope" if cfg.host_only
+                      else "every gated host in the zone, and hosts outside it that have a scope")
+        bodies = [f"""<tbody class=sec><tr class=sec-head><th colspan=4 scope=rowgroup>
+<div class='row between'><span><code>*</code> all-access · {people_link('*', star)}</span></div></th></tr>
+<tr><td colspan=4 class=muted>Built in, needs no patterns: reaches {star_reach}.</td></tr></tbody>"""]
+        for scope, pats in by_scope.items():
+            n = sum(scope in sc for sc in held)
+            add = (f"<a class='btn small' href='/scopes?scope={quote(scope)}#add'>Add a pattern</a>")
+            rows = "".join(f"""<tr><td><code>{escape(r['pattern'])}</code></td><td>{r['kind']}</td>
+<td>{hosts_now(r['pattern'])}</td><td class=acts>{form(ctx, '/scopes/remove',
     f"<input type=hidden name=scope value='{escape(r['scope'])}'>"
     f"<input type=hidden name=pattern value='{escape(r['pattern'])}'>"
     "<button class='small danger'>Remove</button>", back='/scopes', stepup='1')}</td></tr>"""
-                       for r in store.scope_patterns())
+                           for r in pats)
+            bodies.append(f"""<tbody class=sec id='scope-{escape(scope)}'><tr class=sec-head>
+<th colspan=4 scope=rowgroup><div class='row between'><span>{escape(scope)} · {people_link(scope, n)}</span>
+{add}</div></th></tr>{rows}</tbody>""")
+        rows = "".join(bodies)
         return f"""<div class='row between'><h1>Scopes</h1><a class=btn href='#add'>New scope</a></div>
 <p class='muted intro'>A scope is a named set of host patterns. A protected host lets in anyone
 holding a scope that matches it; give people scopes on the People page.</p>
@@ -1044,8 +1075,9 @@ holding a scope that matches it; give people scopes on the People page.</p>
 and only once a pattern here matches it. A pattern also lets the auth host send signed-in people
 on to every host it matches, so keep patterns for outside hosts narrow (a regex such as
 <code>^.*$</code> would match any site).</p></details>
-<div class=card><table><tr><th>Scope</th><th>Pattern</th><th>Kind</th><th></th></tr>
-{rows or f"<tr><td colspan=4 class=muted>No scope patterns yet: {empty}</td></tr>"}</table></div>
+<div class='card flush scroll'><table class=scopes><thead><tr><th>Pattern</th><th>Kind</th>
+<th>Matches now</th><th class=acts><span class=sr>Actions</span></th></tr></thead>
+{rows}</table>{"" if by_scope else f"<p class=muted>No scope patterns yet: {empty}</p>"}</div>
 <h2 id=add>Add a scope or pattern</h2>
 <p class=muted>A new scope name creates the scope; an existing one adds the pattern to it.</p>
 {PATTERN_HELP}{pattern_form(ctx, '/scopes', '/scopes', fields or prefill(qp), True, matches)}"""

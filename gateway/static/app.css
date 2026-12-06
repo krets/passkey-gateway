@@ -225,3 +225,6 @@ table.hosts td.acts { white-space: nowrap; text-align: right; }
 table.hosts th.acts { width: 1%; }
 a.btn.small { padding: 3px 9px; font-size: 13px; }
 .hs-locked { color: var(--bad); } .hs-unscoped { color: var(--warn); }
+table.scopes td.acts { text-align: right; width: 1%; }
+table.scopes tr.sec-head .row { flex-wrap: nowrap; margin: 0; }
+table.scopes tr.sec-head a { font-weight: normal; }

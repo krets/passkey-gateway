@@ -430,6 +430,26 @@ def test_services_group_hosts_by_who_gets_in(entered, store, cfg):
     assert "value='notes.example.com'" in entered.get("/public?pattern=notes.example.com").text
 
 
+def test_scopes_are_grouped_with_holders_and_matching_hosts(entered, store, cfg):
+    from gateway.discovery import parse_routers
+    raw = [{"name": "grafana@docker", "rule": "Host(`grafana.example.com`)", "entryPoints": ["websecure"],
+            "status": "enabled", "middlewares": ["passkey-auth@docker"]},
+           {"name": "jelly@docker", "rule": "Host(`jelly.media.example.com`)", "entryPoints": ["websecure"],
+            "status": "enabled", "middlewares": ["passkey-auth@docker"]}]
+    store.sync_services(parse_routers(raw, cfg.forwardauth_middleware), [])
+    store.create_account("Gina", "grafana media", 2, None)
+    store.create_account("Max", "media", 2, None)
+    page = entered.get("/scopes").text
+    grafana = page.split("id='scope-grafana'>")[1].split("</tbody>")[0]
+    media = page.split("id='scope-media'>")[1].split("</tbody>")[0]
+    assert "<a href='/?q=grafana'>1 person</a>" in grafana
+    assert "<a href='/?q=media'>2 people</a>" in media
+    assert "<code>jelly.media.example.com</code>" in media and "jelly" not in grafana
+    assert "href='/scopes?scope=media#add'>Add a pattern</a>" in media
+    assert "<code>*</code> all-access · <a href='/?q=%2A'>1 person</a>" in page   # the admin fixture
+    assert "name=scope required value='media'" in entered.get("/scopes?scope=media").text
+
+
 def test_account_lifecycle_through_admin(entered, store, boss):
     csrf = csrf_of(entered, "/")
     r = entered.post("/accounts", data={"csrf": csrf, "back": "/", "name": "Ann",
