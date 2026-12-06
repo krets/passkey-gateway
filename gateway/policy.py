@@ -118,6 +118,10 @@ class Policy:
                 found.add(scope)
         return found
 
+    def named_exactly(self, host: str) -> bool:
+        """True if an exact scope pattern names `host` (not only a wildcard or regex)."""
+        return host in self._exact
+
     def allows(self, held: set[str], host: str) -> bool:
         if "*" in held:
             return True

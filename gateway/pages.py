@@ -21,8 +21,13 @@ def static(request: Request) -> Response:
     name = request.path_params["name"]
     if name not in STATIC_FILES:
         return PlainTextResponse("Not found", 404)
+    headers = {"Cache-Control": "no-cache"}
+    if name.endswith(".css"):
+        # Denial pages on hosts outside the zone load it cross-site; a proxy-wide
+        # Cross-Origin-Resource-Policy: same-site would otherwise block it there.
+        headers["Cross-Origin-Resource-Policy"] = "cross-origin"
     return Response(STATIC_FILES[name], media_type=STATIC_TYPES[pathlib.Path(name).suffix],
-                    headers={"Cache-Control": "no-cache"})
+                    headers=headers)
 
 
 def csp(style_origin: str = "") -> str:

@@ -113,6 +113,20 @@ def test_outside_routers_with_a_scope_need_the_label(zone_cfg):
                for f in found)
 
 
+def test_a_wildcard_scope_only_warns_about_open_siblings(zone_cfg):
+    """*.example.net on an existing Traefik also matches routers nobody meant to gate."""
+    policy = Policy({"shop": [compile_pattern("*.example.net"), compile_pattern("old.example.net")]},
+                    [], ("auth.private.example.com", "admin.private.example.com"))
+    raw = GATEWAY + [
+        router("shop", "Host(`shop.example.net`)", "shop", [MW]),
+        router("www", "Host(`www.example.net`)", "www"),                          # only the wildcard
+        router("old", "Host(`old.example.net`)", "old"),                          # named exactly
+    ]
+    found = findings(raw, zone_cfg, policy)
+    assert kinds(found) == {"ungated": {("warning", "www@docker"), ("error", "old@docker")}}
+    assert "public list" in next(f.message for f in found if f.router == "www@docker")
+
+
 def test_a_second_unprotected_router_on_a_protected_service_is_a_bypass(zone_cfg, policy):
     raw = GATEWAY + [
         router("grafana", "Host(`grafana.private.example.com`)", "grafana", [MW]),

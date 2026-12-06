@@ -166,13 +166,14 @@ def run(cfg: Config, store, *, reach: bool = True) -> list[Finding]:
             out.append(Finding("error", "caa", cfg.cert_domain, problem))
 
     seen = set(own)
+    policy = store.load_policy((cfg.auth_host, cfg.admin_host))
     for r in store.routers():
         if r.status == "disabled" or not r.gated:
             continue
         for h in r.hosts or []:
             host = h["value"]
-            if (h["kind"] != "exact" or host in seen or not within(host, cfg.cookie_domain)
-                    or len(seen) >= MAX_ROUTER_HOSTS):
+            ours = within(host, cfg.cookie_domain) or bool(policy.scopes_for(host))
+            if h["kind"] != "exact" or host in seen or not ours or len(seen) >= MAX_ROUTER_HOSTS:
                 continue
             seen.add(host)
             lk = resolve(host)

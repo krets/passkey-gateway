@@ -180,6 +180,8 @@ def test_unscoped_outside_host_explains_itself(gw):
     r = verify(gw, "blog.example.org")
     assert r.status_code == 403 and "has no scope" in r.text
     assert "https://admin.example.com/scopes?pattern=blog.example.org#add" in r.text
+    css = TestClient(gw.app, base_url=AUTH).get("/static/app.css")    # loaded cross-site here
+    assert css.headers["cross-origin-resource-policy"] == "cross-origin"
     assert STATE_COOKIE not in r.headers.get("set-cookie", "")
     assert verify(gw, SHOP, page=False).status_code == 401       # API clients: no redirect
 

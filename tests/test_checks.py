@@ -103,11 +103,11 @@ def test_routers_in_the_zone_must_resolve(cfg, store, dns_records, monkeypatch):
     routers = [parse_router({"name": n, "rule": f"Host(`{h}`)", "middlewares": ["passkey-auth@docker"],
                              "status": "enabled"}, cfg.forwardauth_middleware)
                for n, h in [("grafana@docker", "grafana.example.com"), ("wiki@docker", "wiki.example.com"),
-                            ("blog@docker", "blog.example.org")]]
+                            ("blog@docker", "blog.example.org"), ("shop@docker", "shop.example.org")]]
+    store.add_scope_pattern("shop", "shop.example.org")       # outside the zone, but ours
     monkeypatch.setattr(store, "routers", lambda: routers)
     found = kinds(checks.run(cfg, store, reach=False))
-    assert ("warning", "dns-missing", "wiki@docker") in found
-    assert not {k for k in found if k[1] == "dns-missing" and k[2] != "wiki@docker"}
+    assert {k[2] for k in found if k[1] == "dns-missing"} == {"wiki@docker", "shop@docker"}
 
 
 class FakeCAA:

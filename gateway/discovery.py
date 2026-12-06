@@ -355,8 +355,14 @@ def lint_router_mode(routers: list[Router], policy, cfg: Config) -> list[Finding
                    else f"add {cfg.forwardauth_middleware} to its middlewares")
             why = (f"{', '.join(h['value'] for h in in_zone)} is in {zone}" if in_zone else
                    f"{', '.join(h['value'] for h in scoped_outside)} has a scope")
+            # Only a wildcard or regex reaches this outside router: on an existing Traefik
+            # that likely sweeps in siblings nobody meant to protect.
+            swept = not in_zone and not any(policy.named_exactly(h["value"]) for h in scoped_outside)
+            if swept:
+                fix += (", or add it to the public list (a wildcard or regex scope pattern "
+                        "matches it)")
             findings.append(Finding(
-                "error", "ungated", r.name,
+                "warning" if swept else "error", "ungated", r.name,
                 f"{why} but the router lacks {mw}; {fix} (append it if the router has middlewares)"))
             continue
         protected_in_zone += 1
