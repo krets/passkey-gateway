@@ -57,7 +57,8 @@ async def run() -> bool:
         else:
             setup.remove_token(cfg)
             try:
-                if store.seed_policy(read_seed(cfg.seed_path)):
+                seed = read_seed(cfg.seed_path)
+                if store.seed_policy(seed) and seed:  # an absent file still marks the DB seeded
                     logging.info("Applied bootstrap seed from %s", cfg.seed_path)
             except ValueError as e:
                 refuse([str(e)])
