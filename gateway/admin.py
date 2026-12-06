@@ -861,6 +861,12 @@ including this browser. Passkeys stay valid; everyone signs in again.</p>{revoke
                                  + "no scope: nobody can sign in</span>")
                         note = (f"{state} · <a href='/scopes?pattern={q}#add'>give it a scope</a> · "
                                 f"<a href='/public?pattern={q}#add'>make public</a>")
+                    else:
+                        note = note or "unscoped"
+                    pub_paths = policy.public_paths_for(h["value"])
+                    if pub_paths:
+                        note += (f" · <span class=public>"
+                                 f"{', '.join(escape(p) for p in pub_paths)} public</span>")
                 host_cells.append(f"<code>{escape(h['value'])}</code> → {note or 'unscoped'}")
             rows.append(f"""<tr><td>{escape(r['name'])}</td>
 <td>{'<br>'.join(host_cells) or f"<code>{escape(r['rule'])}</code>"}</td>
@@ -927,8 +933,11 @@ on to every host it matches, so keep patterns for outside hosts narrow (a regex 
           "<button class='small danger'>Remove</button>", back='/public', stepup='1')}</td></tr>"""
                        for r in store.public_patterns())
         return f"""<h1>Public list</h1>{PATTERN_HELP}
-<p class=muted>Hosts here are not session-checked. Gateway cookies and spoofed identity headers
-are still stripped before the backend.</p>
+<p class=muted>A path on an exact or wildcard host leaves only that path open:
+<code>app.example.com/healthz</code> (exact), <code>app.example.com/api/*</code> (under
+<code>/api/</code>) or <code>n8n.example.com/webhook*</code> (prefix).</p>
+<p class=muted>Hosts and paths here are not session-checked. Gateway cookies and spoofed identity
+headers are still stripped before the backend.</p>
 <div class=card><table><tr><th>Pattern</th><th>Kind</th><th></th></tr>
 {rows or "<tr><td colspan=3 class=muted>Nothing is public.</td></tr>"}</table></div>
 <h2 id=add>Add to the public list</h2>{pattern_form(ctx, '/public', '/public', fields or prefill(qp), False, matches)}"""
@@ -1326,7 +1335,7 @@ are still stripped before the backend.</p>
 
         def fn(ctx, params, f, request):
             fields = {k: str(v) for k, v in f.items() if k in ("scope", "pattern")}
-            pattern = compile_pattern(fields.get("pattern", ""))
+            pattern = compile_pattern(fields.get("pattern", ""), allow_path=kind == "public")
             if f.get("op") == "preview":
                 hits = preview(pattern, store.routers())
                 items = "".join(f"<li><code>{escape(h)}</code> <span class=muted>{escape(r)}</span></li>"

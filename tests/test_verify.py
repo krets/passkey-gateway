@@ -95,3 +95,39 @@ def test_denials(client, cfg, store):
     assert client.get("/verify", headers=fwd("secret.example.com", f"pkg_session={token}")
                       ).status_code == 403
     assert client.get("/verify", headers=fwd("")).status_code == 403
+
+
+def test_public_path_bypasses_auth_strips_cookies_and_keeps_rest_gated(client, cfg, store):
+    store.add_scope_pattern("n8n", "n8n.example.com")
+    store.add_public("n8n.example.com/webhook*")
+
+    # Open webhook paths pass without a session, with gateway cookies and spoofed headers stripped.
+    for uri in ("/webhook/telegram-123", "/webhook-test/abc?x=1"):
+        r = client.get("/verify", headers=fwd("n8n.example.com", "pkg_session=s; other=1",
+                                              **{"X-Forwarded-Uri": uri, "X-Gateway-User": "evil"}))
+        assert r.status_code == 200
+        assert r.headers["cookie"] == "other=1"
+        assert "x-gateway-user" not in r.headers
+
+    # Root and traversal paths still require a passkey session with the n8n scope.
+    for uri in ("/", "/rest/login", "/webhook/../rest/login", "/webhook/%2e%2e/rest/login"):
+        assert client.get("/verify", headers=fwd("n8n.example.com", **{"X-Forwarded-Uri": uri})
+                          ).status_code == 401
+
+    token, _ = approved_session(store, cfg, "Alice", "n8n")
+    r = client.get("/verify", headers=fwd("n8n.example.com", f"pkg_session={token}",
+                                          **{"X-Forwarded-Uri": "/workflows"}))
+    assert r.status_code == 200 and r.headers["x-gateway-user"] == "Alice"
+
+
+def test_public_path_never_swallows_outside_handoff_callback(cfg, store):
+    """Even if /.well-known/* is made public on an outside host, the gateway's own
+    handoff callback on that host still redeems the session rather than leaking the code."""
+    store.add_scope_pattern("shop", "shop.example.org")
+    store.add_public("shop.example.org/.well-known/*")
+    c = TestClient(public.create_app(cfg, store), base_url="http://gateway:8080")
+    assert c.get("/verify", headers=fwd("shop.example.org",
+                                        **{"X-Forwarded-Uri": "/.well-known/security.txt"})).status_code == 200
+    r = c.get("/verify", headers=fwd("shop.example.org",
+                                     **{"X-Forwarded-Uri": "/.well-known/passkey-gateway/session?code=bad"}))
+    assert r.status_code == 403 and "Sign-in expired" in r.text

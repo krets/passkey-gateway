@@ -472,3 +472,28 @@ def test_hourly_purge_covers_every_kind_of_record(entered, store, cfg, monkeypat
     clock.advance(cfg.session_idle)
     store.purge_expired(cfg.session_idle, cfg.admin_idle)
     assert count("admin_sessions") == 0 and count("sessions") == 0
+
+
+def test_public_paths_in_admin_ui_and_services(entered, store, cfg):
+    from gateway.discovery import REQUIRED_AUTH_RESPONSE_HEADERS, Router
+    cfg.traefik_api_url = "http://traefik:8080"
+    store.sync_services([Router("n8n@file", "file", "Host(`n8n.example.com`)",
+                                [{"kind": "exact", "value": "n8n.example.com"}],
+                                ["websecure"], ["passkey-auth@docker"], "enabled", True, "n8n@file")],
+                        [{"name": "passkey-auth@docker",
+                          "forwardAuth": {"authResponseHeaders": list(REQUIRED_AUTH_RESPONSE_HEADERS)}}])
+    csrf = csrf_of(entered)
+    bad = entered.post("/scopes", data={"csrf": csrf, "back": "/scopes", "op": "save",
+                                        "scope": "n8n", "pattern": "n8n.example.com/webhook*"})
+    assert bad.status_code == 400 and "whole hosts only" in bad.text
+
+    assert entered.post("/scopes", data={"csrf": csrf, "back": "/scopes", "op": "save",
+                                         "scope": "n8n", "pattern": "n8n.example.com"}).status_code == 303
+    prev = entered.post("/public", data={"csrf": csrf, "back": "/public", "op": "preview",
+                                         "pattern": "n8n.example.com/webhook*"})
+    assert prev.status_code == 200 and "n8n.example.com" in prev.text
+    assert entered.post("/public", data={"csrf": csrf, "back": "/public", "op": "save",
+                                         "pattern": "n8n.example.com/webhook*"}).status_code == 303
+
+    svc = entered.get("/services").text
+    assert "/webhook* public" in svc and "No lint findings." in svc

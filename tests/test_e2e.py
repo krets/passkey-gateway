@@ -436,3 +436,25 @@ def test_outside_host_signs_in_by_handoff(browser, admin):
     laptop.goto("https://shop.other.test/")
     expect(laptop).to_have_url(re.compile(r"^https://auth\.pk\.test/\?rd="))
 
+
+def test_public_path_leaves_webhook_open_and_rest_gated(browser):
+    gatewayctl("public", "add", "n8n.pk.test/webhook*")
+    try:
+        anon = browser.new_context().new_page()
+        anon.context.add_cookies([{"name": "pkg_session", "value": "forged",
+                                   "domain": ".pk.test", "path": "/"}])
+        anon.set_extra_http_headers({"X-Gateway-User": "spoofed"})
+
+        assert anon.goto("https://n8n.pk.test/webhook/telegram-hook").status == 200
+        body = anon.locator("body").inner_text()
+        assert "GET /webhook/telegram-hook" in body
+        assert "pkg_session" not in body and "X-Gateway-User" not in body
+
+        # Root and encoded-traversal paths on the same host still require sign-in.
+        anon.goto("https://n8n.pk.test/")
+        expect(anon).to_have_url(re.compile(r"^https://auth\.pk\.test/\?rd="))
+        anon.goto("https://n8n.pk.test/webhook/%2e%2e/rest/login")
+        expect(anon).to_have_url(re.compile(r"^https://auth\.pk\.test/\?rd="))
+    finally:
+        gatewayctl("public", "remove", "n8n.pk.test/webhook*")
+

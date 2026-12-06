@@ -163,3 +163,91 @@ def test_bad_seed_writes_nothing(cfg, tmp_path):
     with pytest.raises(ValueError, match="anchored"):
         s.seed_policy({"hosts": {"ok.example.com": "ok", "^grafana": "g"}})
     assert s.scope_patterns() == [] and not s.get_meta("seeded")
+
+
+def test_public_path_patterns():
+    c = lambda t: compile_pattern(t, allow_path=True)  # noqa: E731
+    p = Policy({"n8n": [compile_pattern("n8n.example.com")],
+                "api": [compile_pattern("app.example.com")]},
+               [c("N8N.Example.com/webhook*"),
+                c("app.example.com/api/*"),
+                c("app.example.com/healthz"),
+                c("*.hooks.example.com/in/*")],
+               ("auth.example.com",))
+
+    # Whole-host checks (lint, handoff eligibility) stay False: the rest of the host is gated.
+    assert not p.is_public("n8n.example.com")
+    assert not p.is_public("app.example.com")
+    assert p.public_paths_for("n8n.example.com") == ["/webhook*"]
+    assert p.public_paths_for("app.example.com") == ["/api/*", "/healthz"]
+    assert p.public_paths_for("a.hooks.example.com") == ["/in/*"]
+
+    # Prefix match (/webhook*): covers /webhook, /webhook/..., /webhook-test/...
+    for uri in ("/webhook", "/webhook/", "/webhook/123?x=a%2fb", "/webhook-test/abc", "/webhook-waiting/9"):
+        assert p.is_public("n8n.example.com", uri), uri
+    for uri in ("/", "/rest/workflows", "/Webhook/123", "/home"):
+        assert not p.is_public("n8n.example.com", uri), uri
+
+    # Segment prefix (/api/*) vs exact path (/healthz).
+    for uri in ("/api", "/api/", "/api/v1/users?limit=10", "/healthz", "/healthz?probe=1"):
+        assert p.is_public("app.example.com", uri), uri
+    for uri in ("/apikeys", "/api-v2", "/healthz/", "/healthz/debug", "/"):
+        assert not p.is_public("app.example.com", uri), uri
+
+    # Wildcard host + path.
+    assert p.is_public("gh.hooks.example.com", "/in/push")
+    assert not p.is_public("gh.hooks.example.com", "/admin")
+    assert not p.is_public("hooks.example.com", "/in/push")
+
+
+@pytest.mark.parametrize("bad_uri", [
+    "/webhook/../rest/login",
+    "/webhook/..",
+    "/webhook/./../rest",
+    "/webhook/%2e%2e/rest",
+    "/webhook/%2E%2e/rest",
+    "/webhook/%252e%252e/rest",
+    "/webhook/..;jsessionid=1/rest",
+    "/webhook/.;x/rest",
+    "/webhook%2f..%2frest",
+    "/webhook/a%2fb",
+    "/webhook\\..\\rest",
+    "/webhook%5c..%5crest",
+    "/webhook/%00/rest",
+    "//webhook/123",
+    "http://n8n.example.com/webhook/123",
+    "",
+])
+def test_public_path_traversal_and_ambiguous_uris_fail_closed(bad_uri):
+    p = Policy({}, [compile_pattern("n8n.example.com/webhook*", allow_path=True)])
+    assert not p.is_public("n8n.example.com", bad_uri), bad_uri
+
+
+@pytest.mark.parametrize("bad, allow_path, why", [
+    ("n8n.example.com/webhook*", False, "scope patterns match whole hosts"),
+    ("n8n.example.com/", True, "omit '/'"),
+    ("n8n.example.com/*", True, "omit '/\\*'"),
+    ("n8n.example.com/web*hook", True, "end of the path"),
+    ("n8n.example.com/webhook?x=1", True, "without spaces"),
+    ("n8n.example.com/webhook#frag", True, "without spaces"),
+    ("n8n.example.com/web hook", True, "without spaces"),
+    ("n8n.example.com//webhook", True, "'//'"),
+    ("n8n.example.com/webhook/../admin", True, "'\\.\\.'"),
+    (r"^n8n\.example\.com/webhook$", True, "hostnames only"),
+])
+def test_invalid_path_patterns_rejected(bad, allow_path, why):
+    with pytest.raises(ValueError, match=why):
+        compile_pattern(bad, allow_path=allow_path)
+
+
+def test_store_and_seed_with_public_paths(tmp_path):
+    s = Store(str(tmp_path / "paths.db"))
+    with pytest.raises(ValueError, match="whole hosts"):
+        s.add_scope_pattern("n8n", "n8n.example.com/webhook*")
+    assert s.seed_policy({"hosts": {"n8n.example.com": "n8n"},
+                          "public": {"hosts": ["n8n.example.com/webhook*"]}}) is True
+    pol = s.load_policy()
+    assert pol.is_public("n8n.example.com", "/webhook/1")
+    assert not pol.is_public("n8n.example.com", "/")
+    assert pol.allows({"n8n"}, "n8n.example.com")
+    s.db.close()

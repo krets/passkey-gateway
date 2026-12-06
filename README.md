@@ -423,6 +423,13 @@ A host may match several scopes; access is granted if the person holds any of th
 `GATEWAY_COOKIE_DOMAIN`: matching hosts then sign in by handoff. The admin UI previews which discovered hosts a pattern matches
 before you save it.
 
+The **public list** accepts the same host patterns, plus an optional URL path on an exact or
+wildcard host to leave only specific endpoints open (such as webhook receivers) while keeping
+the rest of the host behind passkeys: `app.example.com/healthz` (exact path),
+`app.example.com/api/*` (`/api` and anything under `/api/…`), or `n8n.example.com/webhook*`
+(any path starting with `/webhook`). Requests with ambiguous or traversal path segments fail
+closed, and gateway cookies and spoofed `X-Gateway-*` headers are still stripped.
+
 **Precedence:** the database is authoritative. `config.toml` (mounted at
 `/config/config.toml`) is a bootstrap seed applied **once**, on the first start with an
 empty database; afterwards it is ignored, and editing it changes nothing. Change scopes

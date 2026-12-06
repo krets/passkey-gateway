@@ -95,6 +95,7 @@ Scopes and the public list live in the database:
 | `*.media.example.com` | exactly one label below the suffix |
 | `**.media.example.com` | one or more labels below the suffix |
 | `^…$` | anchored regex on the whole host, case-insensitive; unanchored or invalid regex is rejected on save |
+| `app.example.com/healthz`, `app.example.com/api/*`, `n8n.example.com/webhook*` | **public list only**: an exact path, a segment prefix (`/api` and `/api/…`), or a string prefix (`/webhook…`) on an exact or wildcard host; requests with `.` / `..` segments, backslashes or encoded slashes fail closed |
 
 A host can match several scopes; a person is allowed if their account holds any of them, or `*` (all-access, no patterns). A gated host matching no pattern is default-deny for everyone but `*`, so a new container is unscoped (reachable only with `*`) until it is given a scope. The host map cannot be spoofed by a misconfigured container, unlike a per-service scope header.
 

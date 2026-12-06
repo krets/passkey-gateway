@@ -263,16 +263,16 @@ def create_app(cfg: Config, store: Store) -> Starlette:
             # The gateway's own hosts read its cookies themselves.
             return Response(status_code=200, headers=upstream_headers(raw))
         stripped = strip_cookies(raw, cfg.gateway_cookies)
+        uri = h.get("x-forwarded-uri") or "/"
+        method = h.get("x-forwarded-method", "GET")
+        outside = not cfg.in_zone(host)
         policy = policies.get()
-        if policy.is_public(host):
+        if outside and method == "GET" and urlsplit(uri).path == HANDOFF_PATH and not policy.is_public(host):
+            return redeem(raw, host, fwd_host, uri)
+        if policy.is_public(host, uri):
             return Response(status_code=200, headers=upstream_headers(stripped))
 
-        outside = not cfg.in_zone(host)
-        uri = h.get("x-forwarded-uri", "/")
-        method = h.get("x-forwarded-method", "GET")
         if outside:
-            if method == "GET" and urlsplit(uri).path == HANDOFF_PATH:
-                return redeem(raw, host, fwd_host, uri)
             token = cookie_value(raw, cfg.host_cookie_name)
             ident = store.host_identity(token, host, cfg.session_idle) if token else None
         else:

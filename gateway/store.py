@@ -744,7 +744,7 @@ class Store:
 
     def add_public(self, pattern: str) -> str:
         from .policy import compile_pattern
-        p = compile_pattern(pattern)
+        p = compile_pattern(pattern, allow_path=True)
         try:
             self._policy_write("INSERT INTO public_patterns (pattern, kind, created_at)"
                                " VALUES (?,?,?)", (p.text, p.kind, now()))
@@ -760,7 +760,7 @@ class Store:
         scopes: dict[str, list] = {}
         for r in self.scope_patterns():
             scopes.setdefault(r["scope"], []).append(compile_pattern(r["pattern"]))
-        public = [compile_pattern(r["pattern"]) for r in self.public_patterns()]
+        public = [compile_pattern(r["pattern"], allow_path=True) for r in self.public_patterns()]
         return Policy(scopes, public, tuple(h for h in own_hosts if h))
 
     def seed_policy(self, seed: dict) -> bool:
@@ -785,7 +785,7 @@ class Store:
                 problems.append(str(e))
         for pattern in public:
             try:
-                compile_pattern(pattern)
+                compile_pattern(pattern, allow_path=True)
             except ValueError as e:
                 problems.append(str(e))
         if problems:
