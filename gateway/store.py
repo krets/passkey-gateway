@@ -552,29 +552,36 @@ class Store:
     def host_identity(self, token: str, host: str, idle: int) -> Identity | None:
         """The identity behind a host session, which is valid only on its own host
         and only while its parent session is (that check also slides its idle timer)."""
+        found = self.host_session(token, host, idle)
+        return found[0] if found else None
+
+    def host_session(self, token: str, host: str, idle: int) -> tuple[Identity, str] | None:
+        """host_identity(), plus the hash of the parent session."""
         row = self.one("SELECT * FROM host_sessions WHERE id_hash=?", sha256(token))
         if row is None or not hmac.compare_digest(row["host"], host):
             return None
         if row["expires_at"] <= now():
             self.q("DELETE FROM host_sessions WHERE id_hash=?", row["id_hash"])
             return None
-        return self.session_identity(row["parent_hash"], idle)
+        ident = self.session_identity(row["parent_hash"], idle)
+        return (ident, row["parent_hash"]) if ident else None
 
     # ---- admin sessions --------------------------------------------------
 
-    def create_admin_session(self, kind: str, max_age: int, parent_token: str | None = None,
+    def create_admin_session(self, kind: str, max_age: int, parent_hash: str | None = None,
                              credential_id: bytes | None = None) -> tuple[str, str]:
-        """Returns (cookie token, CSRF token)."""
+        """Returns (cookie token, CSRF token). `parent_hash` is the hash of the normal
+        session behind a web admin session."""
         token, csrf = secrets.token_urlsafe(32), secrets.token_urlsafe(24)
         t = now()
         self.q("INSERT INTO admin_sessions (id_hash, kind, parent_hash, credential_id, csrf,"
                " created_at, last_seen_at, expires_at, stepup_at) VALUES (?,?,?,?,?,?,?,?,?)",
-               sha256(token), kind, sha256(parent_token) if parent_token else None,
+               sha256(token), kind, parent_hash,
                credential_id, csrf, t, t, t + max_age, t)
         return token, csrf
 
     def admin_session(self, token: str | None, kind: str, idle: int,
-                      parent_token: str | None = None,
+                      parent_hash: str | None = None,
                       credential_id: bytes | None = None) -> sqlite3.Row | None:
         """A live admin session of `kind`; web sessions must match their parent
         session and credential. Touches last_seen_at (sliding idle timeout)."""
@@ -586,7 +593,7 @@ class Store:
         t = now()
         dead = (row["kind"] != kind or row["expires_at"] <= t or row["last_seen_at"] + idle <= t)
         if kind == "web":
-            dead = dead or (parent_token is None or row["parent_hash"] != sha256(parent_token)
+            dead = dead or (parent_hash is None or row["parent_hash"] != parent_hash
                             or row["credential_id"] != credential_id)
         if dead:
             if row["kind"] == kind:

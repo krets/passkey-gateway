@@ -83,7 +83,7 @@ class Config:
     def __post_init__(self):
         self.rp_name = self.rp_name or self.rp_id
         self.redirect_domains = self.redirect_domains or [self.cookie_domain]
-        self.cert_domain = self.cert_domain or self.cookie_domain
+        self.cert_domain = self.cert_domain or (self.rp_id if self.host_only else self.cookie_domain)
 
     @property
     def auth_origin(self) -> str:
@@ -114,6 +114,25 @@ class Config:
         return (self.cookie_name, self.admin_cookie_name, self.host_cookie_name,
                 self.state_cookie_name)
 
+    @property
+    def host_only(self) -> bool:
+        """No shared zone: the cookie domain is the auth host itself, the session
+        cookie is host-only there, and every other host (the admin host included)
+        gets its session by handoff. For a domain that also holds services with
+        logins of their own, which must not receive the session cookie."""
+        return self.cookie_domain == self.auth_host
+
+    @property
+    def service_domain(self) -> str:
+        """Where services are expected to live, for DNS hints: the zone, or with a
+        host-only cookie the RP ID."""
+        return self.rp_id if self.host_only else self.cookie_domain
+
+    @property
+    def session_cookie_domain(self) -> str | None:
+        """The session cookie's Domain attribute; None: host-only on the auth host."""
+        return None if self.host_only else self.cookie_domain
+
     def in_zone(self, host: str) -> bool:
         """Inside the cookie domain: the session cookie reaches the host itself.
         Hosts outside it get their own session through a handoff."""
@@ -121,7 +140,7 @@ class Config:
 
     def redirect_allowed(self, host: str) -> bool:
         host = host.split(":")[0].lower()
-        if host in (self.auth_host, self.admin_host):
+        if host == self.auth_host or (host == self.admin_host and self.in_zone(host)):
             return True
         return any(within(host, d) for d in self.redirect_domains)
 
@@ -158,9 +177,6 @@ class Config:
             if not within(self.admin_host, self.rp_id):
                 out.append(f"GATEWAY_ADMIN_HOST={self.admin_host} is not inside "
                            f"GATEWAY_RP_ID={self.rp_id}")
-            if not within(self.admin_host, self.cookie_domain):
-                out.append(f"GATEWAY_COOKIE_DOMAIN={self.cookie_domain} does not cover "
-                           f"GATEWAY_ADMIN_HOST={self.admin_host} (admin entry needs the session)")
             if self.admin_host == self.auth_host:
                 out.append("GATEWAY_ADMIN_HOST must differ from GATEWAY_AUTH_HOST")
         if self.cert_wildcard:

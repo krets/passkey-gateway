@@ -139,6 +139,8 @@ dialog#edit fieldset > legend { font-weight: 600; color: var(--fg); margin: 10px
 dialog#edit #edit-max { max-width: 120px; }
 fieldset { border: 0; padding: 0; margin: 0; min-width: 0; }
 fieldset > legend { font-size: 13px; color: var(--muted); padding: 0; margin: 10px 0 4px; }
+label.choice { display: flex; gap: 8px; align-items: baseline; font-weight: normal; margin: 6px 0; }
+label.choice input { width: auto; flex: none; }
 .radios label.check { margin: 6px 0; }
 .preview { font-size: 13px; margin: 6px 0 0; }
 

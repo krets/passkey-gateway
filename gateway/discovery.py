@@ -284,8 +284,9 @@ def outside_zone(r: Router, policy, cfg: Config, fix: str) -> list[Finding]:
     """Gated exact hosts outside the cookie domain without a scope. A scoped one gets
     its session by handoff from the auth host; an unscoped one cannot, so nobody,
     not even '*', can sign in to it."""
+    where = "" if cfg.host_only else f"is outside {cfg.cookie_domain} and "
     return [Finding("error", "outside-zone", r.name,
-                    f"{h['value']} is outside {cfg.cookie_domain} and matches no scope pattern, "
+                    f"{h['value']} {where}matches no scope pattern, "
                     f"so nobody can sign in to it; {fix}")
             for h in r.hosts or [] if h["kind"] == "exact" and not within(h["value"], cfg.cookie_domain)
             and not policy.is_public(h["value"]) and not policy.scopes_for(h["value"])]
@@ -384,7 +385,9 @@ def lint_router_mode(routers: list[Router], policy, cfg: Config) -> list[Finding
 
     if not protected_in_zone:
         findings.append(Finding("warning", "nothing-protected", cfg.forwardauth_middleware,
-                                f"no router serving {zone} uses {mw} yet; label the routers to protect"))
+                                f"no router serving {cfg.service_domain} uses {mw} yet; "
+                                "label the routers to protect"
+                                + (" and give their hosts a scope" if cfg.host_only else "")))
     return findings
 
 

@@ -36,10 +36,19 @@ A background task polls the Traefik API (internal entrypoint only) to discover r
 The **identity settings** are `GATEWAY_RP_ID`, `GATEWAY_RP_NAME`, `GATEWAY_AUTH_HOST`, `GATEWAY_ADMIN_HOST` and `GATEWAY_COOKIE_DOMAIN`. Each comes from the environment if set there, otherwise from the database, where the setup wizard stores them (see *Onboarding*). A value in the environment always wins and is shown locked in the wizard. Everything else comes from the environment only: `GATEWAY_COOKIE_NAME` (default `pkg_session`), `GATEWAY_ADMIN_COOKIE_NAME` (default `pkg_admin`), `GATEWAY_FORWARDAUTH_MIDDLEWARE`, and the rest. The identity settings must satisfy:
 
 - the RP ID equals, or is a parent of, the auth and admin hosts;
-- the cookie domain covers the auth host and the admin host (admin entry needs the normal session);
+- the cookie domain covers the auth host. If it does not cover the admin host, the admin host gets its normal session by handoff, like any host outside the zone;
 - redirect domains lie inside the cookie domain, and the two cookie names are valid and different.
 
 When the identity is incomplete or inconsistent, the gateway starts in **setup mode** (below), unless the environment alone sets the RP ID, auth host and cookie domain. That is a deployment configured by hand, and it refuses to start, listing the problems, as before. Settings that are not identity settings (cookie names, rate limits, …) always refuse to start when they are invalid.
+
+### No shared zone (host-only cookie)
+
+Setting the cookie domain to the auth host itself (`GATEWAY_COOKIE_DOMAIN=auth.example.com`, the wizard's "sign-in host only") means there is no shared zone. It is for a domain that also holds sites with their own logins (`www.example.com`, a Nextcloud) next to the services to protect, where a shared zone would either send them the session cookie or need a two-label subdomain that an existing `*.example.com` certificate (or Cloudflare's Universal SSL) does not cover.
+
+- The session cookie is host-only on the auth host (no `Domain` attribute). No other host ever receives it.
+- The RP ID stays the parent (`example.com`), so passkeys work on the auth and admin hosts.
+- Every protected host is outside the zone: it signs in by handoff and needs a scope pattern; `*` does not reach an unscoped host. The admin host takes part in the handoff without a scope (see *Hosts outside the zone*).
+- Lint in `router` mode requires the middleware only on routers whose host has a scope, so the domain's other sites raise nothing. `TRAEFIK_CERT_DOMAIN` defaults to the RP ID, and DNS hints refer to it.
 
 ## Onboarding
 
@@ -49,7 +58,7 @@ The goal is that `docker compose up -d` with no `.env` is enough to start, and e
 
 **Setup token.** Each start in setup mode generates a random token, logs a URL `http://localhost:8081/setup?token=…` (`docker compose logs gateway`) and writes it to `setup-token` next to the database (mode 600). The token is kept in memory only, so a restart replaces it. Opening the URL exchanges the token for a setup cookie (host-only, `HttpOnly`, `SameSite=Strict`) and redirects to a URL without the token. The token is not a password: once setup finishes it is useless and the file is deleted. On a headless server, `ssh -L 8081:localhost:8081 server` reaches the wizard; the listener is deliberately not bound to every interface by default, because Docker-published ports bypass host firewalls.
 
-**The wizard** asks for one thing, the **protected zone**: the domain whose subdomains the gateway protects, e.g. `h.example.com`. From it, it derives RP ID and cookie domain (the zone), the auth host (`auth.<zone>`), the admin host (`admin.<zone>`) and the site name. Each can be overridden under *Advanced*. The session cookie never reaches hosts outside the zone (`www.example.com`, other services on the same Traefik). With an existing Traefik they are left alone unless their router carries the middleware; on the bundled stack every router does, so each needs a scope (it then signs in by handoff, see *Hosts outside the zone*) or a place on the public list. The wizard also asks for:
+**The wizard** asks for one thing, the **protected zone**: the domain whose subdomains the gateway protects, e.g. `h.example.com`. From it, it derives RP ID and cookie domain (the zone), the auth host (`auth.<zone>`), the admin host (`admin.<zone>`) and the site name. Each can be overridden under *Advanced*. The session cookie never reaches hosts outside the zone (`www.example.com`, other services on the same Traefik). With an existing Traefik they are left alone unless their router carries the middleware; on the bundled stack every router does, so each needs a scope (it then signs in by handoff, see *Hosts outside the zone*) or a place on the public list. A choice under the zone keeps the session cookie on the sign-in host instead of sharing it across the zone (see *No shared zone*); the cookie domain is then the auth host. The wizard also asks for:
 
 - the first admin's name; the wizard creates an admin account with `*` and shows its invite link once, unless an admin account already exists;
 - an optional break-glass password for the LAN admin. It is stored as an scrypt hash. `ADMIN_PASSWORD` in the environment still takes precedence. With neither, the LAN admin does not start after setup.
@@ -119,6 +128,8 @@ The session cookie is scoped to the cookie domain, so a host outside it (`shop.e
 3. That request reaches `/verify` through forwardAuth like any other; the backend never sees it. `/verify` consumes the code (any attempt does, right or wrong), checks host and state cookie, creates a host session bound to the parent session, and answers 302 to `rd` with the host session cookie (`HttpOnly`, `Secure`, `SameSite=Lax`, until the parent session's absolute expiry). The state cookie is left to expire, since other tabs may still redeem codes against it. Traefik returns a non-2xx auth answer to the browser as it is, `Set-Cookie` included (verified against Traefik 3.7).
 
 From then on `/verify` validates the host cookie: valid only on its own host, and only while the parent session is (the check slides the parent's idle timer and re-checks credential and account like any session). Signing out on the auth host, revoking sessions, a passkey or an account ends every host session with its parent. The scope check is unchanged; a person without the host's scope gets the usual 403 page on the host.
+
+The admin host takes part when it lies outside the cookie domain, without a scope pattern (it is one of the gateway's own hosts and authorizes in-app). Its requests pass `/verify` untouched, so the admin app runs steps 1 and 3 itself: with no host session it sets the state cookie and redirects to the auth host, and it serves the handoff path to redeem the code. Its admin session is bound to the parent session behind that host session, so signing out on the auth host ends it too.
 
 Security:
 

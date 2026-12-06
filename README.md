@@ -53,7 +53,9 @@ headless server, `ssh -L 8081:localhost:8081 <server>` first). The wizard asks f
 **protected zone**, say `h.example.com`: every service under it is protected, sign-in is
 at `auth.h.example.com`, the admin panel at `admin.h.example.com`. On this bundled stack
 every HTTPS router goes through the gateway, so a host outside the zone needs a scope (it
-then signs in by handoff) or a place on the public list. It creates the first admin and shows that person's passkey invite
+then signs in by handoff) or a place on the public list. If the zone also holds sites
+with logins of their own, choose to keep the session cookie on the sign-in host (see *No
+spare subdomain?* below). It creates the first admin and shows that person's passkey invite
 link, optionally sets a break-glass password for the LAN admin, and restarts the gateway
 with the new settings. The gateway then writes its own routes and certificate request into
 Traefik's file provider directory (the shared `traefik-dynamic` volume), so nothing else
@@ -178,6 +180,15 @@ those requests unless you label the router (see *Protecting hosts outside the zo
 Services elsewhere on the same Traefik, and their user management, are
 left exactly as they were. Inside the zone, an unlabelled router would receive the
 gateway's session cookie, which is one more reason lint treats it as an error.
+
+**No spare subdomain? Keep the cookie on the sign-in host.** If your services and the
+sites with their own logins all live directly under `example.com` (a `*.example.com`
+certificate, or Cloudflare's Universal SSL, does not cover `auth.h.example.com`), choose
+"sign-in host only" in the wizard, or set `GATEWAY_COOKIE_DOMAIN` to the auth host
+(`auth.example.com`) with `GATEWAY_RP_ID=example.com`. The session cookie then never
+leaves `auth.example.com`, and lint leaves `www.example.com` and the rest alone. Each
+protected host, and the admin panel, gets its own session by handoff, as hosts outside
+the zone do: give every protected host a scope, since `*` does not open an unscoped one.
 
 Your Traefik must:
 
@@ -424,8 +435,8 @@ in the admin UI or with `gatewayctl`.
 | `GATEWAY_RP_ID` | env or setup | WebAuthn relying party ID; must equal or be a parent of the auth and admin hosts |
 | `GATEWAY_RP_NAME` | RP ID | name shown in passkey prompts |
 | `GATEWAY_AUTH_HOST` | env or setup | login and enrollment host |
-| `GATEWAY_ADMIN_HOST` | env or setup | admin UI host over 443 (inside the RP ID and cookie domain) |
-| `GATEWAY_COOKIE_DOMAIN` | env or setup | session cookie domain (the private zone); must cover the auth and admin hosts. Gated hosts outside it need a scope and sign in by handoff |
+| `GATEWAY_ADMIN_HOST` | env or setup | admin UI host over 443 (inside the RP ID; outside the cookie domain it signs in by handoff) |
+| `GATEWAY_COOKIE_DOMAIN` | env or setup | session cookie domain (the private zone); must cover the auth host. Gated hosts outside it need a scope and sign in by handoff. Equal to the auth host: no shared zone, a host-only cookie |
 | `GATEWAY_COOKIE_NAME` | `pkg_session` | session cookie |
 | `GATEWAY_ADMIN_COOKIE_NAME` | `pkg_admin` | admin session cookie (host-only) |
 | `GATEWAY_FORWARDAUTH_MIDDLEWARE` | `passkey-auth@docker` (compose: `passkey-auth@file`) | middleware name; the gateway defines it in the file it writes, discovery/lint look for it |
@@ -454,7 +465,7 @@ in the admin UI or with `gatewayctl`.
 | `TRAEFIK_ENTRYPOINT` | `websecure` | entrypoint of the gateway's own routes |
 | `TRAEFIK_CERT_RESOLVER` | none (compose: `le`, or `le-dns` with a DNS provider) | certificate resolver on the gateway's routes |
 | `TRAEFIK_CERT_WILDCARD` | `false` (compose: on with a DNS provider) | request `TRAEFIK_CERT_DOMAIN` and `*.TRAEFIK_CERT_DOMAIN` |
-| `TRAEFIK_CERT_DOMAIN` | the cookie domain | the wildcard certificate's domain |
+| `TRAEFIK_CERT_DOMAIN` | the cookie domain (host-only cookie: the RP ID) | the wildcard certificate's domain |
 | `GATEWAY_CHECK_SECONDS` | `900` | reachability and DNS checks (every minute while one fails); `0` turns them off |
 | `GATEWAY_CHECK_CA_FILE` | none | extra CA bundle the reachability check trusts |
 | `TRAEFIK_ACME_EMAIL`, `TRAEFIK_DNS_PROVIDER`, `TRAEFIK_ACME_CA_SERVER`, `CF_DNS_API_TOKEN` | | Traefik static config (compose); all optional |

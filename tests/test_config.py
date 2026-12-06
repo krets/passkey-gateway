@@ -48,7 +48,6 @@ def test_nested_gateway_config_is_valid():
      "suffix of GATEWAY_AUTH_HOST"),
     ({"GATEWAY_ADMIN_HOST": "admin.example.org"}, "not inside GATEWAY_RP_ID"),
     ({"GATEWAY_COOKIE_DOMAIN": "svc.example.com"}, "does not cover GATEWAY_AUTH_HOST"),
-    ({"GATEWAY_COOKIE_DOMAIN": "auth.example.com"}, "does not cover GATEWAY_ADMIN_HOST"),
     ({"GATEWAY_ADMIN_HOST": "auth.example.com"}, "must differ from GATEWAY_AUTH_HOST"),
     ({"GATEWAY_ADMIN_COOKIE_NAME": "pkg_session"}, "must differ"),
     ({"GATEWAY_COOKIE_NAME": "bad name;"}, "not a valid cookie name"),
@@ -57,6 +56,19 @@ def test_nested_gateway_config_is_valid():
 def test_mismatches_are_rejected(overrides, fragment):
     found = problems(**overrides)
     assert any(fragment in p for p in found), found
+
+
+def test_host_only_cookie():
+    """The cookie domain set to the auth host: no shared zone."""
+    assert problems(GATEWAY_COOKIE_DOMAIN="auth.example.com") == []
+    cfg = from_env({**BASE, "GATEWAY_COOKIE_DOMAIN": "auth.example.com"})
+    assert cfg.host_only and cfg.session_cookie_domain is None
+    assert not cfg.in_zone("admin.example.com") and not cfg.in_zone("grafana.example.com")
+    assert cfg.cert_domain == "example.com"                     # *.example.com covers both hosts
+    assert cfg.redirect_allowed("auth.example.com") and not cfg.redirect_allowed("admin.example.com")
+    shared = from_env(BASE)
+    assert not shared.host_only and shared.session_cookie_domain == "example.com"
+    assert shared.redirect_allowed("admin.example.com")
 
 
 def test_lan_admin_needs_no_password_in_the_environment():

@@ -1,7 +1,8 @@
 """Admin UI. Two transports share the same pages and actions:
 
 web  GATEWAY_ADMIN_HOST over 443, through Traefik. Requires a valid normal
-     session whose account carries the admin flag, then a fresh user-verifying assertion from
+     session whose account carries the admin flag (outside the cookie domain: a
+     host session handed off from it, see public.py), then a fresh user-verifying assertion from
      that session's passkey, which issues a separate short-lived admin session
      (host-only cookie, bound to the parent session and credential). Destructive
      actions need another assertion within ADMIN_STEPUP_SECONDS.
@@ -38,7 +39,8 @@ from .discovery import lint, service_is_gateway_host
 from .people import (SECTION_LABEL, SECTIONS, access_mode, access_policy, allowed, blocked_reason,
                      fmt_date, fmt_day, invite_is_open, left, num, person_state, plural)
 from .policy import PolicyCache, compile_pattern, preview
-from .public import CHALLENGE_TTL, RateLimit, client_ip, cookie_value, probe_answer, raw_cookies
+from .public import (CHALLENGE_TTL, HANDOFF_PATH, RateLimit, client_ip, cookie_value, expired_text,
+                     probe_answer, raw_cookies, redeem_code, set_host_session, start_handoff)
 from .store import Identity, Store, normalize_scopes, now, sha256
 
 LAN_TTL = 12 * 3600
@@ -294,11 +296,19 @@ def create_app(cfg: Config, store: Store, mode: str = "web") -> Starlette:
     def deny(status: int, text: str) -> Response:
         return PlainTextResponse(text, status, headers=headers)
 
+    handed_off = web and bool(cfg.admin_host) and not cfg.in_zone(cfg.admin_host)
+
     def principal(request: Request) -> tuple[Identity | None, str | None]:
-        """The normal session behind a web admin request."""
-        parent = cookie_value(raw_cookies(request), cfg.cookie_name)
+        """The normal session behind a web admin request, and its hash. Outside the
+        cookie domain the admin host knows it through its own host session."""
+        raw = raw_cookies(request)
+        if handed_off:
+            token = cookie_value(raw, cfg.host_cookie_name)
+            found = store.host_session(token, cfg.admin_host, cfg.session_idle) if token else None
+            return found or (None, None)
+        parent = cookie_value(raw, cfg.cookie_name)
         ident = store.identity(parent, cfg.session_idle) if parent else None
-        return ident, parent
+        return (ident, sha256(parent)) if ident else (None, None)
 
     def actor_of(ident: Identity) -> str:
         return f"{ident.name}/{ident.label or 'passkey'} (account {ident.account_id})"
@@ -318,6 +328,8 @@ def create_app(cfg: Config, store: Store, mode: str = "web") -> Starlette:
             if is_get:
                 target = cfg.admin_origin + request.url.path + (
                     f"?{request.url.query}" if request.url.query else "")
+                if handed_off:
+                    return start_handoff(cfg, raw_cookies(request), target, headers)
                 return RedirectResponse(f"{cfg.auth_origin}/?rd={quote(target, safe='')}", 302,
                                         headers=headers)
             return deny(401, "Authentication required")
@@ -845,7 +857,8 @@ including this browser. Passkeys stay valid; everyone signs in again.</p>{revoke
                     if not note and r["gated"]:  # on an open router a scope would change nothing
                         q = quote(h["value"], safe="")
                         state = ("unscoped" if cfg.in_zone(h["value"])
-                                 else "<span class=error>outside zone, no scope: nobody can sign in</span>")
+                                 else "<span class=error>" + ("" if cfg.host_only else "outside zone, ")
+                                 + "no scope: nobody can sign in</span>")
                         note = (f"{state} · <a href='/scopes?pattern={q}#add'>give it a scope</a> · "
                                 f"<a href='/public?pattern={q}#add'>make public</a>")
                 host_cells.append(f"<code>{escape(h['value'])}</code> → {note or 'unscoped'}")
@@ -883,6 +896,16 @@ including this browser. Passkeys stay valid; everyone signs in again.</p>{revoke
 more labels · <code>^regex$</code> anchored regex (whole host, case-insensitive).</p>"""
 
     def scopes(ctx: Ctx, qp, fields: dict | None = None, matches: str = "") -> str:
+        zone_note = ("The session cookie stays on the sign-in host, so a gated host that "
+                     "matches no pattern is closed to everyone, <code>*</code> included."
+                     if cfg.host_only else
+                     "A gated host that matches no pattern is unscoped: only <code>*</code> reaches it.")
+        outside_note = (f"Every protected host signs in through <code>{escape(cfg.auth_host)}</code>"
+                        if cfg.host_only else
+                        f"A host outside <code>{escape(cfg.cookie_domain)}</code> signs in through "
+                        f"<code>{escape(cfg.auth_host)}</code>")
+        empty = ("nobody can sign in to any host." if cfg.host_only
+                 else "every gated host is unscoped (only <code>*</code> reaches it).")
         rows = "".join(f"""<tr><td>{escape(r['scope'])}</td><td><code>{escape(r['pattern'])}</code></td>
 <td>{r['kind']}</td><td>{form(ctx, '/scopes/remove',
     f"<input type=hidden name=scope value='{escape(r['scope'])}'>"
@@ -890,14 +913,12 @@ more labels · <code>^regex$</code> anchored regex (whole host, case-insensitive
     "<button class='small danger'>Remove</button>", back='/scopes', stepup='1')}</td></tr>"""
                        for r in store.scope_patterns())
         return f"""<h1>Scopes</h1>{PATTERN_HELP}
-<p class=muted>A gated host that matches no pattern is unscoped: only <code>*</code> reaches it.
-<code>*</code> itself is built in and needs no patterns. A host outside
-<code>{escape(cfg.cookie_domain)}</code> signs in through <code>{escape(cfg.auth_host)}</code>,
-and only once a pattern here matches it: a pattern also lets the auth host send signed-in people
+<p class=muted>{zone_note} <code>*</code> itself is built in and needs no patterns. {outside_note},
+and only once a pattern here matches it. A pattern also lets the auth host send signed-in people
 on to every host it matches, so keep patterns for outside hosts narrow (a regex such as
 <code>^.*$</code> would match any site).</p>
 <div class=card><table><tr><th>Scope</th><th>Pattern</th><th>Kind</th><th></th></tr>
-{rows or "<tr><td colspan=4 class=muted>No scope patterns yet: every gated host is unscoped (only <code>*</code> reaches it).</td></tr>"}</table></div>
+{rows or f"<tr><td colspan=4 class=muted>No scope patterns yet: {empty}</td></tr>"}</table></div>
 <h2 id=add>Add a pattern</h2>{pattern_form(ctx, '/scopes', '/scopes', fields or prefill(qp), True, matches)}"""
 
     def public_list(ctx: Ctx, qp, fields: dict | None = None, matches: str = "") -> str:
@@ -1422,7 +1443,7 @@ are still stripped before the backend.</p>
         opts = generate_authentication_options(
             rp_id=cfg.rp_id, user_verification=UserVerificationRequirement.REQUIRED,
             allow_credentials=[PublicKeyCredentialDescriptor(id=ident.credential_id)])
-        key = store.put_challenge("stepup", opts.challenge, CHALLENGE_TTL, binding=sha256(parent))
+        key = store.put_challenge("stepup", opts.challenge, CHALLENGE_TTL, binding=parent)
         resp = Response(options_to_json(opts), media_type="application/json", headers=headers)
         resp.set_cookie(STEPUP_COOKIE, key, max_age=CHALLENGE_TTL, path="/api/stepup",
                         httponly=True, secure=cfg.secure_cookies, samesite="strict")
@@ -1434,7 +1455,7 @@ are still stripped before the backend.</p>
             return g
         ident, parent, adm, token = g
         state = store.pop_challenge(request.cookies.get(STEPUP_COOKIE), "stepup",
-                                    binding=sha256(parent))
+                                    binding=parent)
         if state is None:
             return json_err("Confirmation timed out. Try again.", 400)
         try:
@@ -1473,6 +1494,18 @@ are still stripped before the backend.</p>
     async def static(request: Request) -> Response:
         return pages.static(request)
 
+    async def handoff(request: Request) -> Response:
+        """Step 3 of the handoff, for the admin host itself."""
+        if not handed_off or not host_ok(request):
+            return deny(404, "Not found")
+        uri = request.url.path + (f"?{request.url.query}" if request.url.query else "")
+        made = redeem_code(cfg, store, raw_cookies(request), cfg.admin_host, uri)
+        if made is None:
+            return HTMLResponse(pages.message_page(*expired_text(cfg, cfg.admin_host, cfg.admin_host),
+                                                   link_text="Try again"), 403, headers=headers)
+        token, max_age, rd = made
+        return set_host_session(cfg, RedirectResponse(rd, 302, headers=headers), token, max_age)
+
     async def old_invites(request: Request) -> Response:
         return RedirectResponse("/", 301, headers=headers)  # the people table moved to the dashboard
 
@@ -1509,7 +1542,8 @@ are still stripped before the backend.</p>
         Route("/public/remove", action(remove_public, stepup=True), methods=["POST"]),
     ]
     if web:
-        routes += [Route("/api/stepup/options", stepup_options, methods=["POST"]),
+        routes += [Route(HANDOFF_PATH, handoff),
+                   Route("/api/stepup/options", stepup_options, methods=["POST"]),
                    Route("/api/stepup/verify", stepup_verify, methods=["POST"])]
     else:
         routes += [Route("/login", lan_login, methods=["POST"])]

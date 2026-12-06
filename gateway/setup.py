@@ -64,8 +64,9 @@ def remove_token(cfg: Config) -> None:
         os.unlink(token_path(cfg))
 
 
-def derive(zone: str, overrides: dict[str, str]) -> dict[str, str]:
-    """The identity settings for a protected zone; non-blank overrides win."""
+def derive(zone: str, overrides: dict[str, str], host_only: bool = False) -> dict[str, str]:
+    """The identity settings for a protected zone; non-blank overrides win. With
+    `host_only` the session cookie stays on the auth host (no shared zone)."""
     zone = zone.strip().lower().strip(".")
     derived = {
         "GATEWAY_RP_ID": zone,
@@ -78,6 +79,8 @@ def derive(zone: str, overrides: dict[str, str]) -> dict[str, str]:
         v = v.strip()
         if v:
             derived[k] = v if k == "GATEWAY_RP_NAME" else v.lower().strip(".")
+    if host_only and not overrides.get("GATEWAY_COOKIE_DOMAIN", "").strip():
+        derived["GATEWAY_COOKIE_DOMAIN"] = derived["GATEWAY_AUTH_HOST"]
     return derived
 
 
@@ -97,7 +100,7 @@ def apply(env: dict[str, str], store: Store, form: dict[str, str],
     on an existing Traefik; its API address is stored for discovery."""
     locked = env_settings(env)
     zone = form.get("zone", "")
-    values = derive(zone, {k: form.get(k, "") for k in ADVANCED})
+    values = derive(zone, {k: form.get(k, "") for k in ADVANCED}, form.get("cookie") == "host")
     if traefik is not None and traefik.found:
         values["TRAEFIK_API_URL"] = traefik.api_url
     values = {k: v for k, v in values.items() if k not in locked}
@@ -184,11 +187,13 @@ def traefik_steps(c: Config, env: dict[str, str] | None = None, t: detect.Traefi
                          + "".join(f"<li><code>{escape(f.router)}</code>: {escape(f.message)}</li>"
                                    for f in found) + "</ul>")
             elif c.protect_mode == "router":
-                fixes = (f"<p class=muted>No router serves {escape(c.cookie_domain)} yet. To protect "
+                fixes = (f"<p class=muted>No router serves {escape(c.service_domain)} yet. To protect "
                          "a service, add <code>traefik.http.routers.&lt;name&gt;.middlewares="
-                         f"{escape(c.forwardauth_middleware)}</code> to its labels. A host outside "
-                         f"{escape(c.cookie_domain)} also needs a scope pattern in the admin panel "
-                         "before anyone can sign in to it.</p>")
+                         f"{escape(c.forwardauth_middleware)}</code> to its labels. "
+                         + ("Its host also needs a scope pattern in the admin panel before anyone "
+                            "can sign in to it.</p>" if c.host_only else
+                            f"A host outside {escape(c.cookie_domain)} also needs a scope pattern "
+                            "in the admin panel before anyone can sign in to it.</p>"))
         stored_api = (f"<p class=muted>The gateway will read Traefik's API at "
                       f"<code>{escape(t.api_url)}</code> to check your routers.</p>"
                       if t is not None and t.found else "")
@@ -211,7 +216,7 @@ lines to it, then run <code>docker compose up -d</code>:</p><pre>{escape(lines)}
 <p>Traefik has the gateway's routes already: the gateway wrote them to its configuration
 directory. What remains:</p>
 <ul><li>DNS: <code>{escape(records)}</code> must point at this server. A wildcard record
-<code>*.{escape(c.cookie_domain)}</code> covers every service you add later.</li>
+<code>*.{escape(c.service_domain)}</code> covers every service you add later.</li>
 <li>{cert}</li></ul>
 <p class=muted>The link works once <code>{escape(c.auth_origin)}</code> answers.</p>"""
 
@@ -294,9 +299,24 @@ def wizard_app(env: dict[str, str], cfg: Config, store: Store, problems: list[st
         form = form or {}
         locked = env_settings(env)
         stored = store.settings()
+        known = {**stored, **locked}
+        was_host_only = bool(known.get("GATEWAY_COOKIE_DOMAIN")) and (
+            known.get("GATEWAY_COOKIE_DOMAIN") == known.get("GATEWAY_AUTH_HOST"))
         zone = form.get("zone") if form else (
-            stored.get("GATEWAY_COOKIE_DOMAIN") or locked.get("GATEWAY_COOKIE_DOMAIN")
-            or locked.get("GATEWAY_RP_ID") or "")
+            (known.get("GATEWAY_RP_ID") if was_host_only else known.get("GATEWAY_COOKIE_DOMAIN"))
+            or known.get("GATEWAY_RP_ID") or "")
+        host_only = form.get("cookie") == "host" if form else was_host_only
+        cookie_choice = "".join(
+            f"<label class=choice><input type=radio name=cookie value={v}"
+            f"{' checked' if (v == 'host') == host_only else ''}> {text}</label>"
+            for v, text in (
+                ("zone", "<strong>Shared across the zone.</strong> One sign-in covers every "
+                         "service under it. Best for a subdomain kept for protected services."),
+                ("host", "<strong>Sign-in host only.</strong> For a domain that also holds sites "
+                         "with logins of their own, such as <code>www</code> or a Nextcloud: they "
+                         "never see the session cookie. Each protected host, the admin host too, "
+                         "gets its own session from <code>auth.&lt;zone&gt;</code>, and needs a "
+                         "scope before anyone can sign in to it.")))
         shown = errors if errors is not None else [p for p in problems if "must be set" not in p]
         err = ("<div class='card flash err' role=alert><ul>"
                + "".join(f"<li>{escape(p)}</li>" for p in shown) + "</ul></div>") if shown else ""
@@ -322,10 +342,9 @@ def wizard_app(env: dict[str, str], cfg: Config, store: Store, problems: list[st
 <input type=hidden name=csrf value='{escape(csrf)}'>
 <label for=zone>Protected zone</label>
 <input id=zone name=zone value='{escape(zone)}' placeholder='h.example.com' autofocus>
-<p class=muted>Every service under this domain is protected: sign in at
-<code>auth.&lt;zone&gt;</code>, administer at <code>admin.&lt;zone&gt;</code>, and the session
-cookie is scoped to the zone. {outside_note} Use a subdomain you keep for protected
-services, not your whole domain.</p>
+<p class=muted>Sign in at <code>auth.&lt;zone&gt;</code>, administer at
+<code>admin.&lt;zone&gt;</code>; passkeys belong to the zone. {outside_note}</p>
+<fieldset><legend>Session cookie</legend>{cookie_choice}</fieldset>
 <details{open_adv}><summary>Advanced</summary>
 <p class=muted>Leave blank to derive from the zone. Changing the passkey domain later
 invalidates every passkey.</p>{advanced}</details>

@@ -109,6 +109,24 @@ def test_zone_sets_everything_and_enrolls_the_first_admin(wizard, bare_env):
     assert lan.post("/login", data={"password": "correct horse battery"}).status_code == 303
 
 
+def test_host_only_cookie_for_a_shared_domain(wizard, bare_env):
+    """example.com also holds www and a Nextcloud: the cookie stays on the auth host."""
+    make, store, _ = wizard
+    c = make()
+    csrf = signed_in(c)
+    assert "value=zone checked" in c.get("/setup").text                  # shared is the default
+    r = c.post("/setup", data={"csrf": csrf, "zone": "example.com", "cookie": "host",
+                               "admin_name": "Jo"})
+    assert r.status_code == 200, r.text
+    assert store.settings()["GATEWAY_COOKIE_DOMAIN"] == "auth.example.com"
+    assert store.settings()["GATEWAY_RP_ID"] == "example.com"
+    cfg, problems = load(bare_env, store.settings())
+    assert problems == [] and cfg.host_only
+    # Reopened, the wizard shows the zone and the choice as saved.
+    page = make().get(f"/setup?token={TOKEN}", follow_redirects=True).text
+    assert "value='example.com'" in page and "value=host checked" in page
+
+
 def test_problems_are_shown_and_nothing_is_stored(wizard):
     make, store, finished = wizard
     c = make()

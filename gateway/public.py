@@ -15,7 +15,9 @@ session of their own by handoff:
 
 Only hosts that match a scope pattern take part: the host comes from the request,
 and a router that matches any Host header (PathPrefix alone) must not be able to
-send a code to a site of an attacker's choosing.
+send a code to a site of an attacker's choosing. The admin host, when it lies outside
+the cookie domain (always, with a host-only cookie), takes part too; it runs steps 1
+and 3 itself (admin.py) rather than through /verify.
 """
 
 from __future__ import annotations
@@ -153,6 +155,43 @@ def probe_answer(store: Store, key: str) -> Response:
     return PlainTextResponse(found[0].decode(), headers={"Cache-Control": "no-store"})
 
 
+def start_handoff(cfg: Config, raw: str, target: str, headers: dict) -> Response:
+    """Step 1: off to the auth host, with a state cookie on this host. An existing
+    state is reused, so sign-ins started in several tabs all complete."""
+    state = cookie_value(raw, cfg.state_cookie_name) or secrets.token_urlsafe(32)
+    resp = RedirectResponse(
+        f"{cfg.auth_origin}/?rd={quote(target, safe='')}&state={sha256(state)}", 302,
+        headers=headers)
+    resp.set_cookie(cfg.state_cookie_name, state, max_age=STATE_TTL, path="/",
+                    secure=cfg.secure_cookies, httponly=True, samesite="lax")
+    return resp
+
+
+def redeem_code(cfg: Config, store: Store, raw: str, host: str, uri: str) -> tuple[str, int, str] | None:
+    """Step 3: trade the code in `uri` for a host session, in this browser only.
+    Returns (host session token, lifetime, where to go next) or None. Every attempt
+    consumes the code, even without a state cookie to match."""
+    code = (parse_qs(urlsplit(uri).query).get("code") or [""])[0]
+    state = cookie_value(raw, cfg.state_cookie_name)
+    found = store.pop_challenge(code, "handoff", binding=f"{host} {sha256(state)}" if state else "")
+    data = json.loads(found[0]) if found else {}
+    made = store.create_host_session(data["session"], host) if data else None
+    return (*made, data["rd"]) if made else None
+
+
+def expired_text(cfg: Config, host: str, fwd_host: str) -> tuple[str, str, str]:
+    """(title, text, retry link) for a code that did not redeem."""
+    return ("Sign-in expired", f"This sign-in link for {host} has expired, was already used, "
+            "or was opened in a different browser.", f"{cfg.scheme}://{fwd_host}/")
+
+
+def set_host_session(cfg: Config, resp: Response, token: str, max_age: int) -> Response:
+    # The state cookie stays until it expires: other tabs may still redeem codes against it.
+    resp.set_cookie(cfg.host_cookie_name, token, max_age=max_age, path="/",
+                    secure=cfg.secure_cookies, httponly=True, samesite="lax")
+    return resp
+
+
 def create_app(cfg: Config, store: Store) -> Starlette:
     limiter = RateLimit(per_minute=cfg.rate_limit_per_minute)
     policies = PolicyCache(store, cfg)
@@ -165,8 +204,12 @@ def create_app(cfg: Config, store: Store) -> Starlette:
 
     def handoff_host(host: str) -> bool:
         """An outside host may receive a session only if an admin gave it a scope."""
+        if cfg.in_zone(host):
+            return False
+        if host == cfg.admin_host:
+            return True
         p = policies.get()
-        return not cfg.in_zone(host) and not p.is_public(host) and bool(p.scopes_for(host))
+        return not p.is_public(host) and bool(p.scopes_for(host))
 
     def destination(token: str, rd: str, state: str) -> str:
         """Where a signed-in person goes next: `rd` itself inside the zone, a
@@ -247,11 +290,11 @@ def create_app(cfg: Config, store: Store) -> Starlette:
                 fix = (f"{cfg.admin_origin}/scopes?pattern={quote(host, safe='')}#add"
                        if cfg.admin_host else None)
                 return page(pages.message_page(
-                    "Not set up", f"{host} is not inside {cfg.cookie_domain} and has no scope "
-                    "yet, so nobody can sign in to it. The administrator can give it one.",
+                    "Not set up", f"{host} " + ("" if cfg.host_only else f"is not inside {cfg.cookie_domain} and ")
+                    + "has no scope yet, so nobody can sign in to it. The administrator can give it one.",
                     fix, asset_base=cfg.auth_origin,
                     link_text="Give it a scope in the admin panel"), 403)
-            return start_handoff(raw, target)
+            return start_handoff(cfg, raw, target, headers)
 
         if not policy.allows(ident.scopes, host):
             again = f"{cfg.auth_origin}/?switch=1&rd={quote(cfg.scheme + '://' + fwd_host + '/', safe='')}"
@@ -264,37 +307,13 @@ def create_app(cfg: Config, store: Store) -> Starlette:
             "X-Gateway-Scopes": " ".join(sorted(ident.scopes)),
         }))
 
-    def start_handoff(raw: str, target: str) -> Response:
-        """Step 1: off to the auth host, with a state cookie on this host. An existing
-        state is reused, so sign-ins started in several tabs all complete."""
-        state = cookie_value(raw, cfg.state_cookie_name) or secrets.token_urlsafe(32)
-        resp = RedirectResponse(
-            f"{cfg.auth_origin}/?rd={quote(target, safe='')}&state={sha256(state)}", 302,
-            headers=headers)
-        resp.set_cookie(cfg.state_cookie_name, state, max_age=STATE_TTL, path="/",
-                        secure=cfg.secure_cookies, httponly=True, samesite="lax")
-        return resp
-
     def redeem(raw: str, host: str, fwd_host: str, uri: str) -> Response:
-        """Step 3: trade the code for a host session, in this browser only."""
-        code = (parse_qs(urlsplit(uri).query).get("code") or [""])[0]
-        state = cookie_value(raw, cfg.state_cookie_name)
-        # Every attempt consumes the code, even without a state cookie to match.
-        found = store.pop_challenge(code, "handoff", binding=f"{host} {sha256(state)}" if state else "")
-        data = json.loads(found[0]) if found else {}
-        made = store.create_host_session(data["session"], host) if data else None
+        made = redeem_code(cfg, store, raw, host, uri)
         if made is None:
-            return page(pages.message_page(
-                "Sign-in expired", f"This sign-in link for {host} has expired, was already used, "
-                "or was opened in a different browser.", f"{cfg.scheme}://{fwd_host}/",
-                link_text="Try again", asset_base=cfg.auth_origin), 403)
-        token, max_age = made
-        resp = RedirectResponse(data["rd"], 302, headers=headers)
-        resp.set_cookie(cfg.host_cookie_name, token, max_age=max_age, path="/",
-                        secure=cfg.secure_cookies, httponly=True, samesite="lax")
-        # The state cookie stays until it expires: other tabs may still be redeeming
-        # their own codes against it.
-        return resp
+            return page(pages.message_page(*expired_text(cfg, host, fwd_host),
+                                           link_text="Try again", asset_base=cfg.auth_origin), 403)
+        token, max_age, rd = made
+        return set_host_session(cfg, RedirectResponse(rd, 302, headers=headers), token, max_age)
 
     # ---- pages ---------------------------------------------------------
 
@@ -321,7 +340,7 @@ def create_app(cfg: Config, store: Store) -> Starlette:
         if token:
             store.delete_session(token)
         resp = RedirectResponse("/", 303)
-        resp.delete_cookie(cfg.cookie_name, domain=cfg.cookie_domain, path="/",
+        resp.delete_cookie(cfg.cookie_name, domain=cfg.session_cookie_domain, path="/",
                            secure=cfg.secure_cookies, httponly=True, samesite="lax")
         return resp
 
@@ -389,7 +408,7 @@ def create_app(cfg: Config, store: Store) -> Starlette:
         token = store.create_session(cred["credential_id"], cfg.session_max)
         resp = JSONResponse({"redirect": destination(token, str(body.get("rd") or ""),
                                                      str(body.get("state") or ""))})
-        resp.set_cookie(cfg.cookie_name, token, max_age=cfg.session_max, domain=cfg.cookie_domain,
+        resp.set_cookie(cfg.cookie_name, token, max_age=cfg.session_max, domain=cfg.session_cookie_domain,
                         path="/", secure=cfg.secure_cookies, httponly=True, samesite="lax")
         return resp
 

@@ -151,13 +151,14 @@ def run(cfg: Config, store, *, reach: bool = True) -> list[Finding]:
                                "its ranges to TRUSTED_PROXIES and Traefik's forwardedHeaders."
                                "trustedIPs, or rate limits see Cloudflare instead of visitors"))
 
-    wildcard = resolve(f"pkg-check-{secrets.token_hex(4)}.{cfg.cookie_domain}")
+    zone = cfg.service_domain
+    wildcard = resolve(f"pkg-check-{secrets.token_hex(4)}.{zone}")
     if wildcard.addresses:
-        out.append(Finding("ok", "dns-wildcard", f"*.{cfg.cookie_domain}",
+        out.append(Finding("ok", "dns-wildcard", f"*.{zone}",
                            "wildcard record exists: new services need no DNS record of their own"))
     else:
-        out.append(Finding("info", "dns-wildcard", f"*.{cfg.cookie_domain}",
-                           f"no wildcard record: each service under {cfg.cookie_domain} needs its "
+        out.append(Finding("info", "dns-wildcard", f"*.{zone}",
+                           f"no wildcard record: each service under {zone} needs its "
                            "own DNS record"))
 
     if cfg.cert_resolver:
