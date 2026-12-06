@@ -219,6 +219,9 @@ def test_existing_traefik_gets_a_snippet(wizard, bare_env, monkeypatch):
         assert line in r.text
     assert "wiki.h.example.com is in h.example.com but the router lacks passkey-auth" in r.text
     assert "blog" not in r.text                      # outside the zone, not gated: left alone
+    # The link is dead until .env has the hosts, so the Traefik steps come first.
+    assert r.text.index("docker compose up -d") < r.text.index("/enroll#")
+    assert "Once Traefik serves that host" in r.text
     assert store.settings()["TRAEFIK_API_URL"] == "http://proxy:8080"
     cfg, _ = load(env, store.settings())
     assert cfg.traefik_api_url == "http://proxy:8080"

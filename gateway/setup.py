@@ -194,7 +194,7 @@ def traefik_steps(c: Config, env: dict[str, str] | None = None, t: detect.Traefi
 <p>The gateway's routes come from its Docker labels, which read <code>.env</code>. Add these
 lines to it, then run <code>docker compose up -d</code>:</p><pre>{escape(lines)}</pre>
 {stored_api}{fixes}
-<p class=muted>The link only works once that host answers over HTTPS through Traefik.</p>"""
+<p class=muted>The passkey link below only works once the sign-in host answers over HTTPS through Traefik.</p>"""
     if c.cert_wildcard:
         records = f"*.{c.cert_domain}"
         cert = (f"Traefik requests the wildcard certificate <code>*.{escape(c.cert_domain)}</code> "
@@ -357,16 +357,21 @@ autocomplete=new-password>
 
     def done_page(result: Result, found: list) -> HTMLResponse:
         c = result.cfg
-        invite = (f"""<p>Create the passkey for <strong>{escape(result.admin_name)}</strong> with this
-link. It works once, for 7 days, and is shown only now, so copy it:</p>
+        first = "Once Traefik serves that host, create" if external else "Create"
+        invite = (f"""<h2>First passkey</h2><p>{first} the passkey for
+<strong>{escape(result.admin_name)}</strong> with this link. It works once, for 7 days, and is
+shown only now, so copy it:</p>
 <div class=linkrow><div class=link>{escape(result.invite)}</div></div>
 <p class=muted>Lost it? <code>gatewayctl list-accounts</code> shows the account's id, and
 <code>gatewayctl issue-invite --account &lt;id&gt; --preapprove</code> issues another (run both
 with <code>docker compose exec gateway</code>).</p>""" if result.invite else "")
+        # With an existing Traefik the link is dead until .env has the hosts and the
+        # gateway is recreated, so that comes first.
+        steps = traefik_steps(c, env, result.traefik, store)
         return html(f"""<div class=card><h1>Setup saved</h1>
 <p>The gateway is restarting with these settings. Signing in happens at
 <code>{escape(c.auth_origin)}</code>, the admin panel at <code>{escape(c.admin_origin)}</code>.</p>
-{invite}{traefik_steps(c, env, result.traefik, store)}{dns_report(c, found)}</div>""")
+{steps if external else invite}{invite if external else steps}{dns_report(c, found)}</div>""")
 
     async def setup_get(request: Request) -> Response:
         given = request.query_params.get("token")
@@ -450,6 +455,6 @@ def announce(cfg: Config, problems: list[str], token: str) -> None:
     for p in missing:
         log.warning("  - %s", p)
     log.warning("Finish setup at %s", setup_url(cfg, token))
-    log.warning("(port %s on the address ADMIN_LAN_BIND publishes; from another machine: "
-                "ssh -L %s:localhost:%s <this server>)", cfg.admin_lan_listen[1],
-                cfg.admin_lan_listen[1], cfg.admin_lan_listen[1])
+    log.warning("(port %s as compose publishes it on ADMIN_LAN_BIND; use your own port if you "
+                "mapped it elsewhere. From another machine: ssh -L %s:localhost:%s <this server>)",
+                cfg.admin_lan_listen[1], cfg.admin_lan_listen[1], cfg.admin_lan_listen[1])
