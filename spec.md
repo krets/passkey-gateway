@@ -280,6 +280,15 @@ Claude.ai custom connectors cannot use a passkey cookie. They speak the MCP auth
 
 Until then, such hosts go on the public list (protected some other way) or bypass the gateway.
 
+## Managed routes (idea)
+
+A service that lives only on the LAN (another proxy, or a bare `http://<ip>:<port>`) has no router on the public Traefik, so the gateway never sees it and Services does not list it. Exposing it today means hand-writing a file-provider route (README, *Services on other machines*). Since the gateway already writes `passkey-gateway.yml` into `TRAEFIK_DYNAMIC_DIR`, the admin Services page could offer **Expose a service**: host, upstream URL, scope (new or existing), and an option to skip TLS verification for self-signed backends. Saving writes the router and service into that file, creates the scope pattern and records the change in the audit log; Services then shows managed, label-discovered and other-provider routes side by side.
+
+- Only where the gateway writes Traefik's dynamic file (the bundled stack, or an existing Traefik with the directory mounted); elsewhere the form shows the YAML to paste instead.
+- Step-up required: it points the internet-facing Traefik at any LAN address, which an admin could already do by editing files, but now in one click.
+- Deliberately host → URL only, not a Traefik config editor; headers, path rules and the like stay in the operator's own files.
+- A backend that keeps a second, LAN-entrypoint router on the same Traefik trips the "protected on one router, open on another" lint error; reach it directly on the LAN instead.
+
 ## Implementation
 
 Python (Starlette, uvicorn, py\_webauthn, SQLite) in `gateway/`: `config.py` (env, stored settings and validation), `setup.py` (setup mode and wizard), `traefik.py` (the file for Traefik's file provider), `checks.py` (reachability and DNS checks), `detect.py` (an existing Traefik, through its API), `public.py` (forwardAuth and auth host), `admin.py` (both admin transports), `policy.py` (patterns and cache), `discovery.py` (Traefik API, rule parsing, lint), `store.py`, `cli.py` (`gatewayctl`), `pages.py` and `static/` (HTML, CSS, JS). `docker-compose.yml` is the generic production stack; `docker-compose.override.example.yml` and `.env.example` show site configuration. `deploy/dev/` is a local `*.pk.test` stack with its own CA, routed through the file the gateway writes. Unit tests use a software authenticator so real WebAuthn verification runs in-process; `tests/test_e2e.py` drives Chromium with a virtual authenticator against the dev stack.

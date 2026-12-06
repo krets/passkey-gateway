@@ -288,7 +288,10 @@ def create_app(cfg: Config, store: Store, mode: str = "web") -> Starlette:
     def ip(request: Request) -> str:
         return client_ip(request, cfg.trusted_proxies)
 
-    def html(body: str, status: int = 200, title: str = "Gateway admin", *, narrow: bool = False,
+    site = cfg.rp_name or cfg.rp_id
+    admin_title = f"Passkey gateway admin · {site}"
+
+    def html(body: str, status: int = 200, title: str = admin_title, *, narrow: bool = False,
              scripts: tuple[str, ...] = ("webauthn.js", "copy.js", "admin.js"), meta=None) -> HTMLResponse:
         return HTMLResponse(pages.page(title, body, narrow=narrow, scripts=scripts, meta=meta),
                             status, headers=headers)
@@ -374,24 +377,49 @@ def create_app(cfg: Config, store: Store, mode: str = "web") -> Starlette:
         role = "alert" if error else "status"
         return f"<div class='card flash {cls}' role={role}{mark}>{escape(text)}</div>"
 
+    TABS = (("/", "People"), ("/services", "Services"), ("/scopes", "Scopes"),
+            ("/public", "Public access"), ("/audit", "Audit log"))
+
+    def identity() -> str:
+        """What this panel administers: the site, the hosts it protects and where people sign in."""
+        protects = ("" if cfg.host_only else
+                    f"protects <code>*.{escape(cfg.cookie_domain)}</code> · ")
+        return (f"{protects}sign-in at <a href='{escape(cfg.auth_origin)}/'>"
+                f"{escape(cfg.auth_host)}</a>")
+
+    def tab_counts() -> dict[str, str]:
+        """Small badges on the tabs, so waiting approvals and Traefik problems show from any page."""
+        waiting = store.q("SELECT COUNT(*) AS n FROM credentials WHERE status='pending'")[0]["n"]
+        issues = health_issues()
+        return {"/": f"<span class='badge attn' title='Passkeys waiting for approval'>{waiting} waiting</span>"
+                     if waiting else "",
+                "/services": (f"<span class='badge bad' title='{escape(', '.join(issues))}'>⚠"
+                              f"<span class=sr> {escape(', '.join(issues))}</span></span>")
+                             if issues else ""}
+
     def chrome(ctx: Ctx, current: str, body: str, shown: str = "", status: int = 200) -> HTMLResponse:
-        links = [("/", "People"), ("/services", "Services"), ("/scopes", "Scopes"),
-                 ("/public", "Public list"), ("/audit", "Audit log")]
-        nav = "".join(f"<a href='{href}' class='{'on' if href == current else ''}'>{label}</a>"
-                      for href, label in links)
+        counts = tab_counts()
+        nav = "".join(f"<a href='{href}'{' class=on aria-current=page' if href == current else ''}>"
+                      f"{label}{counts.get(href, '')}</a>" for href, label in TABS)
         who = "LAN break-glass" if ctx.mode == "lan" else escape(ctx.actor)
         signout = form(ctx, "/logout", "<button class=small>Sign out</button>", back="/")
         kept = store.pop_flash(ctx.token)
         if kept:
             shown = flash(kept["text"], warn=kept.get("warn", False), account=kept.get("account")) + shown
-        return html(f"""<nav>{nav}<span class=spacer></span><span class=muted>{who}</span>{signout}</nav>
+        tab = dict(TABS).get(current, "")
+        return html(f"""<header class=adminbar><div><a class=brand href=/><img src=/static/favicon.svg alt='' width=18 height=18> {escape(site)}
+<span class=muted>· passkey gateway admin</span></a><div class=muted>{identity()}</div></div>
+<span class=spacer></span><span class=muted>{who}</span>{signout}</header>
+<nav aria-label=Admin>{nav}</nav>
 <div id=err class=err></div>{shown}{body}""", status,
+                    title=f"{tab} · {admin_title}" if tab else admin_title,
                     meta={"csrf": ctx.csrf, "stepup-remaining": str(ctx.remaining),
                           "tz-offset": str(time.localtime().tm_gmtoff)})
 
     def lan_login_form(error: str = "") -> HTMLResponse:
         return html(f"""
-<div class=card><h1>Gateway admin</h1>
+<div class=card><h1>Passkey gateway admin</h1>
+<p class=muted>{escape(site)} · {identity()}</p>
 <form method=post action=/login>
   <label for=pw>Admin password</label><input id=pw type=password name=password autofocus>
   <br><br><button class=primary>Sign in</button>
@@ -399,7 +427,8 @@ def create_app(cfg: Config, store: Store, mode: str = "web") -> Starlette:
 
     def enter_page(ident: Identity) -> HTMLResponse:
         return html(f"""
-<div class=card><h1>Gateway admin</h1>
+<div class=card><h1>Passkey gateway admin</h1>
+<p class=muted>{escape(site)} · {identity()}</p>
 <p>Signed in as <strong>{escape(ident.name)}</strong> ({escape(ident.label or 'passkey')}).
 Confirm with your passkey to open the admin panel.</p>
 <button id=enter class=primary>Confirm with passkey</button>
@@ -604,8 +633,8 @@ Confirm with your passkey to open the admin panel.</p>
                 + (f"<details><summary>{summary}</summary>{findings_table(findings)}</details>"
                    if findings else "<p class=muted>No lint findings.</p>"))
 
-    def health_banner() -> str:
-        """On the people list, a pointer to the Services page while anything there is wrong."""
+    def health_issues() -> list[str]:
+        """What is wrong on the Services page right now, if anything."""
         issues = []
         disc = store.get_meta("discovery")
         if cfg.traefik_api_url and disc is not None:
@@ -620,6 +649,11 @@ Confirm with your passkey to open the admin panel.</p>
             bad = checks.problems(found or [])
             if bad:
                 issues.append(plural(len(bad), "reachability or DNS problem"))
+        return issues
+
+    def health_banner() -> str:
+        """On the people list, a pointer to the Services page while anything there is wrong."""
+        issues = health_issues()
         if not issues:
             return ""
         return (f"<div class='card mb attention'><strong>Traefik:</strong> {', '.join(issues)}. "
@@ -742,6 +776,7 @@ from their own page.</p><button class='primary auto'>Create invite</button>""",
         revoke_all = button(ctx, "/sessions/revoke", "Revoke every session", back="/",
                             danger=True, stepup=True, confirm="Sign every device out, including this one?")
         return f"""<h1>People</h1>
+<p class='muted intro'>Everyone who can sign in, the scopes each one holds, and invites not yet used.</p>
 {health_banner()}{waiting}
 <details class='card mb newinvite'{' open' if fields else ''}><summary>New invite</summary>{new_invite_form(ctx, fields)}</details>
 {table}
@@ -876,8 +911,10 @@ including this browser. Passkeys stay valid; everyone signs in again.</p>{revoke
         toggle = ("<a href='/services'>Hide stale</a>" if show_stale
                   else "<a href='/services?stale=1'>Show stale</a>")
         return f"""<div class='row between'><h1>Services</h1>{toggle}</div>
+<p class='muted intro'>Every router the Traefik API reports, and what each host needs to be
+reached: a scope, a place on the public access list, or nothing when the router does not pass
+through the gateway (<em>ungated</em>). Services Traefik does not route are not listed.</p>
 <div class='card mb'>{discovery_section()}{checks_section()}</div>
-<p class=muted>Routers discovered from the Traefik API, with the scopes each host maps to.</p>
 <div class=card><table><tr><th>Router</th><th>Hosts → scopes</th><th>Entrypoints</th><th>State</th>
 <th>First / last seen</th></tr>{''.join(rows) or "<tr><td colspan=5 class=muted>Nothing discovered.</td></tr>"}</table></div>"""
 
@@ -897,9 +934,10 @@ including this browser. Passkeys stay valid; everyone signs in again.</p>{revoke
         """A pattern handed over in the query string, e.g. from the Services page."""
         return {"pattern": qp.get("pattern", "")} if qp and qp.get("pattern") else {}
 
-    PATTERN_HELP = """<p class=muted>Patterns: <code>app.example.com</code> exact ·
-<code>*.media.example.com</code> exactly one label · <code>**.media.example.com</code> one or
-more labels · <code>^regex$</code> anchored regex (whole host, case-insensitive).</p>"""
+    PATTERN_HELP = """<details class=help><summary>Pattern syntax</summary><p class=muted>
+<code>app.example.com</code> exact · <code>*.media.example.com</code> exactly one label ·
+<code>**.media.example.com</code> one or more labels · <code>^regex$</code> anchored regex
+(whole host, case-insensitive).</p></details>"""
 
     def scopes(ctx: Ctx, qp, fields: dict | None = None, matches: str = "") -> str:
         zone_note = ("The session cookie stays on the sign-in host, so a gated host that "
@@ -918,29 +956,35 @@ more labels · <code>^regex$</code> anchored regex (whole host, case-insensitive
     f"<input type=hidden name=pattern value='{escape(r['pattern'])}'>"
     "<button class='small danger'>Remove</button>", back='/scopes', stepup='1')}</td></tr>"""
                        for r in store.scope_patterns())
-        return f"""<h1>Scopes</h1>{PATTERN_HELP}
+        return f"""<div class='row between'><h1>Scopes</h1><a class=btn href='#add'>New scope</a></div>
+<p class='muted intro'>A scope is a named set of host patterns. A protected host lets in anyone
+holding a scope that matches it; give people scopes on the People page.</p>
+<details class=help><summary>Hosts no pattern matches, and hosts outside the zone</summary>
 <p class=muted>{zone_note} <code>*</code> itself is built in and needs no patterns. {outside_note},
 and only once a pattern here matches it. A pattern also lets the auth host send signed-in people
 on to every host it matches, so keep patterns for outside hosts narrow (a regex such as
-<code>^.*$</code> would match any site).</p>
+<code>^.*$</code> would match any site).</p></details>
 <div class=card><table><tr><th>Scope</th><th>Pattern</th><th>Kind</th><th></th></tr>
 {rows or f"<tr><td colspan=4 class=muted>No scope patterns yet: {empty}</td></tr>"}</table></div>
-<h2 id=add>Add a pattern</h2>{pattern_form(ctx, '/scopes', '/scopes', fields or prefill(qp), True, matches)}"""
+<h2 id=add>Add a scope or pattern</h2>
+<p class=muted>A new scope name creates the scope; an existing one adds the pattern to it.</p>
+{PATTERN_HELP}{pattern_form(ctx, '/scopes', '/scopes', fields or prefill(qp), True, matches)}"""
 
     def public_list(ctx: Ctx, qp, fields: dict | None = None, matches: str = "") -> str:
         rows = "".join(f"""<tr><td><code>{escape(r['pattern'])}</code></td><td>{r['kind']}</td>
 <td>{form(ctx, '/public/remove', f"<input type=hidden name=pattern value='{escape(r['pattern'])}'>"
           "<button class='small danger'>Remove</button>", back='/public', stepup='1')}</td></tr>"""
                        for r in store.public_patterns())
-        return f"""<h1>Public list</h1>{PATTERN_HELP}
+        return f"""<div class='row between'><h1>Public access</h1><a class=btn href='#add'>Make a host public</a></div>
+<p class='muted intro'>Hosts and paths anyone can reach without signing in. They still pass
+through the gateway, which strips its cookies and spoofed identity headers before the backend.</p>
+<div class=card><table><tr><th>Pattern</th><th>Kind</th><th></th></tr>
+{rows or "<tr><td colspan=3 class=muted>Nothing is public.</td></tr>"}</table></div>
+<h2 id=add>Add a public host or path</h2>
 <p class=muted>A path on an exact or wildcard host leaves only that path open:
 <code>app.example.com/healthz</code> (exact), <code>app.example.com/api/*</code> (under
 <code>/api/</code>) or <code>n8n.example.com/webhook*</code> (prefix).</p>
-<p class=muted>Hosts and paths here are not session-checked. Gateway cookies and spoofed identity
-headers are still stripped before the backend.</p>
-<div class=card><table><tr><th>Pattern</th><th>Kind</th><th></th></tr>
-{rows or "<tr><td colspan=3 class=muted>Nothing is public.</td></tr>"}</table></div>
-<h2 id=add>Add to the public list</h2>{pattern_form(ctx, '/public', '/public', fields or prefill(qp), False, matches)}"""
+{PATTERN_HELP}{pattern_form(ctx, '/public', '/public', fields or prefill(qp), False, matches)}"""
 
     def audit_page(ctx: Ctx, qp, fields: dict | None = None) -> str:
         hours = qp.get("hours", "")
@@ -960,6 +1004,7 @@ headers are still stripped before the backend.</p>
             scope_note = (f"<p class=muted>Entries about {who} · <a href='/audit'>all entries</a></p>"
                           f"<input type=hidden name=person value={person}>")
         return f"""<h1>Audit log</h1>
+<p class='muted intro'>Every change made here, on the LAN admin or with <code>gatewayctl</code>.</p>
 <form method=get action=/audit class=filters>{scope_note}
   <div><label>Actor contains</label><input name=actor value='{escape(qp.get('actor', ''))}'></div>
   <div><label>Action contains</label><input name=action value='{escape(qp.get('action', ''))}'></div>

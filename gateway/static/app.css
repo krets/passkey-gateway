@@ -44,6 +44,18 @@ nav { display:flex; gap:14px; flex-wrap:wrap; align-items:center; margin:0 0 20p
   border-bottom:1px solid var(--line); }
 nav a { text-decoration:none; } nav a.on { font-weight:600; color:var(--fg); }
 nav .spacer { flex:1; }
+.adminbar { display:flex; gap:12px; align-items:center; flex-wrap:wrap; margin:0 0 14px; }
+.adminbar .brand { font-weight:600; font-size:17px; color:var(--fg); text-decoration:none; }
+.adminbar .brand .muted { font-weight:400; font-size:14px; }
+.adminbar .spacer { flex:1; }
+nav a .badge { margin-left:6px; }
+.badge { font-size:11px; font-weight:600; padding:1px 7px; border-radius:99px; vertical-align:1px;
+  border:1px solid currentColor; white-space:nowrap; }
+.badge.attn { color:var(--warn); } .badge.bad { color:var(--bad); }
+p.intro { margin:-8px 0 16px; max-width:70ch; }
+details.help { margin:0 0 12px; } details.help summary { cursor:pointer; color:var(--muted); font-size:13px; }
+details.help p { margin:6px 0 0; }
+a.btn { text-decoration:none; display:inline-block; font-size:14px; padding:6px 12px; }
 .flash { margin-bottom:12px; }
 .ok { color:var(--ok); } .warning, .stale, .unparsed { color:var(--warn); } .error, .ungated { color:var(--bad); }
 .gated, .public { color:var(--ok); }
@@ -206,3 +218,4 @@ button.linkish:hover { text-decoration:underline; }
 @media (max-width: 480px) { .topbar { flex-wrap:wrap; gap:12px; } .topbar .spacer { flex-basis:100%; height:0; } }
 .pill.info, .info { color: var(--muted); }
 ul.checks { padding-left: 0; list-style: none; } ul.checks li { margin: 6px 0; }
+.adminbar .brand img { vertical-align:-3px; margin-right:4px; }
