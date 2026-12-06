@@ -372,11 +372,29 @@ def test_pages_render(entered, store, cfg):
     from gateway.discovery import parse_routers
     fixture = pathlib.Path(__file__).parent / "fixtures" / "traefik_routers.json"
     store.sync_services(parse_routers(json.loads(fixture.read_text()), cfg.forwardauth_middleware), [])
-    for path, text in (("/", "Traefik"), ("/services", "websecure-grafana@docker"),
+    for path, text in (("/services", "Traefik API"), ("/services", "websecure-grafana@docker"),
                        ("/scopes", "grafana.example.com"), ("/", "Boss"),
                        ("/public", "www.example.com"), ("/audit", "admin.enter")):
         r = entered.get(path)
         assert r.status_code == 200 and text in r.text, path
+
+
+def test_services_offer_a_scope_or_the_public_list_for_unscoped_hosts(entered, store, cfg):
+    from gateway.discovery import parse_routers
+    raw = [{"name": n, "rule": r, "entryPoints": ["websecure"], "status": "enabled",
+            "middlewares": ["passkey-auth@docker"]}
+           for n, r in (("grafana@docker", "Host(`grafana.example.com`)"),
+                        ("notes@docker", "Host(`notes.example.com`)"))]
+    raw.append({"name": "open@docker", "rule": "Host(`open.example.com`)", "entryPoints": ["plain"],
+                "status": "enabled", "middlewares": []})
+    store.sync_services(parse_routers(raw, cfg.forwardauth_middleware), [])
+    page = entered.get("/services").text
+    assert "<a href='/scopes?pattern=notes.example.com'>give it a scope</a>" in page
+    assert "<a href='/public?pattern=notes.example.com'>make public</a>" in page
+    assert "pattern=grafana.example.com" not in page          # already has a scope
+    assert "pattern=open.example.com" not in page             # no gateway: a scope changes nothing
+    assert "value='notes.example.com'" in entered.get("/scopes?pattern=notes.example.com").text
+    assert "value='notes.example.com'" in entered.get("/public?pattern=notes.example.com").text
 
 
 def test_account_lifecycle_through_admin(entered, store, boss):

@@ -587,9 +587,30 @@ Confirm with your passkey to open the admin panel.</p>
         summary = (f"{len(findings)} lint finding{'s' if len(findings) != 1 else ''}"
                    + (f", <span class=error>{errors} error{'s' if errors != 1 else ''}</span>" if errors else ""))
         return (f"<p>Traefik API {state} · last success {fmt_time(disc.get('ok_at'))} · "
-                f"{disc.get('routers', 0)} routers · <a href=/services>services</a></p>"
+                f"{disc.get('routers', 0)} routers</p>"
                 + (f"<details><summary>{summary}</summary>{findings_table(findings)}</details>"
                    if findings else "<p class=muted>No lint findings.</p>"))
+
+    def health_banner() -> str:
+        """On the people list, a pointer to the Services page while anything there is wrong."""
+        issues = []
+        disc = store.get_meta("discovery")
+        if cfg.traefik_api_url and disc is not None:
+            if not disc["ok"]:
+                issues.append("the Traefik API is failing")
+            errors = sum(f.severity == "error" for f in lint(
+                store.routers(), policies.get(), cfg, store.get_meta("forwardauth_middlewares")))
+            if errors:
+                issues.append(plural(errors, "lint error"))
+        if cfg.check_seconds:
+            _, found = checks.stored(store)
+            bad = checks.problems(found or [])
+            if bad:
+                issues.append(plural(len(bad), "reachability or DNS problem"))
+        if not issues:
+            return ""
+        return (f"<div class='card mb attention'><strong>Traefik:</strong> {', '.join(issues)}. "
+                "<a href=/services>See Services</a></div>")
 
     def expires_cell(p: dict) -> str:
         acct, exp, t = p["account"], p["expires"], now()
@@ -708,12 +729,10 @@ from their own page.</p><button class='primary auto'>Create invite</button>""",
         revoke_all = button(ctx, "/sessions/revoke", "Revoke every session", back="/",
                             danger=True, stepup=True, confirm="Sign every device out, including this one?")
         return f"""<h1>People</h1>
-{waiting}
+{health_banner()}{waiting}
 <details class='card mb newinvite'{' open' if fields else ''}><summary>New invite</summary>{new_invite_form(ctx, fields)}</details>
 {table}
 {edit_dialog(ctx, '/')}
-<h2>Traefik</h2>
-<div class=card>{discovery_section()}{checks_section()}</div>
 <h2>Danger zone</h2>
 <div class='card dangerzone'><div class='row between'><p>Sign every person out on every device,
 including this browser. Passkeys stay valid; everyone signs in again.</p>{revoke_all}</div></div>"""
@@ -821,8 +840,12 @@ including this browser. Passkeys stay valid; everyone signs in again.</p>{revoke
                 elif policy.is_public(h["value"]):
                     note = "<span class=public>public</span>"
                 else:
-                    note = ", ".join(sorted(policy.scopes_for(h["value"]))) or "unscoped"
-                host_cells.append(f"<code>{escape(h['value'])}</code> → {note}")
+                    note = ", ".join(sorted(policy.scopes_for(h["value"])))
+                    if not note and r["gated"]:  # on an open router a scope would change nothing
+                        q = quote(h["value"], safe="")
+                        note = (f"unscoped · <a href='/scopes?pattern={q}'>give it a scope</a> · "
+                                f"<a href='/public?pattern={q}'>make public</a>")
+                host_cells.append(f"<code>{escape(h['value'])}</code> → {note or 'unscoped'}")
             rows.append(f"""<tr><td>{escape(r['name'])}</td>
 <td>{'<br>'.join(host_cells) or f"<code>{escape(r['rule'])}</code>"}</td>
 <td>{escape(', '.join(json.loads(r['entrypoints'])))}</td>
@@ -831,6 +854,7 @@ including this browser. Passkeys stay valid; everyone signs in again.</p>{revoke
         toggle = ("<a href='/services'>Hide stale</a>" if show_stale
                   else "<a href='/services?stale=1'>Show stale</a>")
         return f"""<div class='row between'><h1>Services</h1>{toggle}</div>
+<div class='card mb'>{discovery_section()}{checks_section()}</div>
 <p class=muted>Routers discovered from the Traefik API, with the scopes each host maps to.</p>
 <div class=card><table><tr><th>Router</th><th>Hosts → scopes</th><th>Entrypoints</th><th>State</th>
 <th>First / last seen</th></tr>{''.join(rows) or "<tr><td colspan=5 class=muted>Nothing discovered.</td></tr>"}</table></div>"""
@@ -846,6 +870,10 @@ including this browser. Passkeys stay valid; everyone signs in again.</p>{revoke
 <div class=row><button name=op value=preview>Preview matches</button><button name=op value=save>Save</button></div>
 {matches}"""
         return form(ctx, action, inner, back=back, cls="card", stepup="save")
+
+    def prefill(qp) -> dict:
+        """A pattern handed over in the query string, e.g. from the Services page."""
+        return {"pattern": qp.get("pattern", "")} if qp and qp.get("pattern") else {}
 
     PATTERN_HELP = """<p class=muted>Patterns: <code>app.example.com</code> exact ·
 <code>*.media.example.com</code> exactly one label · <code>**.media.example.com</code> one or
@@ -865,7 +893,7 @@ more labels · <code>^regex$</code> anchored regex (whole host, case-insensitive
 and only once a pattern here matches it.</p>
 <div class=card><table><tr><th>Scope</th><th>Pattern</th><th>Kind</th><th></th></tr>
 {rows or "<tr><td colspan=4 class=muted>No scope patterns yet: every gated host is unscoped (only <code>*</code> reaches it).</td></tr>"}</table></div>
-<h2>Add a pattern</h2>{pattern_form(ctx, '/scopes', '/scopes', fields or {}, True, matches)}"""
+<h2 id=add>Add a pattern</h2>{pattern_form(ctx, '/scopes', '/scopes', fields or prefill(qp), True, matches)}"""
 
     def public_list(ctx: Ctx, qp, fields: dict | None = None, matches: str = "") -> str:
         rows = "".join(f"""<tr><td><code>{escape(r['pattern'])}</code></td><td>{r['kind']}</td>
@@ -877,7 +905,7 @@ and only once a pattern here matches it.</p>
 are still stripped before the backend.</p>
 <div class=card><table><tr><th>Pattern</th><th>Kind</th><th></th></tr>
 {rows or "<tr><td colspan=3 class=muted>Nothing is public.</td></tr>"}</table></div>
-<h2>Add to the public list</h2>{pattern_form(ctx, '/public', '/public', fields or {}, False, matches)}"""
+<h2 id=add>Add to the public list</h2>{pattern_form(ctx, '/public', '/public', fields or prefill(qp), False, matches)}"""
 
     def audit_page(ctx: Ctx, qp, fields: dict | None = None) -> str:
         hours = qp.get("hours", "")

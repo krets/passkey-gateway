@@ -60,7 +60,8 @@ Traefik's file provider directory (the shared `traefik-dynamic` volume), so noth
 needs editing. What remains is outside the machine: DNS for the zone must point here,
 and, for the default per-host certificates, port 443 must be reachable from the internet
 (see *Certificates*). The wizard checks DNS when you save; after the restart the gateway
-checks that its hosts reach it over HTTPS and logs the result, and the admin panel shows it
+checks that its hosts reach it over HTTPS and logs the result, and the admin panel's
+Services page shows it
 (`docker compose exec gateway gatewayctl check` runs the checks at once; the gateway never
 changes DNS records). `gatewayctl settings` shows the stored settings; `--clear` returns
 the next start to setup mode. Details: *Onboarding* in [spec.md](spec.md).
@@ -154,7 +155,7 @@ label, plus its host on the public list: the gateway then lets everyone in but s
 cookies before the request reaches the service.
 
 **Lint enforces the private zone.** `GATEWAY_COOKIE_DOMAIN` is the private zone (for
-example `private.example.com`). `gatewayctl lint` (also shown under Traefik in the admin panel)
+example `private.example.com`). `gatewayctl lint` (also shown on the admin panel's Services page)
 requires the label on every router whose `Host` is that domain or a name under it, and
 reports one that lacks it as an error (exit 1). Routers outside the zone are checked only
 when their host has a scope (then they need the label too), or when they carry the label

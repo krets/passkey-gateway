@@ -160,5 +160,7 @@ def test_cli_check_and_admin_page(cfg, store, env, dns_records, via_gateway, cap
     lan = TestClient(admin.create_app(cfg, store, "lan"), base_url="http://lan:8081",
                      headers={"Origin": "http://lan:8081"})
     lan.post("/login", data={"password": "lanpass"})
-    page = lan.get("/").text
+    page = lan.get("/services").text
     assert "Reachability and DNS" in page and "1 problem" in page
+    banner = lan.get("/").text                    # the people list points there
+    assert "1 reachability or DNS problem" in banner and "href=/services" in banner
