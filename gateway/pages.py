@@ -62,7 +62,8 @@ def topbar(site: str, admin_url: str | None, current: str = "") -> str:
 <form method=post action=/logout><button class=linkish>Sign out</button></form></header>"""
 
 
-def login_page(site: str, signed_in_as: str | None, admin_url: str | None = None) -> str:
+def login_page(site: str, signed_in_as: str | None, admin_url: str | None = None,
+               switching_from: str | None = None) -> str:
     if signed_in_as:
         return page(site, f"""
 <div class=card>
@@ -70,9 +71,11 @@ def login_page(site: str, signed_in_as: str | None, admin_url: str | None = None
   <p>Signed in as <strong>{escape(signed_in_as)}</strong>. Your services will let you straight
   in from this browser.</p>
 </div>""", narrow=True, header=topbar(site, admin_url))
+    switch = (f"<p class=muted>Signed in as <strong>{escape(switching_from)}</strong>. "
+              "Choose a different passkey to continue.</p>" if switching_from else "")
     return page(f"Sign in · {site}", f"""
 <div class=card>
-  <h1>{escape(site)}</h1>
+  <h1>{escape(site)}</h1>{switch}
   <button id=go class=primary>Sign in with passkey</button>
   <div id=pending hidden><p class=muted>This passkey is waiting for approval. Give the admin this code:</p>
     <div class=code id=pcode></div></div>

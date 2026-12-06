@@ -422,7 +422,7 @@ def test_outside_host_signs_in_by_handoff(browser, admin):
     expect(body).to_contain_text("X-Gateway-Scopes: shop")
     expect(body).not_to_contain_text("pkg_session")             # no gateway cookie upstream
     jar = {c["name"]: c for c in laptop.context.cookies("https://shop.other.test")}
-    assert "__Host-pkg_session" in jar and "__Host-pkg_session_state" not in jar
+    assert "__Host-pkg_session" in jar
     assert jar["__Host-pkg_session"]["httpOnly"] and jar["__Host-pkg_session"]["secure"]
 
     # Signed in on the auth host already: a second visit hands off without a prompt.

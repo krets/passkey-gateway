@@ -165,10 +165,11 @@ def test_no_code_for_hosts_without_a_scope_or_with_a_bad_state(auth, cfg, store)
     good = "a" * 64
     for rd, state in (("https://evil.example.net/", good),          # no scope pattern
                       (f"https://{SHOP}/", "nothex"),                   # malformed state
-                      (f"https://{SHOP}/", ""),
                       (f"http://{SHOP}/", good),                        # wrong scheme
                       (f"https://x@{SHOP}/", good)):                    # userinfo
         assert signed_in(auth, token, rd, state).headers["location"] == "/", rd
+    # No state at all: no handoff under way, so back to the host to start one.
+    assert signed_in(auth, token, f"https://{SHOP}/", "").headers["location"] == f"https://{SHOP}/"
     assert store.q("SELECT COUNT(*) AS n FROM challenges WHERE purpose='handoff'")[0]["n"] == 0
     # Inside the zone nothing changes: straight back to rd.
     r = signed_in(auth, token, "https://grafana.example.com/x", "")
@@ -209,7 +210,7 @@ def test_scopes_still_decide_access(gw, auth, cfg, store):
     session, _ = full_handoff(gw, auth, token)
     r = verify(gw, SHOP, "/", f"{HOST_COOKIE}={session}")
     assert r.status_code == 403 and "Carol is not allowed to use shop.example.org" in r.text
-    assert f"href='{AUTH}/'" in r.text
+    assert f"href='{AUTH}/?switch=1&amp;rd=https%3A%2F%2F{SHOP}%2F'" in r.text
 
 
 def test_plain_http_names_for_local_testing(env, tmp_path):
@@ -217,3 +218,81 @@ def test_plain_http_names_for_local_testing(env, tmp_path):
     c = from_env({**env, "GATEWAY_SCHEME": "http"})
     assert (c.host_cookie_name, c.state_cookie_name) == ("pkg_session_host", "pkg_session_state")
     assert re.fullmatch(r"__Host-pkg_session", from_env(env).host_cookie_name)
+
+
+def test_backslash_hosts_are_refused(auth, cfg, store):
+    """urlsplit keeps a backslash inside the host; browsers read it as "/" and go to
+    the part before it. Neither an in-zone nor a scoped outside rd may slip one by."""
+    store.add_scope_pattern("wide", "**.example.org")
+    token, _ = approved_session(store, cfg, "Alice", "*")
+    for rd in ("https://evil.example.net\\x.example.com/", "https://evil.example.net\\x.example.com:443/",
+               "https://1572395042\\x.example.org/", "https://evil.example.net%5cx.example.com/",
+               "https://grafana.example.com:99999/"):
+        assert signed_in(auth, token, rd, "a" * 64).headers["location"] == "/", rd
+    assert store.q("SELECT COUNT(*) AS n FROM challenges WHERE purpose='handoff'")[0]["n"] == 0
+    for rd in ("https://grafana.example.com:8443/x", "https://Grafana.Example.com/x"):
+        assert signed_in(auth, token, rd, "").headers["location"] == rd
+
+
+def test_public_hosts_get_no_code(auth, cfg, store):
+    store.add_scope_pattern("wide", "*.example.org")
+    store.add_public("www.example.org")
+    token, _ = approved_session(store, cfg, "Alice", "*")
+    assert signed_in(auth, token, "https://www.example.org/", "a" * 64).headers["location"] == "/"
+    assert store.q("SELECT COUNT(*) AS n FROM challenges WHERE purpose='handoff'")[0]["n"] == 0
+
+
+def test_handoffs_in_several_tabs_all_complete(gw, auth, cfg, store):
+    token, _ = approved_session(store, cfg, "Alice", "shop")
+    rd, state_hash, state = start(gw)
+    _, again_hash, _ = start(gw, uri="/other", cookie=f"{STATE_COOKIE}={state}")
+    first = code_from(signed_in(auth, token, rd, state_hash).headers["location"])
+    second = code_from(signed_in(auth, token, f"https://{SHOP}/other", again_hash).headers["location"])
+    for code, back in ((first, rd), (second, f"https://{SHOP}/other")):
+        r = verify(gw, SHOP, f"{HANDOFF_PATH}?code={code}", f"{STATE_COOKIE}={state}")
+        assert r.status_code == 302 and r.headers["location"] == back
+        assert STATE_COOKIE not in r.headers.get("set-cookie", "")   # left for the other tabs
+
+
+def test_code_without_a_state_cookie_is_still_consumed(gw, auth, cfg, store):
+    token, _ = approved_session(store, cfg, "Alice", "shop")
+    rd, state_hash, state = start(gw)
+    code = code_from(signed_in(auth, token, rd, state_hash).headers["location"])
+    assert verify(gw, SHOP, f"{HANDOFF_PATH}?code={code}").status_code == 403
+    assert verify(gw, SHOP, f"{HANDOFF_PATH}?code={code}", f"{STATE_COOKIE}={state}").status_code == 403
+
+
+def test_no_access_offers_a_different_passkey(gw, auth, cfg, store):
+    store.add_scope_pattern("x", "other.example.com")
+    token, _ = approved_session(store, cfg, "Alice", "grafana")
+    session, _ = full_handoff(gw, auth, token)
+    for host, cookie in (("other.example.com", f"pkg_session={token}"),
+                         (SHOP, f"{HOST_COOKIE}={session}")):
+        r = verify(gw, host, "/", cookie)
+        assert r.status_code == 403 and "No access" in r.text, host
+        link = re.search(r"href='([^']*switch=1[^']*)'", r.text).group(1).replace("&amp;", "&")
+        assert link == f"{AUTH}/?switch=1&rd={quote(f'https://{host}/', safe='')}"
+    # Already signed in: the switch link shows the prompt, not a redirect back.
+    r = auth.get(f"/?switch=1&rd={quote('https://other.example.com/', safe='')}",
+                 headers={"Cookie": f"pkg_session={token}"})
+    assert r.status_code == 200 and "Sign in with passkey" in r.text and "Alice" in r.text
+
+
+def test_switching_passkeys_ends_the_old_session_and_its_hosts(gw, auth, cfg, store):
+    """Bob, signed in and handed off to shop, signs in as Bea: shop starts a fresh handoff."""
+    bob, _ = approved_session(store, cfg, "Bob", "grafana")
+    session, _ = full_handoff(gw, auth, bob)
+    account = store.create_account("Bea", "shop", 2, None)
+    _, invite = store.create_invite(account, 600, "admin")
+    dev = SoftAuthenticator(cfg.rp_id)
+    c = TestClient(auth.app, base_url=AUTH, headers={"Origin": AUTH})
+    opts = c.post("/api/enroll/options", json={"token": invite}).json()
+    assert c.post("/api/enroll/verify", json={"credential": dev.register(opts, AUTH)}).json()["approved"]
+    c.cookies.set("pkg_session", bob)
+    opts = c.post("/api/login/options").json()
+    r = c.post("/api/login/verify", json={"credential": dev.assertion(opts, AUTH),
+                                          "rd": f"https://{SHOP}/"})
+    assert r.json()["redirect"] == f"https://{SHOP}/"
+    assert store.identity(bob, cfg.session_idle) is None
+    r = verify(gw, SHOP, "/", f"{HOST_COOKIE}={session}")
+    assert r.status_code == 302 and r.headers["location"].startswith(f"{AUTH}/?rd=")

@@ -41,7 +41,7 @@ from webauthn.helpers.structs import (AuthenticatorSelectionCriteria, PublicKeyC
 
 from . import pages
 from .checks import PROBE_PREFIX
-from .config import Config
+from .config import HOSTNAME_RE, Config
 from .policy import PolicyCache
 from .store import Store, sha256
 
@@ -165,7 +165,8 @@ def create_app(cfg: Config, store: Store) -> Starlette:
 
     def handoff_host(host: str) -> bool:
         """An outside host may receive a session only if an admin gave it a scope."""
-        return not cfg.in_zone(host) and bool(policies.get().scopes_for(host))
+        p = policies.get()
+        return not cfg.in_zone(host) and not p.is_public(host) and bool(p.scopes_for(host))
 
     def destination(token: str, rd: str, state: str) -> str:
         """Where a signed-in person goes next: `rd` itself inside the zone, a
@@ -173,13 +174,22 @@ def create_app(cfg: Config, store: Store) -> Starlette:
         try:
             u = urlsplit(rd)
             host = u.hostname or ""
+            port = u.port
         except ValueError:
             return "/"
-        if u.scheme != cfg.scheme or not host or "@" in u.netloc:
+        # The netloc must be exactly host[:port]: urlsplit keeps a backslash in the host,
+        # where browsers read it as "/" and go to whatever precedes it.
+        if (u.scheme != cfg.scheme or not HOSTNAME_RE.match(host)
+                or u.netloc.lower() != (f"{host}:{port}" if port is not None else host)):
             return "/"
         if cfg.redirect_allowed(u.netloc):
             return rd
-        if not STATE_RE.match(state) or not handoff_host(host):
+        if not handoff_host(host):
+            return "/"
+        if not state:
+            # No handoff under way (e.g. after switching passkeys): the host starts one.
+            return rd
+        if not STATE_RE.match(state):
             return "/"
         code = store.put_challenge("handoff", json.dumps({"session": sha256(token), "rd": rd}).encode(),
                                    HANDOFF_TTL, binding=f"{host} {state}")
@@ -241,8 +251,7 @@ def create_app(cfg: Config, store: Store) -> Starlette:
             return start_handoff(raw, target)
 
         if not policy.allows(ident.scopes, host):
-            again = (cfg.auth_origin + "/" if outside else
-                     f"{cfg.auth_origin}/?rd={quote(cfg.scheme + '://' + fwd_host + '/', safe='')}")
+            again = f"{cfg.auth_origin}/?switch=1&rd={quote(cfg.scheme + '://' + fwd_host + '/', safe='')}"
             return page(pages.message_page(
                 "No access", f"{ident.name} is not allowed to use {host}.", again,
                 asset_base=cfg.auth_origin), 403)
@@ -267,8 +276,8 @@ def create_app(cfg: Config, store: Store) -> Starlette:
         """Step 3: trade the code for a host session, in this browser only."""
         code = (parse_qs(urlsplit(uri).query).get("code") or [""])[0]
         state = cookie_value(raw, cfg.state_cookie_name)
-        found = (store.pop_challenge(code, "handoff", binding=f"{host} {sha256(state)}")
-                 if code and state else None)
+        # Every attempt consumes the code, even without a state cookie to match.
+        found = store.pop_challenge(code, "handoff", binding=f"{host} {sha256(state)}" if state else "")
         data = json.loads(found[0]) if found else {}
         made = store.create_host_session(data["session"], host) if data else None
         if made is None:
@@ -280,8 +289,8 @@ def create_app(cfg: Config, store: Store) -> Starlette:
         resp = RedirectResponse(data["rd"], 302, headers=headers)
         resp.set_cookie(cfg.host_cookie_name, token, max_age=max_age, path="/",
                         secure=cfg.secure_cookies, httponly=True, samesite="lax")
-        resp.delete_cookie(cfg.state_cookie_name, path="/", secure=cfg.secure_cookies,
-                           httponly=True, samesite="lax")
+        # The state cookie stays until it expires: other tabs may still be redeeming
+        # their own codes against it.
         return resp
 
     # ---- pages ---------------------------------------------------------
@@ -292,6 +301,9 @@ def create_app(cfg: Config, store: Store) -> Starlette:
     async def index(request: Request) -> Response:
         ident = current_identity(request)
         rd = request.query_params.get("rd", "")
+        if request.query_params.get("switch"):
+            # Signed in, but that passkey cannot open rd: offer the prompt again.
+            return page(pages.login_page(site, None, switching_from=ident.name if ident else None))
         if ident and rd:
             return RedirectResponse(destination(session_token(request), rd,
                                                 request.query_params.get("state", "")),
@@ -365,6 +377,12 @@ def create_app(cfg: Config, store: Store) -> Starlette:
             return err("This passkey no longer has access.", 403)
 
         store.record_login(cred["credential_id"], result.new_sign_count)
+        previous = session_token(request)
+        before = store.identity(previous, cfg.session_idle) if previous else None
+        if before and before.credential_id != cred["credential_id"]:
+            # Switched passkeys in this browser: end the old session, and with it the
+            # host sessions handed off from it, so those hosts hand off afresh.
+            store.delete_session(previous)
         token = store.create_session(cred["credential_id"], cfg.session_max)
         resp = JSONResponse({"redirect": destination(token, str(body.get("rd") or ""),
                                                      str(body.get("state") or ""))})
