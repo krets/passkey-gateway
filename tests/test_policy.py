@@ -110,14 +110,15 @@ def test_preview_against_discovered_hosts():
 
 
 def test_store_validation(cfg, store):
-    with pytest.raises(ValueError, match="outside GATEWAY_COOKIE_DOMAIN"):
-        store.add_scope_pattern("x", "app.example.org", cfg)
-    with pytest.raises(ValueError, match="outside GATEWAY_COOKIE_DOMAIN"):
-        store.add_scope_pattern("x", "*.example.org", cfg)
+    # Hosts outside the cookie domain are allowed: they sign in by handoff.
+    assert store.add_scope_pattern("x", "app.example.org") == ("x", "app.example.org")
+    assert store.add_scope_pattern("x", "*.example.org") == ("x", "*.example.org")
+    with pytest.raises(ValueError, match="must look like"):
+        store.add_scope_pattern("x", "*.org")
     with pytest.raises(ValueError, match="built-in"):
-        store.add_scope_pattern("*", "a.example.com", cfg)
+        store.add_scope_pattern("*", "a.example.com")
     with pytest.raises(ValueError, match="already"):
-        store.add_scope_pattern("grafana", "grafana.example.com", cfg)
+        store.add_scope_pattern("grafana", "grafana.example.com")
     with pytest.raises(ValueError, match="anchored"):
         store.add_public("^www")
 
@@ -127,7 +128,7 @@ def test_cache_sees_local_changes(cfg, store):
     first = cache.get()
     assert cache.get() is first                       # no change, no recompile
     assert not first.allows({"n8n"}, "n8n.example.com")
-    store.add_scope_pattern("n8n", "n8n.example.com", cfg)
+    store.add_scope_pattern("n8n", "n8n.example.com")
     assert cache.get().allows({"n8n"}, "n8n.example.com")
     store.remove_scope_pattern("n8n")
     assert not cache.get().allows({"n8n"}, "n8n.example.com")
@@ -148,26 +149,17 @@ def test_seed_applies_once(cfg, tmp_path):
     seed = {"hosts": {"grafana.example.com": "grafana"},
             "scopes": {"media": ["*.media.example.com", r"^tv\.example\.com$"]},
             "public": {"hosts": ["www.example.com"]}}
-    assert s.seed_policy(seed, cfg) is True
+    assert s.seed_policy(seed) is True
     assert {(r["scope"], r["pattern"]) for r in s.scope_patterns()} == {
         ("grafana", "grafana.example.com"), ("media", "*.media.example.com"),
         ("media", r"^tv\.example\.com$")}
     s.remove_scope_pattern("grafana")
-    assert s.seed_policy(seed, cfg) is False          # DB wins after first start
+    assert s.seed_policy(seed) is False          # DB wins after first start
     assert "grafana" not in {r["scope"] for r in s.scope_patterns()}
 
 
 def test_bad_seed_writes_nothing(cfg, tmp_path):
     s = Store(str(tmp_path / "seed.db"))
-    with pytest.raises(ValueError, match="outside GATEWAY_COOKIE_DOMAIN"):
-        s.seed_policy({"hosts": {"ok.example.com": "ok", "grafana.example.org": "g"}}, cfg)
+    with pytest.raises(ValueError, match="anchored"):
+        s.seed_policy({"hosts": {"ok.example.com": "ok", "^grafana": "g"}})
     assert s.scope_patterns() == [] and not s.get_meta("seeded")
-
-
-def test_policy_problems_after_config_change(cfg, store, env):
-    from gateway.config import from_env
-    narrowed = from_env({**env, "GATEWAY_COOKIE_DOMAIN": "media.example.com",
-                         "GATEWAY_AUTH_HOST": "auth.media.example.com",
-                         "GATEWAY_ADMIN_HOST": "admin.media.example.com"})
-    problems = store.policy_problems(narrowed)
-    assert any("grafana.example.com" in p for p in problems)

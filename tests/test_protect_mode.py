@@ -96,6 +96,23 @@ def test_out_of_zone_routers_are_left_alone(zone_cfg, policy):
     assert findings(raw, zone_cfg, policy) == []
 
 
+def test_outside_routers_with_a_scope_need_the_label(zone_cfg):
+    """An outside host signs in by handoff once it has a scope; a scope on a router
+    without the middleware means someone meant to protect it and did not."""
+    policy = Policy({"shop": [compile_pattern("shop.example.net"), compile_pattern("old.example.net")]},
+                    [], ("auth.private.example.com", "admin.private.example.com"))
+    raw = GATEWAY + [
+        router("shop", "Host(`shop.example.net`)", "shop", [MW]),                 # handoff: fine
+        router("old", "Host(`old.example.net`)", "old"),                          # scoped, open
+        router("blog", "Host(`blog.example.net`)", "blog", [MW]),                 # no scope
+    ]
+    found = findings(raw, zone_cfg, policy)
+    assert kinds(found) == {"ungated": {("error", "old@docker")},
+                            "outside-zone": {("error", "blog@docker")}}
+    assert any("old.example.net has a scope but the router lacks passkey-auth" in f.message
+               for f in found)
+
+
 def test_a_second_unprotected_router_on_a_protected_service_is_a_bypass(zone_cfg, policy):
     raw = GATEWAY + [
         router("grafana", "Host(`grafana.private.example.com`)", "grafana", [MW]),

@@ -1,4 +1,5 @@
-const rd = new URLSearchParams(location.search).get('rd') || '';
+const params = new URLSearchParams(location.search);
+const rd = params.get('rd') || '', state = params.get('state') || '';
 async function login() {
   setErr('');
   try {
@@ -6,7 +7,7 @@ async function login() {
     if (opts.error) return setErr(opts.error);
     opts.challenge = b64u.dec(opts.challenge);
     const cred = await navigator.credentials.get({ publicKey: opts });
-    const res = await post('/api/login/verify', { credential: credJSON(cred), rd });
+    const res = await post('/api/login/verify', { credential: credJSON(cred), rd, state });
     if (res.redirect) return location.assign(res.redirect);
     if (res.pairing_code) {
       document.getElementById('pending').hidden = false;

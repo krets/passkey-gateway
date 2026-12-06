@@ -26,8 +26,12 @@ by pairing code is optional. Design and rationale: [spec.md](spec.md).
 - **Default-closed.** The middleware sits on the `websecure` entrypoint, so every router
   is gated. Hosts on the public list pass unchecked; hosts that match no scope pattern
   are unscoped: only accounts with `*` reach them.
+- **Hosts outside the zone work too.** The session cookie only reaches the protected zone,
+  so a host elsewhere (`shop.example.org`) gets its own session by handoff from the sign-in
+  host once you give it a scope. No DNS changes, no moving it under the zone (see
+  *Protecting hosts outside the zone*).
 - **Backends never see gateway cookies.** On every allow, the gateway returns the request's
-  `Cookie` header minus `GATEWAY_COOKIE_NAME`/`GATEWAY_ADMIN_COOKIE_NAME`, and Traefik
+  `Cookie` header minus every gateway cookie, and Traefik
   swaps it in because `Cookie` is listed in `authResponseHeaders` (verified against
   Traefik 3.7). `X-Gateway-User` and `X-Gateway-Scopes` are listed too, so client-supplied
   copies are always replaced or removed.
@@ -47,8 +51,9 @@ That is all the bundled stack needs to start. Without a domain the gateway runs 
 `http://localhost:8081/setup?token=…` (also in `/data/setup-token` in the container; on a
 headless server, `ssh -L 8081:localhost:8081 <server>` first). The wizard asks for the
 **protected zone**, say `h.example.com`: every service under it is protected, sign-in is
-at `auth.h.example.com`, the admin panel at `admin.h.example.com`, and hosts outside the
-zone are left alone. It creates the first admin and shows that person's passkey invite
+at `auth.h.example.com`, the admin panel at `admin.h.example.com`. On this bundled stack
+every HTTPS router goes through the gateway, so a host outside the zone needs a scope (it
+then signs in by handoff) or a place on the public list. It creates the first admin and shows that person's passkey invite
 link, optionally sets a break-glass password for the LAN admin, and restarts the gateway
 with the new settings. The gateway then writes its own routes and certificate request into
 Traefik's file provider directory (the shared `traefik-dynamic` volume), so nothing else
@@ -119,7 +124,9 @@ cookies before the request reaches the service.
 **Lint enforces the private zone.** `GATEWAY_COOKIE_DOMAIN` is the private zone (for
 example `private.example.com`). `gatewayctl lint` (also shown under Traefik in the admin panel)
 requires the label on every router whose `Host` is that domain or a name under it, and
-reports one that lacks it as an error (exit 1). Routers outside the zone are not checked.
+reports one that lacks it as an error (exit 1). Routers outside the zone are checked only
+when their host has a scope (then they need the label too), or when they carry the label
+but their host has no scope, which leaves nobody able to sign in.
 Rules whose hosts cannot be read (`HostRegexp`, no `Host`, `Host(...) || PathPrefix(...)`)
 are warnings: check them yourself. Lint also requires the gateway's own routers
 (`passkey-gateway-auth`, `passkey-gateway-admin`) to exist and be enabled, and warns
@@ -133,7 +140,8 @@ second router's host is; remove that router or label it too.
 
 **Existing services keep their own logins.** The gateway's cookies are scoped to the
 private zone, so browsers never send them to hosts outside it, and the gateway never sees
-those requests. Services elsewhere on the same Traefik, and their user management, are
+those requests unless you label the router (see *Protecting hosts outside the zone*).
+Services elsewhere on the same Traefik, and their user management, are
 left exactly as they were. Inside the zone, an unlabelled router would receive the
 gateway's session cookie, which is one more reason lint treats it as an error.
 
@@ -191,6 +199,28 @@ http:
 
 Every router on `websecure` already passes the gateway. Give the host a scope in the admin
 panel, as for any other service.
+
+### Protecting hosts outside the zone
+
+A service whose host is not under the protected zone, say `shop.example.org` next to the
+zone `h.example.com`, can sit behind the passkey without moving it or changing its DNS:
+
+1. Give the host a scope: admin panel → Scopes, or `gatewayctl scopes add shop
+   shop.example.org`. A wildcard such as `*.example.org` works too.
+2. On an existing Traefik, add the middleware label to its router, as for any protected
+   service. On the bundled stack every router already has it.
+3. Grant the scope to the people who should get in.
+
+The host's certificate and DNS stay as they are. The first visit goes to
+`auth.h.example.com` to sign in (or straight through, if this browser is already signed
+in there) and comes back with a session cookie for that host only. It ends with the
+sign-in on the auth host: signing out there, or revoking the session, a passkey or a
+person, signs the host out too. Details and the security reasoning: *Hosts outside the
+zone* in [spec.md](spec.md).
+
+A gated host outside the zone that has no scope shows a "not set up" page instead, and
+lint reports it as **outside-zone**: only hosts an admin has given a scope can receive a
+session, because the host name comes from the request.
 
 ### Certificates
 
@@ -329,8 +359,8 @@ hold each one as pending until an admin compares its pairing code and approves i
 | `^(tv\|radio)\.example\.com$` | anchored regex on the whole host, case-insensitive |
 
 A host may match several scopes; access is granted if the person holds any of them.
-`*` is all-access and needs no patterns. Scope patterns must lie inside
-`GATEWAY_COOKIE_DOMAIN`. The admin UI previews which discovered hosts a pattern matches
+`*` is all-access and needs no patterns. A pattern may lie outside
+`GATEWAY_COOKIE_DOMAIN`: matching hosts then sign in by handoff. The admin UI previews which discovered hosts a pattern matches
 before you save it.
 
 **Precedence:** the database is authoritative. `config.toml` (mounted at
@@ -383,7 +413,7 @@ in the admin UI or with `gatewayctl`.
 The identity settings (`GATEWAY_RP_ID`, `GATEWAY_RP_NAME`, `GATEWAY_AUTH_HOST`,
 `GATEWAY_ADMIN_HOST`, `GATEWAY_COOKIE_DOMAIN`) come from `.env` if set there, otherwise from
 the setup wizard. The gateway validates them at startup (RP ID vs hosts, cookie domain
-coverage, stored scope patterns outside the cookie domain, wildcard coverage). On a
+coverage, wildcard coverage). On a
 mismatch it starts in setup mode, or refuses to start if `.env` alone sets them; other
 invalid settings, such as equal cookie names, always refuse to start.
 

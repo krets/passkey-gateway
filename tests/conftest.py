@@ -32,8 +32,8 @@ def cfg(env):
 @pytest.fixture
 def store(cfg):
     s = Store(cfg.db_path)
-    s.add_scope_pattern("grafana", "grafana.example.com", cfg)
-    s.add_scope_pattern("media", "*.media.example.com", cfg)
+    s.add_scope_pattern("grafana", "grafana.example.com")
+    s.add_scope_pattern("media", "*.media.example.com")
     s.add_public("www.example.com")
     yield s
     s.db.close()

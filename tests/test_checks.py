@@ -141,11 +141,12 @@ def test_top_level_domain_is_refused():
 
 
 def test_outside_zone_lint(cfg, store):
+    """Outside the zone, a gated host needs a scope (it signs in by handoff) or the
+    public list; without either, nobody can sign in to it."""
     store.add_public("www.example.org")
-    raw = [{"name": "blog@docker", "rule": "Host(`blog.example.org`)", "entryPoints": ["websecure"],
-            "middlewares": ["passkey-auth@docker"], "status": "enabled"},
-           {"name": "www@docker", "rule": "Host(`www.example.org`)", "entryPoints": ["websecure"],
-            "middlewares": ["passkey-auth@docker"], "status": "enabled"}]
+    store.add_scope_pattern("shop", "shop.example.org")
+    raw = [{"name": f"{n}@docker", "rule": f"Host(`{n}.example.org`)", "entryPoints": ["websecure"],
+            "middlewares": ["passkey-auth@docker"], "status": "enabled"} for n in ("blog", "www", "shop")]
     routers = [parse_router(r, cfg.forwardauth_middleware) for r in raw]
     found = {(f.kind, f.router) for f in lint(routers, store.load_policy(), cfg)}
     assert found == {("outside-zone", "blog@docker")}

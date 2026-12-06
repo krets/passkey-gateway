@@ -77,13 +77,6 @@ def validate_scope_name(name: str) -> str:
     return name
 
 
-def protected_pattern_problem(p: Pattern, cfg: Config) -> str | None:
-    """A scope pattern that the session cookie could never reach is a misconfiguration."""
-    if p.kind == "regex":
-        return None
-    return cfg.host_problem(p.suffix if p.kind == "wildcard" else p.text)
-
-
 class Policy:
     """Compiled, immutable snapshot of scope patterns and the public list."""
 

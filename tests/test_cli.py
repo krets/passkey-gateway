@@ -138,8 +138,7 @@ def test_scopes_and_public(ctl, store):
     assert "n8n.example.com" in out and "grafana.example.com" in out
     code, _, err = ctl("scopes", "add", "bad", "^unanchored")
     assert code == 2 and "anchored" in err
-    code, _, err = ctl("scopes", "add", "x", "app.example.org")
-    assert code == 2 and "outside GATEWAY_COOKIE_DOMAIN" in err
+    assert ctl("scopes", "add", "x", "app.example.org")[0] == 0   # outside the zone: handoff
     assert ctl("scopes", "remove", "n8n")[0] == 0
     assert "n8n" not in ctl("scopes", "list")[1]
     assert ctl("scopes", "remove", "n8n")[0] == 2

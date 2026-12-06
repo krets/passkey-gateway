@@ -1,4 +1,5 @@
-# Dev stack on *.pk.test with a local CA. Browser maps *.pk.test -> 127.0.0.1:8443.
+# Dev stack on *.pk.test with a local CA. Browser maps *.pk.test and *.other.test
+# (outside the zone: signs in by handoff) -> 127.0.0.1:8443.
 name: pkdev
 
 services:
@@ -70,6 +71,12 @@ services:
   www:
     image: traefik/whoami
     labels: [traefik.enable=true, "traefik.http.routers.www.rule=Host(`www.pk.test`)"]
+    networks: [pkdev]
+  # Outside the zone (pk.test): the session cookie never reaches it, so it gets
+  # its own session by handoff from the auth host once it has a scope.
+  shop:
+    image: traefik/whoami
+    labels: [traefik.enable=true, "traefik.http.routers.shop.rule=Host(`shop.other.test`)"]
     networks: [pkdev]
   secret:
     image: traefik/whoami

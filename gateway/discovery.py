@@ -275,19 +275,20 @@ def lint_entrypoint_mode(routers: list[Router], policy, cfg: Config) -> list[Fin
             findings.append(Finding("warning", "unparsed", r.name,
                                     f"rule {r.rule!r} has no resolvable host; treated as unscoped"))
             continue
-        findings += outside_zone(r, policy, cfg, "put it on the public list, or serve it under "
-                                 f"{cfg.cookie_domain}")
+        findings += outside_zone(r, policy, cfg, "give it a scope, or put it on the public list")
         findings += unscoped_findings(r, r.hosts, policy, cfg)
     return findings
 
 
 def outside_zone(r: Router, policy, cfg: Config, fix: str) -> list[Finding]:
-    """Gated exact hosts outside the cookie domain: no session ever reaches them."""
+    """Gated exact hosts outside the cookie domain without a scope. A scoped one gets
+    its session by handoff from the auth host; an unscoped one cannot, so nobody,
+    not even '*', can sign in to it."""
     return [Finding("error", "outside-zone", r.name,
-                    f"{h['value']} is outside {cfg.cookie_domain}, so the session cookie never "
-                    f"reaches it and nobody can sign in to it; {fix}")
+                    f"{h['value']} is outside {cfg.cookie_domain} and matches no scope pattern, "
+                    f"so nobody can sign in to it; {fix}")
             for h in r.hosts or [] if h["kind"] == "exact" and not within(h["value"], cfg.cookie_domain)
-            and not policy.is_public(h["value"])]
+            and not policy.is_public(h["value"]) and not policy.scopes_for(h["value"])]
 
 
 def unscoped_findings(r: Router, hosts: list[dict], policy, cfg: Config) -> list[Finding]:
@@ -340,18 +341,23 @@ def lint_router_mode(routers: list[Router], policy, cfg: Config) -> list[Finding
                 f"cannot tell from rule {r.rule!r} whether it serves hosts in {zone}; "
                 f"if it does, give it {label}"))
         in_zone = [h for h in r.hosts or [] if h["kind"] == "exact" and within(h["value"], zone)]
+        # An outside host with a scope is meant to be protected (by handoff) too.
+        scoped_outside = [h for h in r.hosts or [] if h["kind"] == "exact"
+                          and not within(h["value"], zone) and not policy.is_public(h["value"])
+                          and policy.scopes_for(h["value"])]
         if r.gated:
-            findings += outside_zone(r, policy, cfg, f"remove {mw} from this router, or serve it "
-                                     f"under {zone}")
-        if not in_zone:
+            findings += outside_zone(r, policy, cfg, f"give it a scope, or remove {mw} from "
+                                     "this router")
+        if not in_zone and not scoped_outside:
             continue
         if not r.gated:
             fix = (f"add the label {label.replace('<name>', r.base_name)}" if r.provider == "docker"
                    else f"add {cfg.forwardauth_middleware} to its middlewares")
+            why = (f"{', '.join(h['value'] for h in in_zone)} is in {zone}" if in_zone else
+                   f"{', '.join(h['value'] for h in scoped_outside)} has a scope")
             findings.append(Finding(
                 "error", "ungated", r.name,
-                f"{', '.join(h['value'] for h in in_zone)} is in {zone} but the router lacks "
-                f"{mw}; {fix} (append it if the router has middlewares)"))
+                f"{why} but the router lacks {mw}; {fix} (append it if the router has middlewares)"))
             continue
         protected_in_zone += 1
         findings += unscoped_findings(r, in_zone, policy, cfg)

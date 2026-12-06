@@ -1,12 +1,33 @@
-"""Public app: the forwardAuth endpoint plus the passkey pages on the auth host."""
+"""Public app: the forwardAuth endpoint plus the passkey pages on the auth host.
+
+Hosts outside the cookie domain never receive the session cookie, so they get a
+session of their own by handoff:
+
+  1. /verify, seeing no host session, sets a state cookie on that host and sends
+     the browser to the auth host with ?rd=<url>&state=<sha256 of the cookie>.
+  2. Once the person is signed in there, the auth host stores a single-use code
+     bound to their session, the host and the state, and sends the browser to
+     https://<host>/.well-known/passkey-gateway/session?code=<code>.
+  3. forwardAuth passes that request to /verify like any other. /verify redeems
+     the code against the state cookie and answers 302 to <url>, setting a host
+     session cookie. Traefik returns a non-2xx auth answer to the browser as-is,
+     so the backend never sees the request.
+
+Only hosts that match a scope pattern take part: the host comes from the request,
+and a router that matches any Host header (PathPrefix alone) must not be able to
+send a code to a site of an attacker's choosing.
+"""
 
 from __future__ import annotations
 
 import hmac
 import ipaddress
+import json
+import re
+import secrets
 import time
 from collections import defaultdict, deque
-from urllib.parse import quote, urlsplit
+from urllib.parse import parse_qs, quote, urlsplit
 
 from starlette.applications import Starlette
 from starlette.requests import Request
@@ -27,6 +48,10 @@ from .store import Store, sha256
 CHALLENGE_COOKIE = "pkg_chal"
 SELF_COOKIE = "pkg_self"
 CHALLENGE_TTL = 300
+HANDOFF_PATH = "/.well-known/passkey-gateway/session"
+HANDOFF_TTL = 120       # the code, from the auth host to the outside host
+STATE_TTL = 600         # the state cookie on the outside host
+STATE_RE = re.compile(r"^[0-9a-f]{64}$")
 
 
 class RateLimit:
@@ -138,14 +163,27 @@ def create_app(cfg: Config, store: Store) -> Starlette:
     def page(body: str, status: int = 200) -> HTMLResponse:
         return HTMLResponse(body, status, headers=headers)
 
-    def safe_redirect(rd: str) -> str:
+    def handoff_host(host: str) -> bool:
+        """An outside host may receive a session only if an admin gave it a scope."""
+        return not cfg.in_zone(host) and bool(policies.get().scopes_for(host))
+
+    def destination(token: str, rd: str, state: str) -> str:
+        """Where a signed-in person goes next: `rd` itself inside the zone, a
+        handoff to rd's host outside it (see the module docstring), else home."""
         try:
             u = urlsplit(rd)
+            host = u.hostname or ""
         except ValueError:
             return "/"
-        if u.scheme == cfg.scheme and u.netloc and cfg.redirect_allowed(u.netloc):
+        if u.scheme != cfg.scheme or not host or "@" in u.netloc:
+            return "/"
+        if cfg.redirect_allowed(u.netloc):
             return rd
-        return "/"
+        if not STATE_RE.match(state) or not handoff_host(host):
+            return "/"
+        code = store.put_challenge("handoff", json.dumps({"session": sha256(token), "rd": rd}).encode(),
+                                   HANDOFF_TTL, binding=f"{host} {state}")
+        return f"{cfg.scheme}://{u.netloc}{HANDOFF_PATH}?code={code}"
 
     def err(msg: str, status: int = 400, **extra) -> JSONResponse:
         return JSONResponse({"error": msg, **extra}, status_code=status)
@@ -176,26 +214,75 @@ def create_app(cfg: Config, store: Store) -> Starlette:
         if policy.is_public(host):
             return Response(status_code=200, headers=upstream_headers(stripped))
 
-        ident = current_identity(request)
+        outside = not cfg.in_zone(host)
+        uri = h.get("x-forwarded-uri", "/")
+        method = h.get("x-forwarded-method", "GET")
+        if outside:
+            if method == "GET" and urlsplit(uri).path == HANDOFF_PATH:
+                return redeem(raw, host, fwd_host, uri)
+            token = cookie_value(raw, cfg.host_cookie_name)
+            ident = store.host_identity(token, host, cfg.session_idle) if token else None
+        else:
+            ident = current_identity(request)
         if ident is None:
-            target = f"{h.get('x-forwarded-proto', 'https')}://{fwd_host}{h.get('x-forwarded-uri', '/')}"
-            wants_page = (h.get("x-forwarded-method", "GET") == "GET"
+            target = f"{h.get('x-forwarded-proto', 'https')}://{fwd_host}{uri}"
+            wants_page = (method == "GET"
                           and (h.get("sec-fetch-mode") == "navigate" or "text/html" in h.get("accept", "")))
-            if wants_page:
+            if not wants_page:
+                return PlainTextResponse("Authentication required", 401, headers=headers)
+            if not outside:
                 return RedirectResponse(f"{cfg.auth_origin}/?rd={quote(target, safe='')}", 302,
                                         headers=headers)
-            return PlainTextResponse("Authentication required", 401, headers=headers)
+            if not handoff_host(host):
+                return page(pages.message_page(
+                    "Not set up", f"{host} is not inside {cfg.cookie_domain} and has no scope "
+                    "yet, so nobody can sign in to it. The administrator can give it one.",
+                    asset_base=cfg.auth_origin), 403)
+            return start_handoff(raw, target)
 
         if not policy.allows(ident.scopes, host):
+            again = (cfg.auth_origin + "/" if outside else
+                     f"{cfg.auth_origin}/?rd={quote(cfg.scheme + '://' + fwd_host + '/', safe='')}")
             return page(pages.message_page(
-                "No access", f"{ident.name} is not allowed to use {host}.",
-                f"{cfg.auth_origin}/?rd={quote(cfg.scheme + '://' + fwd_host + '/', safe='')}",
+                "No access", f"{ident.name} is not allowed to use {host}.", again,
                 asset_base=cfg.auth_origin), 403)
 
         return Response(status_code=200, headers=upstream_headers(stripped, {
             "X-Gateway-User": header_safe(ident.name),
             "X-Gateway-Scopes": " ".join(sorted(ident.scopes)),
         }))
+
+    def start_handoff(raw: str, target: str) -> Response:
+        """Step 1: off to the auth host, with a state cookie on this host. An existing
+        state is reused, so sign-ins started in several tabs all complete."""
+        state = cookie_value(raw, cfg.state_cookie_name) or secrets.token_urlsafe(32)
+        resp = RedirectResponse(
+            f"{cfg.auth_origin}/?rd={quote(target, safe='')}&state={sha256(state)}", 302,
+            headers=headers)
+        resp.set_cookie(cfg.state_cookie_name, state, max_age=STATE_TTL, path="/",
+                        secure=cfg.secure_cookies, httponly=True, samesite="lax")
+        return resp
+
+    def redeem(raw: str, host: str, fwd_host: str, uri: str) -> Response:
+        """Step 3: trade the code for a host session, in this browser only."""
+        code = (parse_qs(urlsplit(uri).query).get("code") or [""])[0]
+        state = cookie_value(raw, cfg.state_cookie_name)
+        found = (store.pop_challenge(code, "handoff", binding=f"{host} {sha256(state)}")
+                 if code and state else None)
+        data = json.loads(found[0]) if found else {}
+        made = store.create_host_session(data["session"], host) if data else None
+        if made is None:
+            return page(pages.message_page(
+                "Sign-in expired", f"This sign-in link for {host} has expired, was already used, "
+                "or was opened in a different browser.", f"{cfg.scheme}://{fwd_host}/",
+                link_text="Try again", asset_base=cfg.auth_origin), 403)
+        token, max_age = made
+        resp = RedirectResponse(data["rd"], 302, headers=headers)
+        resp.set_cookie(cfg.host_cookie_name, token, max_age=max_age, path="/",
+                        secure=cfg.secure_cookies, httponly=True, samesite="lax")
+        resp.delete_cookie(cfg.state_cookie_name, path="/", secure=cfg.secure_cookies,
+                           httponly=True, samesite="lax")
+        return resp
 
     # ---- pages ---------------------------------------------------------
 
@@ -206,7 +293,9 @@ def create_app(cfg: Config, store: Store) -> Starlette:
         ident = current_identity(request)
         rd = request.query_params.get("rd", "")
         if ident and rd:
-            return RedirectResponse(safe_redirect(rd), 302, headers=headers)
+            return RedirectResponse(destination(session_token(request), rd,
+                                                request.query_params.get("state", "")),
+                                    302, headers=headers)
         return page(pages.login_page(site, ident.name if ident else None, admin_link(ident)))
 
     async def enroll(request: Request) -> Response:
@@ -277,7 +366,8 @@ def create_app(cfg: Config, store: Store) -> Starlette:
 
         store.record_login(cred["credential_id"], result.new_sign_count)
         token = store.create_session(cred["credential_id"], cfg.session_max)
-        resp = JSONResponse({"redirect": safe_redirect(body.get("rd") or "")})
+        resp = JSONResponse({"redirect": destination(token, str(body.get("rd") or ""),
+                                                     str(body.get("state") or ""))})
         resp.set_cookie(cfg.cookie_name, token, max_age=cfg.session_max, domain=cfg.cookie_domain,
                         path="/", secure=cfg.secure_cookies, httponly=True, samesite="lax")
         return resp

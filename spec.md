@@ -37,7 +37,6 @@ The **identity settings** are `GATEWAY_RP_ID`, `GATEWAY_RP_NAME`, `GATEWAY_AUTH_
 
 - the RP ID equals, or is a parent of, the auth and admin hosts;
 - the cookie domain covers the auth host and the admin host (admin entry needs the normal session);
-- every stored scope pattern (exact host or wildcard suffix) lies inside the cookie domain, since the session could never reach it otherwise;
 - redirect domains lie inside the cookie domain, and the two cookie names are valid and different.
 
 When the identity is incomplete or inconsistent, the gateway starts in **setup mode** (below), unless the environment alone sets the RP ID, auth host and cookie domain. That is a deployment configured by hand, and it refuses to start, listing the problems, as before. Settings that are not identity settings (cookie names, rate limits, …) always refuse to start when they are invalid.
@@ -50,7 +49,7 @@ The goal is that `docker compose up -d` with no `.env` is enough to start, and e
 
 **Setup token.** Each start in setup mode generates a random token, logs a URL `http://localhost:8081/setup?token=…` (`docker compose logs gateway`) and writes it to `setup-token` next to the database (mode 600). The token is kept in memory only, so a restart replaces it. Opening the URL exchanges the token for a setup cookie (host-only, `HttpOnly`, `SameSite=Strict`) and redirects to a URL without the token. The token is not a password: once setup finishes it is useless and the file is deleted. On a headless server, `ssh -L 8081:localhost:8081 server` reaches the wizard; the listener is deliberately not bound to every interface by default, because Docker-published ports bypass host firewalls.
 
-**The wizard** asks for one thing, the **protected zone**: the domain whose subdomains the gateway protects, e.g. `h.example.com`. From it, it derives RP ID and cookie domain (the zone), the auth host (`auth.<zone>`), the admin host (`admin.<zone>`) and the site name. Each can be overridden under *Advanced*. Hosts outside the zone (`www.example.com`, other services on the same Traefik) are not the gateway's business: the session cookie never reaches them. The wizard also asks for:
+**The wizard** asks for one thing, the **protected zone**: the domain whose subdomains the gateway protects, e.g. `h.example.com`. From it, it derives RP ID and cookie domain (the zone), the auth host (`auth.<zone>`), the admin host (`admin.<zone>`) and the site name. Each can be overridden under *Advanced*. The session cookie never reaches hosts outside the zone (`www.example.com`, other services on the same Traefik). With an existing Traefik they are left alone unless their router carries the middleware; on the bundled stack every router does, so each needs a scope (it then signs in by handoff, see *Hosts outside the zone*) or a place on the public list. The wizard also asks for:
 
 - the first admin's name; the wizard creates an admin account with `*` and shows its invite link once, unless an admin account already exists;
 - an optional break-glass password for the LAN admin. It is stored as an scrypt hash. `ADMIN_PASSWORD` in the environment still takes precedence. With neither, the LAN admin does not start after setup.
@@ -67,7 +66,7 @@ Certificates come from two resolvers that Traefik always defines. `le` uses the 
 
 - *Reachability* (error). For the auth and admin hosts, the gateway stores a random secret as a single-use `probe` challenge (2 minutes) and requests `https://<host>/.well-known/passkey-gateway/probe/<key>`. Both listeners answer that path with the secret, without authentication; forwardAuth passes it because the gateway's own hosts always pass. A matching answer proves DNS, the certificate and Traefik's routing from this server at once, behind NAT, CDN proxies and tunnels, where comparing IP addresses would not. Failures are told apart: no DNS record; no answer on 443 (with a hint that networks without hairpin NAT cannot reach their own public address, so the check cannot confirm what works from outside); an untrusted certificate (Traefik still getting it, or the staging CA); an answer from something other than this gateway. `GATEWAY_CHECK_CA_FILE` adds a CA bundle, as the dev stack does.
 - *DNS*, by plain lookups through the system resolver, no provider API: the auth and admin hosts resolve (error); a random name under the zone resolves, i.e. a wildcard record exists (info otherwise: every service then needs its own record); discovered gated routers inside the zone resolve (warning; at most 50 hosts); hosts resolving into Cloudflare's published ranges while `TRUSTED_PROXIES` does not cover them (warning: rate limits would see Cloudflare instead of visitors); with a certificate resolver, the nearest CAA record set allows `letsencrypt.org` (`issuewild` for the wildcard when present) (error). DNS as this server sees it can differ from what visitors see (split horizon), so missing names are warnings, not errors.
-- *Zone.* The RP ID and cookie domain need at least two labels; browsers refuse passkeys and cookies for a public suffix, and multi-label suffixes (the two-label country registries) are left to the browser, which refuses them at enrollment. The lint finding **outside-zone** (error) flags a gated router whose exact host lies outside the cookie domain and is not public: the cookie never reaches it, so nobody can sign in.
+- *Zone.* The RP ID and cookie domain need at least two labels; browsers refuse passkeys and cookies for a public suffix, and multi-label suffixes (the two-label country registries) are left to the browser, which refuses them at enrollment. The lint finding **outside-zone** (error) flags a gated router whose exact host lies outside the cookie domain, matches no scope pattern and is not public: no handoff can reach it, so nobody can sign in.
 
 The gateway does not create or change DNS records. A token that can edit records cannot be limited to a subdomain at the common providers, so storing one would let a compromise of the gateway rewrite the whole domain. The wizard shows the records to create instead.
 
@@ -100,15 +99,33 @@ Traefik answers unknown hosts itself (404; with a wildcard certificate, that is 
 
 1. The gateway's own hosts (auth, admin) pass with their cookies intact; they authorize in-app.
 2. Public hosts pass without a session check.
-3. Otherwise the session cookie is validated (re-checking credential and account status every time). With no valid session, a top-level page load (`GET` with `Sec-Fetch-Mode: navigate` or `Accept: text/html`) gets a 302 to `<auth host>/?rd=<url>`; any other request gets a plain 401.
+3. Otherwise the session cookie is validated (re-checking credential and account status every time); on a host outside the cookie domain, the host session cookie instead (see *Hosts outside the zone*). With no valid session, a top-level page load (`GET` with `Sec-Fetch-Mode: navigate` or `Accept: text/html`) gets a 302 to `<auth host>/?rd=<url>` (outside the zone: plus a state, or a 403 page if the host matches no scope pattern); any other request gets a plain 401.
 4. The scope check against the forwarded host. A wrong scope returns a 403 page.
 
 Every allow response (public or gated) carries:
 
-- `Cookie`: the original request's cookies minus `GATEWAY_COOKIE_NAME` and `GATEWAY_ADMIN_COOKIE_NAME`, other pairs byte-for-byte. Omitted entirely when nothing is left.
+- `Cookie`: the original request's cookies minus every gateway cookie (`GATEWAY_COOKIE_NAME`, `GATEWAY_ADMIN_COOKIE_NAME` and the host session and state cookies below), other pairs byte-for-byte. Omitted entirely when nothing is left.
 - `X-Gateway-User` (account name) and `X-Gateway-Scopes` on gated allows; never on public ones.
 
 The middleware lists `Cookie,X-Gateway-User,X-Gateway-Scopes` in `authResponseHeaders`. Traefik deletes every listed header from the upstream request and copies in the auth response's values, so the backend gets the filtered cookies and client-supplied identity headers are always replaced or removed. Behaviour verified against Traefik 3.7.19: an absent header is removed; an empty `Cookie:` value would be forwarded as an empty header, which is why the gateway omits it instead. A headers middleware cannot do this; it can only remove the whole `Cookie` header. The gateway reads all `Cookie` headers on a request, not only the first.
+
+
+## Hosts outside the zone
+
+The session cookie is scoped to the cookie domain, so a host outside it (`shop.example.org` for a zone `h.example.com`) never receives it, and passkeys only work on the auth host (the RP ID is the zone). Such a host gets a session of its own by **handoff**, the way multi-domain forward-auth proxies do it, without moving the host into the zone or touching its DNS:
+
+1. `/verify` sees no host session on a top-level page load. It sets a state cookie on that host (random, `HttpOnly`, `Secure`, `SameSite=Lax`, 10 minutes, reused while it exists so several tabs can sign in at once) and answers 302 to `<auth host>/?rd=<url>&state=<SHA-256 of the state>`.
+2. The person signs in on the auth host as usual (or already is). Instead of redirecting to `rd`, the auth host stores a single-use code (2 minutes) bound to their session, the host and the state hash, and redirects to `https://<host>/.well-known/passkey-gateway/session?code=<code>`.
+3. That request reaches `/verify` through forwardAuth like any other; the backend never sees it. `/verify` consumes the code (any attempt does, right or wrong), checks host and state cookie, creates a host session bound to the parent session, and answers 302 to `rd` with the host session cookie (`HttpOnly`, `Secure`, `SameSite=Lax`, until the parent session's absolute expiry) and the state cookie cleared. Traefik returns a non-2xx auth answer to the browser as it is, `Set-Cookie` included (verified against Traefik 3.7).
+
+From then on `/verify` validates the host cookie: valid only on its own host, and only while the parent session is (the check slides the parent's idle timer and re-checks credential and account like any session). Signing out on the auth host, revoking sessions, a passkey or an account ends every host session with its parent. The scope check is unchanged; a person without the host's scope gets the usual 403 page on the host.
+
+Security:
+
+- **Only hosts with a scope.** The auth host issues a code only for a host that matches a scope pattern, and `/verify` starts a handoff only for one. The host comes from the request, and on a router that matches any `Host` (a `PathPrefix` alone) an attacker chooses it; without this rule a signed-in visitor could be sent through sign-in to an attacker's site with a code. A gated outside host without a scope shows a "not set up" page (lint: **outside-zone**). Scope patterns may therefore lie outside the cookie domain; `*` does not make a host eligible.
+- **Login CSRF.** The code works only with the state cookie of the browser that started the handoff, so a code minted for the attacker's own session cannot sign a victim's browser in. Both cookies use the `__Host-` prefix (`__Host-<GATEWAY_COOKIE_NAME>`, `__Host-<GATEWAY_COOKIE_NAME>_state`), so a sibling subdomain cannot plant one. Only the state's hash travels in URLs.
+- **The code** is single-use, short-lived, bound to one host, useless without the state cookie, and travels only in the step 2 redirect (`Referrer-Policy: no-referrer` on both sides).
+- A host session is valid for one host. Gateway cookies, including these two, are stripped before every backend.
 
 ## Accounts and enrollment
 
@@ -177,18 +194,18 @@ Lint findings with `PROTECT_MODE=entrypoint` (the bundled stack, the middleware 
 - **ungated** (error): a router on a public entrypoint (`TRAEFIK_PUBLIC_ENTRYPOINTS`) without the gateway middleware whose hosts are not all public.
 - **unscoped** (warning): a gated router host that matches no scope pattern; a `HostRegexp` counts as covered only by an identical regex pattern.
 - **unparsed** (warning): a gated router whose hosts cannot be determined.
-- **outside-zone** (error): a gated router host outside the cookie domain that is not on the public list; it belongs on the public list. Such hosts are not also reported as unscoped.
+- **outside-zone** (error): a gated router host outside the cookie domain that matches no scope pattern and is not on the public list; nobody can sign in to it until it has a scope (handoff) or is public. Such hosts are not also reported as unscoped.
 - **middleware-missing / middleware-headers** (error): the forwardAuth middleware does not exist, or its `authResponseHeaders` lack `Cookie`, `X-Gateway-User` or `X-Gateway-Scopes`.
 
 With `PROTECT_MODE=router` (an existing Traefik; routers opt in with the middleware label), the middleware checks stay and the router checks are scoped to the private zone, `GATEWAY_COOKIE_DOMAIN`:
 
-- **ungated** (error): a router serving an exact host equal to or under the cookie domain without the gateway middleware. Routers outside the zone are never checked.
+- **ungated** (error): a router without the gateway middleware serving an exact host equal to or under the cookie domain, or an outside host that matches a scope pattern (someone meant to protect it). Other routers outside the zone are not checked.
 - **bypass** (error): a Traefik service reached by at least one router with the middleware and at least one without it, wherever the second router's host is.
 - **gateway-router-missing / gateway-router-broken** (error): `passkey-gateway-auth` or `passkey-gateway-admin` is not in Traefik, or is disabled.
 - **unparsed** (warning): a router whose hosts cannot be determined or include a `HostRegexp`, so zone membership is unknown.
 - **unscoped** (warning): as above, for protected routers in the zone.
 - **nothing-protected** (warning): no router in the zone carries the middleware yet.
-- **outside-zone** (error): a router with the middleware whose host lies outside the zone and is not public; the middleware should come off it.
+- **outside-zone** (error): a router with the middleware whose host lies outside the zone, matches no scope pattern and is not public; give it a scope or take the middleware off.
 
 `gatewayctl lint` exits 1 on any finding in entrypoint mode, and only on errors in router mode.
 
@@ -196,7 +213,7 @@ Discovery failures are logged and shown in the admin UI. They never affect autho
 
 ## Data model
 
-SQLite. Secrets (invite tokens, session and admin session IDs, challenge keys) are stored as SHA-256 hashes. A database from before accounts existed (one multi-use invite per person) is migrated in place on start: each invite becomes an account, and a link that still had time and slots left becomes one open invite.
+SQLite. Secrets (invite tokens, session, admin session and host session IDs, challenge and handoff keys) are stored as SHA-256 hashes. A database from before accounts existed (one multi-use invite per person) is migrated in place on start: each invite becomes an account, and a link that still had time and slots left becomes one open invite.
 
 | Table | Key fields | Notes |
 | --- | --- | --- |
@@ -205,6 +222,7 @@ SQLite. Secrets (invite tokens, session and admin session IDs, challenge keys) a
 | credentials | credential\_id, public\_key, sign\_count, account\_id, invite\_id, label, pairing\_code, status (pending / approved / revoked), aaguid, backed\_up, created\_at, approved\_at, last\_used\_at | One per device or passkey provider. |
 | sessions | id\_hash, credential\_id, created\_at, last\_seen\_at, expires\_at | Deleted on logout, expiry or revocation. |
 | admin\_sessions | id\_hash, kind (web / lan), parent\_hash → sessions, credential\_id → credentials, csrf, created\_at, last\_seen\_at, expires\_at, stepup\_at | Cascade-deleted with the parent session or credential. |
+| host\_sessions | id\_hash, parent\_hash → sessions, host, created\_at, expires\_at | Sessions on hosts outside the zone (handoff). Cascade-deleted with the parent session. |
 | challenges | id\_hash, purpose, challenge, invite\_id, binding, expires\_at | Single-use WebAuthn challenges, and the reachability probe's secret. |
 | scope\_patterns | scope, pattern, kind | Unique per (scope, pattern). |
 | public\_patterns | pattern, kind | |

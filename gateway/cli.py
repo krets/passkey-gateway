@@ -260,7 +260,7 @@ def main(argv: list[str] | None = None, env: dict[str, str] | None = None) -> in
                 rows = [[r["scope"], r["pattern"], r["kind"]] for r in store.scope_patterns()]
                 print(table(rows, ["SCOPE", "PATTERN", "KIND"]), file=out)
             elif args.op == "add":
-                scope, text = store.add_scope_pattern(args.scope, args.pattern, cfg)
+                scope, text = store.add_scope_pattern(args.scope, args.pattern)
                 audit("scope.add", scope, after={"scope": scope, "pattern": text})
                 print(f"{scope}: added {text}", file=out)
             else:

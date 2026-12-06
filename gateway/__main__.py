@@ -57,11 +57,10 @@ async def run() -> bool:
         else:
             setup.remove_token(cfg)
             try:
-                if store.seed_policy(read_seed(cfg.seed_path), cfg):
+                if store.seed_policy(read_seed(cfg.seed_path)):
                     logging.info("Applied bootstrap seed from %s", cfg.seed_path)
             except ValueError as e:
                 refuse([str(e)])
-            refuse(store.policy_problems(cfg))
             servers = [serve(public.create_app(cfg, store), cfg.listen, access_log=False)]
             if cfg.admin_host:
                 servers.append(serve(admin.create_app(cfg, store, "web"), cfg.admin_listen))

@@ -860,7 +860,9 @@ more labels · <code>^regex$</code> anchored regex (whole host, case-insensitive
                        for r in store.scope_patterns())
         return f"""<h1>Scopes</h1>{PATTERN_HELP}
 <p class=muted>A gated host that matches no pattern is unscoped: only <code>*</code> reaches it.
-<code>*</code> itself is built in and needs no patterns.</p>
+<code>*</code> itself is built in and needs no patterns. A host outside
+<code>{escape(cfg.cookie_domain)}</code> signs in through <code>{escape(cfg.auth_host)}</code>,
+and only once a pattern here matches it.</p>
 <div class=card><table><tr><th>Scope</th><th>Pattern</th><th>Kind</th><th></th></tr>
 {rows or "<tr><td colspan=4 class=muted>No scope patterns yet: every gated host is unscoped (only <code>*</code> reaches it).</td></tr>"}</table></div>
 <h2>Add a pattern</h2>{pattern_form(ctx, '/scopes', '/scopes', fields or {}, True, matches)}"""
@@ -1280,7 +1282,7 @@ are still stripped before the backend.</p>
                 path = "/scopes" if kind == "scope" else "/public"
                 return chrome(ctx, path, render_form(ctx, {}, fields, matches))
             if kind == "scope":
-                scope, text = store.add_scope_pattern(fields.get("scope", ""), pattern.text, cfg)
+                scope, text = store.add_scope_pattern(fields.get("scope", ""), pattern.text)
                 audit(ctx, "scope.add", scope, after={"scope": scope, "pattern": text})
                 return Flash(f"Added {text} to scope {scope}.")
             text = store.add_public(pattern.text)

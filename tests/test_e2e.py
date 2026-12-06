@@ -47,7 +47,7 @@ def browser():
     spki = (CERTS / "spki.txt").read_text().strip()
     with sync_playwright() as p:
         b = p.chromium.launch(args=[
-            "--host-resolver-rules=MAP *.pk.test 127.0.0.1:8443",
+            "--host-resolver-rules=MAP *.pk.test 127.0.0.1:8443, MAP *.other.test 127.0.0.1:8443",
             f"--ignore-certificate-errors-spki-list={spki}",
         ])
         yield b
@@ -405,3 +405,34 @@ def test_people_list_sections_filter_and_cancel(browser, admin):
     expect(admin).to_have_url(re.compile(r"\?q=jurgen-lite$"))
     expect(row.locator(".reason")).to_have_text(" · invite cancelled")
     expect(admin.locator("#sec-inactive")).not_to_have_class(re.compile("collapsed"))  # match: opened
+
+
+def test_outside_host_signs_in_by_handoff(browser, admin):
+    """shop.other.test is outside the zone (pk.test): the session cookie never reaches
+    it. Traefik must hand the gateway's 302 and its Set-Cookie to the browser as-is."""
+    gatewayctl("scopes", "add", "shop", "shop.other.test")      # "already has" on a rerun: fine
+    name = uniq("Olga")
+    laptop = device(browser)
+    enroll(laptop, invite(admin, name, "shop"), "Olga laptop")
+
+    sign_in(laptop, "https://shop.other.test/cart?x=1")
+    expect(laptop).to_have_url("https://shop.other.test/cart?x=1")
+    body = laptop.locator("body")
+    expect(body).to_contain_text(f"X-Gateway-User: {name}")
+    expect(body).to_contain_text("X-Gateway-Scopes: shop")
+    expect(body).not_to_contain_text("pkg_session")             # no gateway cookie upstream
+    jar = {c["name"]: c for c in laptop.context.cookies("https://shop.other.test")}
+    assert "__Host-pkg_session" in jar and "__Host-pkg_session_state" not in jar
+    assert jar["__Host-pkg_session"]["httpOnly"] and jar["__Host-pkg_session"]["secure"]
+
+    # Signed in on the auth host already: a second visit hands off without a prompt.
+    laptop.context.clear_cookies(name="__Host-pkg_session")
+    laptop.goto("https://shop.other.test/again")
+    expect(laptop).to_have_url("https://shop.other.test/again")
+
+    # Signing out on the auth host ends the host session too.
+    laptop.goto("https://auth.pk.test/")
+    laptop.get_by_role("button", name="Sign out").click()
+    laptop.goto("https://shop.other.test/")
+    expect(laptop).to_have_url(re.compile(r"^https://auth\.pk\.test/\?rd="))
+

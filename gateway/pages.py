@@ -150,7 +150,8 @@ Open it on the new device (or send it to yourself) and create the passkey there.
                 header=topbar(site, admin_url, "/account"))
 
 
-def message_page(title: str, text: str, link: str | None = None, asset_base: str = "") -> str:
-    a = f"<p><a href='{escape(link)}'>Sign in with a different passkey</a></p>" if link else ""
+def message_page(title: str, text: str, link: str | None = None, asset_base: str = "",
+                 link_text: str = "Sign in with a different passkey") -> str:
+    a = f"<p><a href='{escape(link)}'>{escape(link_text)}</a></p>" if link else ""
     return page(title, f"<div class=card><h1>{escape(title)}</h1><p>{escape(text)}</p>{a}</div>",
                 narrow=True, asset_base=asset_base)

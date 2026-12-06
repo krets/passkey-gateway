@@ -107,8 +107,6 @@ def apply(env: dict[str, str], store: Store, form: dict[str, str],
         problems = ["Enter the protected zone."]
     elif not cfg.admin_host:
         problems.append("The admin host is required.")
-    if not problems:
-        problems += store.policy_problems(cfg)
     admin_name = form.get("admin_name", "").strip()
     need_admin = not store.has_admin()
     if need_admin and not admin_name:
@@ -310,6 +308,13 @@ def wizard_app(env: dict[str, str], cfg: Config, store: Store, problems: list[st
                      f"name=admin_name value='{escape(form.get('admin_name', 'admin'))}'>"
                      "<p class=muted>Setup creates this account with access to every service "
                      "and the admin panel, and shows a link to create its passkey.</p>")
+        outside_note = (
+            "Hosts outside it, such as other sites on the same Traefik, are left alone unless "
+            "you protect them too: give one a scope and it signs in through "
+            "<code>auth.&lt;zone&gt;</code>." if external else
+            "Every HTTPS router passes the gateway, so a host outside the zone needs a scope "
+            "(it then signs in through <code>auth.&lt;zone&gt;</code>) or a place on the "
+            "public list.")
         return html(f"""{err}<div class=card><h1>Set up the gateway</h1>
 <form method=post action=/setup>
 <input type=hidden name=csrf value='{escape(csrf)}'>
@@ -317,8 +322,8 @@ def wizard_app(env: dict[str, str], cfg: Config, store: Store, problems: list[st
 <input id=zone name=zone value='{escape(zone)}' placeholder='h.example.com' autofocus>
 <p class=muted>Every service under this domain is protected: sign in at
 <code>auth.&lt;zone&gt;</code>, administer at <code>admin.&lt;zone&gt;</code>, and the session
-cookie is scoped to the zone. Hosts outside it, such as other sites on the same Traefik,
-are left alone. Use a subdomain you keep for protected services, not your whole domain.</p>
+cookie is scoped to the zone. {outside_note} Use a subdomain you keep for protected
+services, not your whole domain.</p>
 <details{open_adv}><summary>Advanced</summary>
 <p class=muted>Leave blank to derive from the zone. Changing the passkey domain later
 invalidates every passkey.</p>{advanced}</details>

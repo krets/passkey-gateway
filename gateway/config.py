@@ -98,8 +98,26 @@ class Config:
         return self.scheme == "https"
 
     @property
-    def gateway_cookies(self) -> tuple[str, str]:
-        return (self.cookie_name, self.admin_cookie_name)
+    def host_cookie_name(self) -> str:
+        """The per-host session cookie on hosts outside the cookie domain (see
+        public.py, handoff). __Host- keeps sibling subdomains from planting one."""
+        return f"__Host-{self.cookie_name}" if self.secure_cookies else f"{self.cookie_name}_host"
+
+    @property
+    def state_cookie_name(self) -> str:
+        """Binds a handoff to the browser that started it (login CSRF)."""
+        return (f"__Host-{self.cookie_name}_state" if self.secure_cookies
+                else f"{self.cookie_name}_state")
+
+    @property
+    def gateway_cookies(self) -> tuple[str, ...]:
+        return (self.cookie_name, self.admin_cookie_name, self.host_cookie_name,
+                self.state_cookie_name)
+
+    def in_zone(self, host: str) -> bool:
+        """Inside the cookie domain: the session cookie reaches the host itself.
+        Hosts outside it get their own session through a handoff."""
+        return within(host.split(":")[0].lower(), self.cookie_domain)
 
     def redirect_allowed(self, host: str) -> bool:
         host = host.split(":")[0].lower()
@@ -185,13 +203,6 @@ class Config:
             out.append("GATEWAY_ADMIN_RATE_LIMIT_PER_MINUTE must not exceed "
                        "GATEWAY_RATE_LIMIT_PER_MINUTE")
         return out
-
-    def host_problem(self, host: str) -> str | None:
-        """Why a protected host (or wildcard suffix) could never carry a session."""
-        if not within(host, self.cookie_domain):
-            return (f"{host} is outside GATEWAY_COOKIE_DOMAIN={self.cookie_domain}, "
-                    "so the session cookie never reaches it")
-        return None
 
 
 def _bool(value: str | None, default: bool) -> bool:

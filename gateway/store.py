@@ -83,6 +83,17 @@ CREATE TABLE IF NOT EXISTS admin_sessions (
     flash         TEXT                -- JSON message for the next page after a redirect
 );
 CREATE INDEX IF NOT EXISTS admin_sessions_parent ON admin_sessions(parent_hash);
+-- Sessions on hosts outside the cookie domain, which the session cookie never
+-- reaches. Each is handed off from a session on the auth host, works for one
+-- host only, and dies with its parent (sign-out, revocation, expiry).
+CREATE TABLE IF NOT EXISTS host_sessions (
+    id_hash     TEXT PRIMARY KEY,
+    parent_hash TEXT NOT NULL REFERENCES sessions(id_hash) ON DELETE CASCADE,
+    host        TEXT NOT NULL,
+    created_at  INTEGER NOT NULL,
+    expires_at  INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS host_sessions_parent ON host_sessions(parent_hash);
 CREATE TABLE IF NOT EXISTS audit (
     id         INTEGER PRIMARY KEY,
     at         INTEGER NOT NULL,
@@ -524,6 +535,31 @@ class Store:
                       " WHERE credential_id=? AND expires_at > ? ORDER BY last_seen_at DESC",
                       credential_id, now())
 
+    # ---- host sessions (hosts outside the cookie domain) -------------------
+
+    def create_host_session(self, parent_hash: str, host: str) -> tuple[str, int] | None:
+        """A session for one host, bound to a live parent session and ending with it.
+        Returns (token, lifetime in seconds), or None if the parent is gone."""
+        parent = self.one("SELECT expires_at FROM sessions WHERE id_hash=?", parent_hash)
+        t = now()
+        if parent is None or parent["expires_at"] <= t:
+            return None
+        token = secrets.token_urlsafe(32)
+        self.q("INSERT INTO host_sessions VALUES (?,?,?,?,?)",
+               sha256(token), parent_hash, host, t, parent["expires_at"])
+        return token, parent["expires_at"] - t
+
+    def host_identity(self, token: str, host: str, idle: int) -> Identity | None:
+        """The identity behind a host session, which is valid only on its own host
+        and only while its parent session is (that check also slides its idle timer)."""
+        row = self.one("SELECT * FROM host_sessions WHERE id_hash=?", sha256(token))
+        if row is None or not hmac.compare_digest(row["host"], host):
+            return None
+        if row["expires_at"] <= now():
+            self.q("DELETE FROM host_sessions WHERE id_hash=?", row["id_hash"])
+            return None
+        return self.session_identity(row["parent_hash"], idle)
+
     # ---- admin sessions --------------------------------------------------
 
     def create_admin_session(self, kind: str, max_age: int, parent_token: str | None = None,
@@ -609,11 +645,15 @@ class Store:
 
     def identity(self, token: str, idle: int) -> Identity | None:
         """Validate a session token; re-checks credential and account status every time."""
+        return self.session_identity(sha256(token), idle)
+
+    def session_identity(self, id_hash: str, idle: int) -> Identity | None:
+        """identity() for a session known by its hash (the parent of a host session)."""
         row = self.one(
             "SELECT s.*, c.status, c.label, c.account_id, a.name, a.scopes, a.admin, a.revoked,"
             " a.access_expires_at"
             " FROM sessions s JOIN credentials c ON c.credential_id=s.credential_id"
-            " JOIN accounts a ON a.id=c.account_id WHERE s.id_hash=?", sha256(token))
+            " JOIN accounts a ON a.id=c.account_id WHERE s.id_hash=?", id_hash)
         t = now()
         if row is None:
             return None
@@ -677,13 +717,10 @@ class Store:
     def public_patterns(self) -> list[sqlite3.Row]:
         return self.q("SELECT * FROM public_patterns ORDER BY pattern")
 
-    def add_scope_pattern(self, scope: str, pattern: str, cfg) -> tuple[str, str]:
-        from .policy import compile_pattern, protected_pattern_problem, validate_scope_name
+    def add_scope_pattern(self, scope: str, pattern: str) -> tuple[str, str]:
+        from .policy import compile_pattern, validate_scope_name
         scope = validate_scope_name(scope)
         p = compile_pattern(pattern)
-        problem = protected_pattern_problem(p, cfg)
-        if problem:
-            raise ValueError(problem)
         try:
             self._policy_write("INSERT INTO scope_patterns (scope, pattern, kind, created_at)"
                                " VALUES (?,?,?,?)", (scope, p.text, p.kind, now()))
@@ -719,14 +756,14 @@ class Store:
         public = [compile_pattern(r["pattern"]) for r in self.public_patterns()]
         return Policy(scopes, public, tuple(h for h in own_hosts if h))
 
-    def seed_policy(self, seed: dict, cfg) -> bool:
+    def seed_policy(self, seed: dict) -> bool:
         """Apply the bootstrap seed if this DB has never been seeded. Returns True if applied.
 
         Accepts [hosts] "host" = "scope", [scopes] name = ["pattern", ...] and
         [public] hosts = [...]."""
         if self.get_meta("seeded"):
             return False
-        from .policy import compile_pattern, protected_pattern_problem, validate_scope_name
+        from .policy import compile_pattern, validate_scope_name
         scoped = list((seed.get("hosts") or {}).items())
         for scope, patterns in (seed.get("scopes") or {}).items():
             scoped += [(pattern, scope) for pattern in
@@ -736,9 +773,7 @@ class Store:
         for pattern, scope in scoped:  # validate everything before writing anything
             try:
                 validate_scope_name(scope)
-                problem = protected_pattern_problem(compile_pattern(pattern), cfg)
-                if problem:
-                    problems.append(problem)
+                compile_pattern(pattern)
             except ValueError as e:
                 problems.append(str(e))
         for pattern in public:
@@ -750,25 +785,12 @@ class Store:
             raise ValueError("seed file: " + "; ".join(problems))
         for pattern, scope in scoped:
             with contextlib.suppress(ValueError):  # duplicates in the seed
-                self.add_scope_pattern(scope, pattern, cfg)
+                self.add_scope_pattern(scope, pattern)
         for pattern in public:
             with contextlib.suppress(ValueError):
                 self.add_public(pattern)
         self.set_meta("seeded", {"at": now(), "applied": bool(seed)})
         return True
-
-    def policy_problems(self, cfg) -> list[str]:
-        """Stored scope patterns that the current configuration cannot serve."""
-        from .policy import compile_pattern, protected_pattern_problem
-        out = []
-        for r in self.scope_patterns():
-            try:
-                problem = protected_pattern_problem(compile_pattern(r["pattern"]), cfg)
-            except ValueError as e:
-                problem = str(e)
-            if problem:
-                out.append(f"scope {r['scope']}: {problem}")
-        return out
 
     # ---- meta / discovery ------------------------------------------------
 
@@ -866,6 +888,7 @@ class Store:
         their step-up state), and abandoned WebAuthn challenges."""
         t = now()
         self.q("DELETE FROM sessions WHERE expires_at <= ?", t)
+        self.q("DELETE FROM host_sessions WHERE expires_at <= ?", t)
         if session_idle:
             self.q("DELETE FROM sessions WHERE last_seen_at + ? <= ?", session_idle, t)
         self.q("DELETE FROM admin_sessions WHERE expires_at <= ?", t)
