@@ -866,57 +866,137 @@ including this browser. Passkeys stay valid; everyone signs in again.</p>{revoke
         return (f"<div class=person-page>{head}<div class=card>{summary}</div>{passkeys}{invites}"
                 f"{empty}{activity}</div>{edit_dialog(ctx, here)}")
 
+    # Services: one row per host, in sections by what it takes to get in. Problems first.
+    HOST_SECTIONS = (  # key, heading, short form for the summary line, collapsed
+        ("locked", "Locked: nobody can sign in", "locked", False),
+        ("unscoped", "Unscoped: only all-access (*) people", "unscoped", False),
+        ("protected", "Protected", "protected", False),
+        ("public", "Public", "public", False),
+        ("open", "Not behind the gateway", "not gated", True),
+        ("gateway", "The gateway's own hosts", "gateway", True),
+        ("unparsed", "Rules the gateway cannot read", "unreadable", False),
+    )
+
+    def scope_holders() -> list[set[str]]:
+        """The scopes of each account that is not revoked."""
+        return [set(a["scopes"].split()) for a in store.q("SELECT scopes FROM accounts WHERE revoked=0")]
+
+    def host_status(h: dict, gated: bool, policy) -> str:
+        if service_is_gateway_host([h], cfg):
+            return "gateway"
+        if not gated:
+            return "open"
+        if h["kind"] != "regex" and policy.is_public(h["value"]):
+            return "public"
+        found = (policy.scopes_for_regex(h["value"]) if h["kind"] == "regex"
+                 else policy.scopes_for(h["value"]))
+        if found:
+            return "protected"
+        if h["kind"] == "regex" or (cfg.in_zone(h["value"]) and not cfg.host_only):
+            return "unscoped"
+        return "locked"
+
+    def router_cell(r, gated_host: bool) -> str:
+        eps = ", ".join(json.loads(r["entrypoints"]))
+        tip = (f"{r['rule']}\nentrypoints: {eps}\nfirst seen {fmt_time(r['first_seen'])}, "
+               f"last seen {fmt_time(r['last_seen'])}")
+        pills = ""
+        if gated_host and not r["gated"]:
+            pills += " <span class='pill ungated' title='Reaches the backend without the gateway'>ungated</span>"
+        if r["stale"]:
+            pills += " <span class='pill stale'>stale</span>"
+        return (f"<div title='{escape(tip)}'><code>{escape(r['name'])}</code> "
+                f"<span class=muted>{escape(eps)}</span>{pills}</div>")
+
     def services(ctx: Ctx, qp, fields: dict | None = None) -> str:
         show_stale = qp.get("stale") == "1"
         policy = policies.get()
-        rows = []
+        held = scope_holders()
+        star = sum("*" in sc for sc in held)
+        by_host: dict[tuple[str, str], list] = {}
+        unparsed = []
         for r in store.q("SELECT * FROM services" + ("" if show_stale else " WHERE stale=0")
                          + " ORDER BY name"):
-            hosts = None if r["hosts"] is None else json.loads(r["hosts"])
-            pills = [("gated", "gated") if r["gated"] else ("ungated", "ungated")]
-            if hosts is None:
-                pills.append(("unparsed", "unparsed · unscoped"))
-            if r["stale"]:
-                pills.append(("stale", "stale"))
-            host_cells = []
-            for h in hosts or []:
-                if service_is_gateway_host([h], cfg):
-                    note = "gateway"
-                elif h["kind"] == "regex":
-                    sc = policy.scopes_for_regex(h["value"])
-                    note = ", ".join(sorted(sc)) or "unscoped"
-                elif policy.is_public(h["value"]):
-                    note = "<span class=public>public</span>"
-                else:
-                    note = ", ".join(sorted(policy.scopes_for(h["value"])))
-                    if not note and r["gated"]:  # on an open router a scope would change nothing
-                        q = quote(h["value"], safe="")
-                        state = ("unscoped" if cfg.in_zone(h["value"])
-                                 else "<span class=error>" + ("" if cfg.host_only else "outside zone, ")
-                                 + "no scope: nobody can sign in</span>")
-                        note = (f"{state} · <a href='/scopes?pattern={q}#add'>give it a scope</a> · "
-                                f"<a href='/public?pattern={q}#add'>make public</a>")
-                    else:
-                        note = note or "unscoped"
-                    pub_paths = policy.public_paths_for(h["value"])
-                    if pub_paths:
-                        note += (f" · <span class=public>"
-                                 f"{', '.join(escape(p) for p in pub_paths)} public</span>")
-                host_cells.append(f"<code>{escape(h['value'])}</code> → {note or 'unscoped'}")
-            rows.append(f"""<tr><td>{escape(r['name'])}</td>
-<td>{'<br>'.join(host_cells) or f"<code>{escape(r['rule'])}</code>"}</td>
-<td>{escape(', '.join(json.loads(r['entrypoints'])))}</td>
-<td>{' '.join(f"<span class='pill {c}'>{t}</span>" for c, t in pills)}</td>
-<td>{fmt_time(r['first_seen'])}<br>{fmt_time(r['last_seen'])}</td></tr>""")
+            if r["hosts"] is None:
+                unparsed.append(r)
+                continue
+            for h in json.loads(r["hosts"]):
+                by_host.setdefault((h["kind"], h["value"]), []).append(r)
+
+        rows: dict[str, list[str]] = {key: [] for key, *_ in HOST_SECTIONS}
+        for (kind, value), routers in sorted(by_host.items(), key=lambda kv: kv[0][1]):
+            h = {"kind": kind, "value": value}
+            gated = any(r["gated"] for r in routers)
+            status = host_status(h, gated, policy)
+            q = quote(value, safe="")
+            give = f"<a class='btn small' href='/scopes?pattern={q}#add'>Give it a scope</a>"
+            make_public = f"<a class='btn small' href='/public?pattern={q}#add'>Make public</a>"
+            actions = ""
+            if status == "protected":
+                found = sorted(policy.scopes_for_regex(value) if kind == "regex"
+                               else policy.scopes_for(value))
+                people = sum(bool("*" in sc or sc & set(found)) for sc in held)
+                detail = (", ".join(f"<a href='/?q={quote(sc)}'>{escape(sc)}</a>" for sc in found)
+                          + f" <span class=muted>· {people} {'person' if people == 1 else 'people'}"
+                          + (f" incl. {star} all-access" if star else "") + "</span>")
+                actions = f"<a class='btn small' href='/scopes?pattern={q}#add'>Add a scope</a>"
+            elif status == "public":
+                detail = "Anyone, without signing in"
+                actions = "<a class='btn small' href='/public'>Manage</a>"
+            elif status == "unscoped":
+                detail = ("No scope pattern matches it"
+                          + (" (a regex rule: give a scope the same regex)" if kind == "regex" else ""))
+                actions = "" if kind == "regex" else give + " " + make_public
+            elif status == "locked":
+                detail = ("<span class=error>Outside the zone with no scope</span>" if not cfg.in_zone(value)
+                          else "<span class=error>No scope pattern matches it</span>")
+                actions = give + " " + make_public
+            elif status == "open":
+                detail = "<span class=muted>Traefik sends it straight to the backend</span>"
+            else:
+                detail = "<span class=muted>Sign-in and admin</span>"
+            if status in ("protected", "unscoped", "locked"):
+                paths = policy.public_paths_for(value) if kind != "regex" else []
+                if paths:
+                    detail += (f" · <span class=public>{', '.join(escape(p) for p in paths)} public</span>")
+            if gated and not all(r["gated"] for r in routers):
+                detail += " · <span class=error>also reachable through an ungated router</span>"
+            stale = " <span class='pill stale'>stale</span>" if all(r["stale"] for r in routers) else ""
+            rows[status].append(
+                f"<tr><td><code>{escape(value)}</code>{stale}</td><td>{detail}</td>"
+                f"<td>{''.join(router_cell(r, gated) for r in routers)}</td>"
+                f"<td class=acts>{actions}</td></tr>")
+        for r in unparsed:
+            rows["unparsed"].append(
+                f"<tr><td><code>{escape(r['rule'])}</code></td>"
+                f"<td class=muted>Treated as unscoped: check it yourself</td>"
+                f"<td>{router_cell(r, bool(r['gated']))}</td><td></td></tr>")
+
+        bodies, summary = [], []
+        for key, label, short, collapsed in HOST_SECTIONS:
+            if not rows[key]:
+                continue
+            n = len(rows[key])
+            summary.append(f"<span class='hs-{key}'>{n} {short}</span>")
+            head = f"{escape(label)} <span class=count>· {n}</span>"
+            if collapsed:
+                head = (f"<button type=button class=sec-toggle aria-expanded=false "
+                        f"aria-controls=hs-{key}>{head}</button>")
+            bodies.append(f"<tbody class='sec{' collapsed' if collapsed else ''}' id=hs-{key}>"
+                          f"<tr class=sec-head><th colspan=4 scope=rowgroup>{head}</th></tr>"
+                          f"{''.join(rows[key])}</tbody>")
         toggle = ("<a href='/services'>Hide stale</a>" if show_stale
                   else "<a href='/services?stale=1'>Show stale</a>")
+        table = (f"""<p class=muted>{len(by_host) + len(unparsed)} hosts: {' · '.join(summary)}</p>
+<div class='card flush scroll'><table class=hosts><thead><tr><th>Host</th><th>Who gets in</th>
+<th>Traefik routers</th><th class=acts><span class=sr>Actions</span></th></tr></thead>
+{''.join(bodies)}</table></div>""" if bodies else
+                 "<div class=card><p class=muted>Nothing discovered.</p></div>")
         return f"""<div class='row between'><h1>Services</h1>{toggle}</div>
-<p class='muted intro'>Every router the Traefik API reports, and what each host needs to be
-reached: a scope, a place on the public access list, or nothing when the router does not pass
-through the gateway (<em>ungated</em>). Services Traefik does not route are not listed.</p>
+<p class='muted intro'>Every host the Traefik API reports a router for, and who can reach it.
+Hosts Traefik does not route are not listed. Hover a router for its rule.</p>
 <div class='card mb'>{discovery_section()}{checks_section()}</div>
-<div class=card><table><tr><th>Router</th><th>Hosts → scopes</th><th>Entrypoints</th><th>State</th>
-<th>First / last seen</th></tr>{''.join(rows) or "<tr><td colspan=5 class=muted>Nothing discovered.</td></tr>"}</table></div>"""
+{table}"""
 
     def pattern_form(ctx: Ctx, back: str, action: str, fields: dict, with_scope: bool,
                      matches: str = "") -> str:

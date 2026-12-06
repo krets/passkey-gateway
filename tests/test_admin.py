@@ -386,21 +386,45 @@ def test_pages_render(entered, store, cfg):
         assert r.status_code == 200 and text in r.text, path
 
 
-def test_services_offer_a_scope_or_the_public_list_for_unscoped_hosts(entered, store, cfg):
+def host_section(page: str, host: str) -> str:
+    """The Services section (tbody id hs-<key>) whose rows list `host`."""
+    import re
+    for key, body in re.findall(r"<tbody class='sec[^']*' id=hs-(\w+)>(.*?)</tbody>", page, re.S):
+        if f"<tr><td><code>{host}</code>" in body:
+            return key
+    return ""
+
+
+def test_services_group_hosts_by_who_gets_in(entered, store, cfg):
     from gateway.discovery import parse_routers
     raw = [{"name": n, "rule": r, "entryPoints": ["websecure"], "status": "enabled",
             "middlewares": ["passkey-auth@docker"]}
            for n, r in (("grafana@docker", "Host(`grafana.example.com`)"),
                         ("notes@docker", "Host(`notes.example.com`)"),
-                        ("blog@docker", "Host(`blog.example.org`)"))]
-    raw.append({"name": "open@docker", "rule": "Host(`open.example.com`)", "entryPoints": ["plain"],
-                "status": "enabled", "middlewares": []})
+                        ("blog@docker", "Host(`blog.example.org`)"),
+                        ("www@docker", "Host(`www.example.com`)"),
+                        ("auth@docker", "Host(`auth.example.com`)"),
+                        ("odd@docker", "PathPrefix(`/odd`)"))]
+    raw += [{"name": n, "rule": r, "entryPoints": ["plain"], "status": "enabled", "middlewares": []}
+            for n, r in (("open@docker", "Host(`open.example.com`)"),
+                         ("grafana-lan@docker", "Host(`grafana.example.com`)"))]
     store.sync_services(parse_routers(raw, cfg.forwardauth_middleware), [])
+    store.create_account("Gina", "grafana", 2, None)
     page = entered.get("/services").text
-    assert "unscoped · <a href='/scopes?pattern=notes.example.com#add'>give it a scope</a>" in page
-    assert "<a href='/public?pattern=notes.example.com#add'>make public</a>" in page
-    assert "outside zone, no scope: nobody can sign in</span> · <a href='/scopes?pattern=blog.example.org#add'>" in page
-    assert "pattern=grafana.example.com" not in page          # already has a scope
+    assert host_section(page, "grafana.example.com") == "protected"
+    assert host_section(page, "notes.example.com") == "unscoped"
+    assert host_section(page, "blog.example.org") == "locked"
+    assert host_section(page, "www.example.com") == "public"
+    assert host_section(page, "open.example.com") == "open"
+    assert host_section(page, "auth.example.com") == "gateway"
+    assert "<code>PathPrefix(`/odd`)</code>" in page.split("id=hs-unparsed>")[1]
+    # Who holds the scope, and the second router that skips the gateway
+    assert "<a href='/?q=grafana'>grafana</a> <span class=muted>· 2 people incl. 1 all-access" in page
+    assert "also reachable through an ungated router" in page
+    # Actions only where a scope or a public entry would change something
+    assert "href='/scopes?pattern=notes.example.com#add'>Give it a scope</a>" in page
+    assert "href='/public?pattern=notes.example.com#add'>Make public</a>" in page
+    assert "href='/scopes?pattern=blog.example.org#add'>Give it a scope</a>" in page
     assert "pattern=open.example.com" not in page             # no gateway: a scope changes nothing
     assert "value='notes.example.com'" in entered.get("/scopes?pattern=notes.example.com").text
     assert "value='notes.example.com'" in entered.get("/public?pattern=notes.example.com").text

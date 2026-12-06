@@ -219,3 +219,9 @@ button.linkish:hover { text-decoration:underline; }
 .pill.info, .info { color: var(--muted); }
 ul.checks { padding-left: 0; list-style: none; } ul.checks li { margin: 6px 0; }
 .adminbar .brand img { vertical-align:-3px; margin-right:4px; }
+/* Services: one row per host */
+table.hosts tbody.collapsed tr:not(.sec-head) { display: none; }
+table.hosts td.acts { white-space: nowrap; text-align: right; }
+table.hosts th.acts { width: 1%; }
+a.btn.small { padding: 3px 9px; font-size: 13px; }
+.hs-locked { color: var(--bad); } .hs-unscoped { color: var(--warn); }
