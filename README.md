@@ -158,7 +158,8 @@ cookies before the request reaches the service.
 example `private.example.com`). `gatewayctl lint` (also shown on the admin panel's Services page)
 requires the label on every router whose `Host` is that domain or a name under it, and
 reports one that lacks it as an error (exit 1). Routers outside the zone are checked only
-when their host has a scope (then they need the label too), or when they carry the label
+when their host has a scope (then they need the label too; a warning if only a wildcard
+or regex pattern matches it), or when they carry the label
 but their host has no scope, which leaves nobody able to sign in.
 Rules whose hosts cannot be read (`HostRegexp`, no `Host`, `Host(...) || PathPrefix(...)`)
 are warnings: check them yourself. Lint also requires the gateway's own routers
@@ -181,7 +182,12 @@ gateway's session cookie, which is one more reason lint treats it as an error.
 Your Traefik must:
 
 - read Docker labels (`providers.docker`). If it uses `providers.docker.constraints`,
-  give the gateway matching labels in the override;
+  give the gateway matching labels in the override. A Traefik that only reads files
+  (`providers.file`) can instead take the gateway's routes and middleware from a file
+  the gateway writes: mount Traefik's dynamic configuration directory into the gateway,
+  set `TRAEFIK_DYNAMIC_DIR` to it, `GATEWAY_INTERNAL_HOST` to the name Traefik reaches
+  the gateway by and `GATEWAY_FORWARDAUTH_MIDDLEWARE=passkey-auth@file`, as the
+  bundled stack does;
 - have certificates for the auth and admin hosts. The gateway's routers set `tls=true`
   and `tls.certresolver=$TRAEFIK_CERT_RESOLVER` (none when blank);
 - for discovery and lint, serve its API on the internal `traefik` entrypoint
@@ -239,12 +245,20 @@ A service whose host is not under the protected zone, say `shop.example.org` nex
 zone `h.example.com`, can sit behind the passkey without moving it or changing its DNS:
 
 1. Give the host a scope: admin panel → Scopes, or `gatewayctl scopes add shop
-   shop.example.org`. A wildcard such as `*.example.org` works too.
+   shop.example.org`. A wildcard such as `*.example.org` works too, but on an existing
+   Traefik it also matches routers you left open (`www.example.org`): lint warns about
+   each until it is gated or on the public list. A scope pattern is also what lets the
+   auth host send signed-in people on to a host, so keep it as narrow as the hosts you
+   mean.
 2. On an existing Traefik, add the middleware label to its router, as for any protected
    service. On the bundled stack every router already has it.
 3. Grant the scope to the people who should get in.
 
-The host's certificate and DNS stay as they are. The first visit goes to
+The host's certificate and DNS stay as they are. (On the bundled stack with
+`TRAEFIK_DNS_PROVIDER` set, `websecure` requests certificates by DNS challenge; if the
+token only covers the zone's domain, give the outside router
+`traefik.http.routers.<name>.tls.certresolver=le` for a TLS-ALPN certificate, or use a
+token for both domains.) The first visit goes to
 `auth.h.example.com` to sign in (or straight through, if this browser is already signed
 in there) and comes back with a session cookie for that host only. It ends with the
 sign-in on the auth host: signing out there, or revoking the session, a passkey or a
@@ -411,11 +425,11 @@ in the admin UI or with `gatewayctl`.
 | `GATEWAY_RP_NAME` | RP ID | name shown in passkey prompts |
 | `GATEWAY_AUTH_HOST` | env or setup | login and enrollment host |
 | `GATEWAY_ADMIN_HOST` | env or setup | admin UI host over 443 (inside the RP ID and cookie domain) |
-| `GATEWAY_COOKIE_DOMAIN` | env or setup | session cookie domain; must cover the auth host, admin host and all gated services |
+| `GATEWAY_COOKIE_DOMAIN` | env or setup | session cookie domain (the private zone); must cover the auth and admin hosts. Gated hosts outside it need a scope and sign in by handoff |
 | `GATEWAY_COOKIE_NAME` | `pkg_session` | session cookie |
 | `GATEWAY_ADMIN_COOKIE_NAME` | `pkg_admin` | admin session cookie (host-only) |
 | `GATEWAY_FORWARDAUTH_MIDDLEWARE` | `passkey-auth@docker` (compose: `passkey-auth@file`) | middleware name; the gateway defines it in the file it writes, discovery/lint look for it |
-| `GATEWAY_REDIRECT_DOMAINS` | cookie domain | where `?rd=` may send users after login |
+| `GATEWAY_REDIRECT_DOMAINS` | cookie domain | in-zone hosts `?rd=` may send users to directly after login; must lie inside the cookie domain. Hosts outside it go through scopes and the handoff instead |
 | `GATEWAY_SESSION_IDLE_DAYS` / `_MAX_DAYS` | `7` / `30` | normal session lifetime |
 | `GATEWAY_RATE_LIMIT_PER_MINUTE` | `20` | passkey login/enrollment, per client IP |
 | `GATEWAY_ADMIN_RATE_LIMIT_PER_MINUTE` | `10` | admin actions, step-up, LAN password; must be lower |

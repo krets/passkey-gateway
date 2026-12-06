@@ -199,7 +199,7 @@ Lint findings with `PROTECT_MODE=entrypoint` (the bundled stack, the middleware 
 
 With `PROTECT_MODE=router` (an existing Traefik; routers opt in with the middleware label), the middleware checks stay and the router checks are scoped to the private zone, `GATEWAY_COOKIE_DOMAIN`:
 
-- **ungated** (error): a router without the gateway middleware serving an exact host equal to or under the cookie domain, or an outside host that matches a scope pattern (someone meant to protect it). Other routers outside the zone are not checked.
+- **ungated** (error): a router without the gateway middleware serving an exact host equal to or under the cookie domain, or an outside host that an exact scope pattern names (someone meant to protect it). An outside host matched only by a wildcard or regex pattern is a warning instead, since on an existing Traefik such a pattern also sweeps in siblings left open on purpose; the fix offers the public list. Other routers outside the zone are not checked.
 - **bypass** (error): a Traefik service reached by at least one router with the middleware and at least one without it, wherever the second router's host is.
 - **gateway-router-missing / gateway-router-broken** (error): `passkey-gateway-auth` or `passkey-gateway-admin` is not in Traefik, or is disabled.
 - **unparsed** (warning): a router whose hosts cannot be determined or include a `HostRegexp`, so zone membership is unknown.

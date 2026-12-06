@@ -71,8 +71,8 @@ services:
       - traefik.http.routers.passkey-gateway-auth.tls.certresolver=${TRAEFIK_CERT_RESOLVER:-}
       - traefik.http.routers.passkey-gateway-auth.service=passkey-gateway-auth
       - traefik.http.services.passkey-gateway-auth.loadbalancer.server.port=8080
-      # Admin UI over 443. It enforces its own authorization (session with "*",
-      # then a passkey step-up), so it stays closed even without the middleware.
+      # Admin UI over 443. It enforces its own authorization (an admin account's
+      # session, then a passkey step-up), so it stays closed even without the middleware.
       - traefik.http.routers.passkey-gateway-admin.rule=Host(`${GATEWAY_ADMIN_HOST:-}`)
       - traefik.http.routers.passkey-gateway-admin.entrypoints=${TRAEFIK_ENTRYPOINT:-websecure}
       - traefik.http.routers.passkey-gateway-admin.tls=true
