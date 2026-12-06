@@ -25,7 +25,7 @@ class Member:
         self.account_id = store.create_account(name, scopes, cap, None, admin)
         _, token = store.create_invite(self.account_id, 600, "admin")
         self.passkey, r = self.redeem(token)
-        assert r.json() == {"approved": True}, r.text
+        assert r.json().get("approved") is True, r.text
         self.c = TestClient(public.create_app(cfg, store), base_url=AUTH,
                             headers={"Origin": AUTH}, follow_redirects=False)
         opts = self.c.post("/api/login/options").json()
@@ -120,6 +120,31 @@ def test_approval_required_mode(env, store):
     opts = auth.post("/api/enroll/options", json={"token": token}).json()
     r = auth.post("/api/enroll/verify", json={"credential": dev.register(opts, AUTH)})
     assert "pairing_code" in r.json() and store.credential(dev.cred_id)["status"] == "pending"
+    assert "pkg_session" not in r.headers.get("set-cookie", "")
+
+
+def test_immediate_enrollment_signs_user_in(cfg, store):
+    acct = store.create_account("Una", "grafana", 2, None, admin=True)
+    _, token = store.create_invite(acct, 600, "admin")
+    dev = SoftAuthenticator(cfg.rp_id)
+    auth = TestClient(public.create_app(cfg, store), base_url=AUTH, follow_redirects=False)
+    opts = auth.post("/api/enroll/options", json={"token": token}).json()
+    r = auth.post("/api/enroll/verify", json={"credential": dev.register(opts, AUTH), "label": "Mac"})
+    assert r.status_code == 200
+    assert r.json() == {"approved": True, "admin_url": "https://admin.example.com/"}
+    session = r.cookies.get("pkg_session")
+    assert session and store.identity(session, cfg.session_idle).name == "Una"
+    assert store.credential(dev.cred_id)["last_used_at"] is not None
+
+    # Enrolling a different person in the same browser ends the old session.
+    other = store.create_account("Vic", "grafana", 2, None)
+    _, token2 = store.create_invite(other, 600, "admin")
+    dev2 = SoftAuthenticator(cfg.rp_id)
+    opts2 = auth.post("/api/enroll/options", json={"token": token2}).json()
+    r2 = auth.post("/api/enroll/verify", json={"credential": dev2.register(opts2, AUTH)})
+    assert r2.json() == {"approved": True}
+    assert store.identity(session, cfg.session_idle) is None
+    assert store.identity(r2.cookies.get("pkg_session"), cfg.session_idle).name == "Vic"
 
 
 def test_limit_counts_active_passkeys_not_revoked(cfg, store):

@@ -13,6 +13,10 @@ async function enroll() {
     if (res.error) return setErr(res.error);
     document.getElementById('form').hidden = true;
     if (res.approved) {
+      if (res.admin_url) {
+        document.getElementById('ready-admin-link').href = res.admin_url;
+        document.getElementById('ready-admin').hidden = false;
+      }
       document.getElementById('ready').hidden = false;
     } else {
       document.getElementById('done').hidden = false;

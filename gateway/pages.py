@@ -105,8 +105,8 @@ def enroll_page(site: str) -> str:
     <p class=muted>After approval, sign in at <a href="/">{escape(site)}</a>.</p>
   </div>
   <div id=ready hidden>
-    <p>Passkey created. It is ready to use.</p>
-    <p><a href="/">Sign in to {escape(site)}</a></p>
+    <p>Passkey created. You are signed in and ready to go.</p>
+    <p><a href="/">Continue to {escape(site)}</a><span id=ready-admin hidden> · <a id=ready-admin-link href="">Open admin panel</a></span></p>
   </div>
   <div id=err class=err></div>
 </div>""", narrow=True, scripts=("webauthn.js", "enroll.js"))

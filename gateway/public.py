@@ -467,7 +467,24 @@ def create_app(cfg: Config, store: Store) -> Starlette:
                     ip=client_ip(request, cfg.trusted_proxies),
                     user_agent=request.headers.get("user-agent", ""), account_id=invite["account_id"])
         if approved:
-            return JSONResponse({"approved": True})
+            acct = store.account(invite["account_id"])
+            expired = acct is None or (acct["access_expires_at"] is not None
+                                       and acct["access_expires_at"] <= time.time())
+            body_out: dict = {"approved": True}
+            if acct and acct["admin"] and cfg.admin_host:
+                body_out["admin_url"] = cfg.admin_origin + "/"
+            resp = JSONResponse(body_out)
+            if acct and not acct["revoked"] and not expired:
+                store.record_login(result.credential_id, result.sign_count)
+                previous = session_token(request)
+                before = store.identity(previous, cfg.session_idle) if previous else None
+                if before and before.credential_id != result.credential_id:
+                    store.delete_session(previous)
+                token = store.create_session(result.credential_id, cfg.session_max)
+                resp.set_cookie(cfg.cookie_name, token, max_age=cfg.session_max,
+                                domain=cfg.session_cookie_domain, path="/",
+                                secure=cfg.secure_cookies, httponly=True, samesite="lax")
+            return resp
         return JSONResponse({"pairing_code": code})
 
     # ---- self-service: a signed-in person's own passkeys -----------------

@@ -68,8 +68,8 @@ Services page shows it
 changes DNS records). `gatewayctl settings` shows the stored settings; `--clear` returns
 the next start to setup mode. Details: *Onboarding* in [spec.md](spec.md).
 
-Open the invite link on your device, create the passkey, then sign in at
-`https://<admin host>/`. To add services, copy `docker-compose.override.example.yml` to
+Open the invite link on your device and create the passkey (that signs you in straight away),
+then open `https://<admin host>/`. To add services, copy `docker-compose.override.example.yml` to
 `docker-compose.override.yml` and edit it; give their hosts scopes or a place on the
 public list in the admin panel. `.env.example` lists every setting you can change, and
 `config.example.toml` can seed scopes and the public list on the first start. To skip

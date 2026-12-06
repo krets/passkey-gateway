@@ -50,7 +50,8 @@ def test_recovery_invite_end_to_end(ctl, cfg, store):
     code, out, _ = ctl("issue-invite", "--scope", "*", "--label", "recovery", "--admin")
     assert code == 0 and out.startswith(f"{AUTH}/enroll#")
     dev, r = redeem(cfg, store, out)
-    assert r.json() == {"approved": True}
+    assert r.json() == {"approved": True, "admin_url": "https://admin.example.com/"}
+    assert "pkg_session" in r.headers["set-cookie"]
     auth = TestClient(public.create_app(cfg, store), base_url=AUTH)
     opts = auth.post("/api/login/options").json()
     r = auth.post("/api/login/verify", json={"credential": dev.assertion(opts, AUTH), "rd": ""})

@@ -132,8 +132,8 @@ def test_full_lifecycle(browser, admin):
     phone = device(browser)
     enroll(phone, link, "Alice phone")
 
-    # Login returns the user to where they started, with identity headers upstream.
-    sign_in(phone, "https://grafana.pk.test/dash?panel=3")
+    # Enrollment signs the browser straight in, with identity headers upstream.
+    phone.goto("https://grafana.pk.test/dash?panel=3")
     expect(phone).to_have_url("https://grafana.pk.test/dash?panel=3")
     expect(phone.locator("body")).to_contain_text(f"X-Gateway-User: {name}")
     expect(phone.locator("body")).to_contain_text("X-Gateway-Scopes: grafana")
@@ -152,7 +152,7 @@ def test_full_lifecycle(browser, admin):
     laptop_link = phone.locator("#newlink").inner_text()
     laptop = device(browser)
     enroll(laptop, laptop_link, "Alice laptop")
-    sign_in(laptop, "https://grafana.pk.test/")
+    laptop.goto("https://grafana.pk.test/")
     expect(laptop).to_have_url("https://grafana.pk.test/")
     phone.goto("https://auth.pk.test/account")
     expect(phone.locator("body")).to_contain_text("2 of 2 passkey slots used")
@@ -203,6 +203,7 @@ def test_open_redirect_blocked(browser, admin):
     link = invite(admin, uniq("Bob"), "grafana")
     page = device(browser)
     enroll(page, link, "Bob laptop")
+    page.context.clear_cookies()
     page.goto("https://auth.pk.test/?rd=https://evil.example/")
     page.click("#go")
     expect(page).to_have_url("https://auth.pk.test/")
@@ -230,7 +231,7 @@ def test_backends_never_see_gateway_cookies_or_spoofed_identity(browser, admin):
     link = invite(admin, uniq("Erin"), "grafana")
     page = device(browser)
     enroll(page, link, "Erin laptop")
-    sign_in(page, "https://grafana.pk.test/")
+    page.goto("https://grafana.pk.test/")
     expect(page).to_have_url("https://grafana.pk.test/")
     assert any(c["name"] == "pkg_session" for c in page.context.cookies())
 
@@ -271,6 +272,7 @@ def test_login_survives_gateway_restart(browser, admin):
     link = invite(admin, uniq("Gina"), "grafana")
     page = device(browser)
     enroll(page, link, "Gina phone")
+    page.context.clear_cookies()
     page.goto("https://auth.pk.test/")
     page.evaluate("async () => { window.pendingOpts = await post('/api/login/options'); }")
 
@@ -290,6 +292,7 @@ def test_admin_over_443_with_passkey_step_up(browser, admin):
     link = invite(admin, root, "grafana", is_admin=True)   # admin without "*"
     page = device(browser)
     enroll(page, link, "Root laptop")
+    page.context.clear_cookies()
 
     # No session: the admin host sends you to the passkey login and back.
     page.goto("https://admin.pk.test/audit")
@@ -330,7 +333,7 @@ def test_admin_host_refuses_non_admin_sessions(browser, admin):
     link = invite(admin, uniq("Hal"), "*")                      # all services, but not an admin
     page = device(browser)
     enroll(page, link, "Hal phone")
-    sign_in(page, "https://admin.pk.test/")
+    page.goto("https://admin.pk.test/")
     expect(page).to_have_url("https://admin.pk.test/")
     expect(page.get_by_role("heading", name="No admin access")).to_be_visible()
 
@@ -341,7 +344,7 @@ def gatewayctl(*args: str) -> subprocess.CompletedProcess:
 
 
 def test_cli_recovery_invite(browser):
-    """Lockout recovery: no admin UI needed, the passkey works straight after enrollment."""
+    """Lockout recovery: no admin UI needed, the passkey signs in straight after enrollment."""
     label = f"recovery-{int(time.time())}"
     r = gatewayctl("issue-invite", "--scope", "*", "--label", label, "--admin")
     assert r.returncode == 0, r.stderr
@@ -352,11 +355,7 @@ def test_cli_recovery_invite(browser):
     page.goto(link)
     page.click("#go")
     expect(page.locator("#ready")).to_be_visible()
-
-    sign_in(page, "https://admin.pk.test/")
-    expect(page).to_have_url("https://admin.pk.test/")
-    page.goto("https://auth.pk.test/")                        # landing page offers the admin link
-    page.get_by_role("link", name="Admin panel").click()
+    page.get_by_role("link", name="Open admin panel").click()
     expect(page).to_have_url("https://admin.pk.test/")
     page.click("#enter")
     expect(page.get_by_role("heading", name="People")).to_be_visible()
@@ -414,6 +413,7 @@ def test_outside_host_signs_in_by_handoff(browser, admin):
     name = uniq("Olga")
     laptop = device(browser)
     enroll(laptop, invite(admin, name, "shop"), "Olga laptop")
+    laptop.context.clear_cookies()
 
     sign_in(laptop, "https://shop.other.test/cart?x=1")
     expect(laptop).to_have_url("https://shop.other.test/cart?x=1")
