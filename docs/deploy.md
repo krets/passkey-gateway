@@ -21,8 +21,8 @@ docker compose logs gateway        # prints the one-time setup link
 
 That is all the bundled stack needs to start. Without a domain the gateway runs in
 **setup mode**: it lets nothing through and logs a link,
-`http://localhost:8081/setup?token=…` (also in `/data/setup-token` in the container; on a
-headless server, `ssh -L 8081:localhost:8081 <server>` first).
+`http://localhost:8571/setup?token=…` (also in `/data/setup-token` in the container; on a
+headless server, `ssh -L 8571:localhost:8571 <server>` first).
 
 The wizard asks for the **protected zone**, say `h.example.com`: every service under it
 is protected, sign-in is at `auth.h.example.com`, the admin panel at

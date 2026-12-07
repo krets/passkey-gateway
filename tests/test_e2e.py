@@ -3,7 +3,7 @@
     docker compose -f deploy/dev/compose.yaml up -d --build
     uv run pytest tests/test_e2e.py
 
-Chromium resolves *.pk.test to Traefik on 127.0.0.1:8443 and trusts the dev cert
+Chromium resolves *.pk.test to Traefik on 127.0.0.1:8573 and trusts the dev cert
 by SPKI pin; a CDP virtual authenticator stands in for each device.
 """
 
@@ -19,7 +19,7 @@ import time
 import pytest
 from playwright.sync_api import Page, expect, sync_playwright
 
-ADMIN = "http://127.0.0.1:8081"
+ADMIN = "http://127.0.0.1:8574"
 RUN = f"{int(time.time()) % 100000}"
 
 
@@ -33,7 +33,7 @@ COMPOSE = ["docker", "compose", "-f", str(ROOT / "deploy/dev/compose.yaml")]
 
 def stack_up() -> bool:
     try:
-        socket.create_connection(("127.0.0.1", 8443), timeout=1).close()
+        socket.create_connection(("127.0.0.1", 8573), timeout=1).close()
         return True
     except OSError:
         return False
@@ -47,7 +47,7 @@ def browser():
     spki = (CERTS / "spki.txt").read_text().strip()
     with sync_playwright() as p:
         b = p.chromium.launch(args=[
-            "--host-resolver-rules=MAP *.pk.test 127.0.0.1:8443, MAP *.other.test 127.0.0.1:8443",
+            "--host-resolver-rules=MAP *.pk.test 127.0.0.1:8573, MAP *.other.test 127.0.0.1:8573",
             f"--ignore-certificate-errors-spki-list={spki}",
         ])
         yield b

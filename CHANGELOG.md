@@ -6,6 +6,14 @@ Keep a Changelog, versions follow Semantic Versioning, and each release is a
 
 ## Unreleased
 
+### Changed
+
+- The break-glass LAN admin moved from port 8081 to 8571, which is less likely
+  to clash with other containers; set `ADMIN_LAN_PORT=8081` to keep the old
+  port. The dev stack now uses 8573 (HTTPS) and 8574 (LAN admin).
+- The README is now a short introduction; the full documentation lives in
+  `docs/`, and the design spec moved to `docs/spec.md`.
+
 ## 0.2.0 - 2026-12-06
 
 First tagged release.

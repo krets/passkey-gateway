@@ -27,7 +27,7 @@ Traefik routes every request. The `passkey-auth` forwardAuth middleware (defined
 | --- | --- | --- |
 | 8080 | `GATEWAY_AUTH_HOST` via Traefik, `/verify` on the Docker network | forwardAuth endpoint, passkey login and enrollment pages |
 | 8082 | `GATEWAY_ADMIN_HOST` via Traefik | admin UI over 443 (passkey step-up) |
-| 8081 | LAN address, published directly | optional break-glass admin UI (password) |
+| 8571 | LAN address, published directly | optional break-glass admin UI (password) |
 
 A background task polls the Traefik API (internal entrypoint only) to discover routers for the admin UI and lint. `gatewayctl`, run with `docker compose exec`, administers the same SQLite database from a shell. The gateway process is the only long-running writer; the CLI writes through its own short-lived connection.
 
@@ -54,9 +54,9 @@ Setting the cookie domain to the auth host itself (`GATEWAY_COOKIE_DOMAIN=auth.e
 
 The goal is that `docker compose up -d` with no `.env` is enough to start, and everything else happens in a browser.
 
-**Setup mode.** The gateway starts unconfigured. Nothing is gated, because nothing can be: `/verify` answers 503 to every request, so forwardAuth fails closed, and the auth host serves a "being set up" page. `/healthz` stays healthy. Discovery and the admin host do not run. The LAN listener (:8081, bound to `ADMIN_LAN_BIND`, `127.0.0.1` by default) serves only the setup wizard, whatever `ADMIN_LAN_ENABLED` says.
+**Setup mode.** The gateway starts unconfigured. Nothing is gated, because nothing can be: `/verify` answers 503 to every request, so forwardAuth fails closed, and the auth host serves a "being set up" page. `/healthz` stays healthy. Discovery and the admin host do not run. The LAN listener (:8571, bound to `ADMIN_LAN_BIND`, `127.0.0.1` by default) serves only the setup wizard, whatever `ADMIN_LAN_ENABLED` says.
 
-**Setup token.** Each start in setup mode generates a random token, logs a URL `http://localhost:8081/setup?token=…` (`docker compose logs gateway`) and writes it to `setup-token` next to the database (mode 600). The token is kept in memory only, so a restart replaces it. Opening the URL exchanges the token for a setup cookie (host-only, `HttpOnly`, `SameSite=Strict`) and redirects to a URL without the token. The token is not a password: once setup finishes it is useless and the file is deleted. On a headless server, `ssh -L 8081:localhost:8081 server` reaches the wizard; the listener is deliberately not bound to every interface by default, because Docker-published ports bypass host firewalls.
+**Setup token.** Each start in setup mode generates a random token, logs a URL `http://localhost:8571/setup?token=…` (`docker compose logs gateway`) and writes it to `setup-token` next to the database (mode 600). The token is kept in memory only, so a restart replaces it. Opening the URL exchanges the token for a setup cookie (host-only, `HttpOnly`, `SameSite=Strict`) and redirects to a URL without the token. The token is not a password: once setup finishes it is useless and the file is deleted. On a headless server, `ssh -L 8571:localhost:8571 server` reaches the wizard; the listener is deliberately not bound to every interface by default, because Docker-published ports bypass host firewalls.
 
 **The wizard** asks for one thing, the **protected zone**: the domain whose subdomains the gateway protects, e.g. `h.example.com`. From it, it derives RP ID and cookie domain (the zone), the auth host (`auth.<zone>`), the admin host (`admin.<zone>`) and the site name. Each can be overridden under *Advanced*. The session cookie never reaches hosts outside the zone (`www.example.com`, other services on the same Traefik). With an existing Traefik they are left alone unless their router carries the middleware; on the bundled stack every router does, so each needs a scope (it then signs in by handoff, see *Hosts outside the zone*) or a place on the public list. A choice under the zone keeps the session cookie on the sign-in host instead of sharing it across the zone (see *No shared zone*); the cookie domain is then the auth host. The wizard also asks for:
 
@@ -185,7 +185,7 @@ Pages: people (the dashboard: a sortable table of accounts by status, name, last
 
 ### Break-glass LAN admin
 
-`ADMIN_LAN_ENABLED` (default true) keeps the password-protected admin UI on :8081, published on `ADMIN_LAN_BIND`. The password is `ADMIN_PASSWORD`, or else the one set in the setup wizard (stored as an scrypt hash); with neither, the listener does not start. Docker-published ports bypass ufw/firewalld INPUT rules, so bind it to a LAN address. It shares the pages, CSRF and Origin checks and audit log (actor `lan`), skips passkey step-up, and its sessions are stored server-side (12 h).
+`ADMIN_LAN_ENABLED` (default true) keeps the password-protected admin UI on :8571, published on `ADMIN_LAN_BIND` and `ADMIN_LAN_PORT`. The password is `ADMIN_PASSWORD`, or else the one set in the setup wizard (stored as an scrypt hash); with neither, the listener does not start. Docker-published ports bypass ufw/firewalld INPUT rules, so bind it to a LAN address. It shares the pages, CSRF and Origin checks and audit log (actor `lan`), skips passkey step-up, and its sessions are stored server-side (12 h).
 
 ### CLI
 

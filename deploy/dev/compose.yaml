@@ -1,5 +1,5 @@
 # Dev stack on *.pk.test with a local CA. Browser maps *.pk.test and *.other.test
-# (outside the zone: signs in by handoff) -> 127.0.0.1:8443.
+# (outside the zone: signs in by handoff) -> 127.0.0.1:8573.
 name: pkdev
 
 services:
@@ -22,7 +22,7 @@ services:
       - --entrypoints.traefik.address=:8080
       # A second public-facing entrypoint without the gate, to exercise lint.
       - --entrypoints.plain.address=:8000
-    ports: ["127.0.0.1:8443:443"]
+    ports: ["127.0.0.1:8573:443"]
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock:ro
       - dynamic:/etc/traefik/dynamic
@@ -57,7 +57,7 @@ services:
       - ./config.toml:/config/config.toml:ro
       - ./certs/ca.crt:/certs/ca.crt:ro
       - dynamic:/traefik-dynamic
-    ports: ["127.0.0.1:8081:8081"]
+    ports: ["127.0.0.1:8574:8571"]
     networks: [pkdev]
 
   grafana:

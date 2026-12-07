@@ -10,9 +10,9 @@ uv run playwright install chromium
 uv run pytest
 ```
 
-The dev stack serves `*.pk.test` on `127.0.0.1:8443` (Chromium is pointed at it with
+The dev stack serves `*.pk.test` on `127.0.0.1:8573` (Chromium is pointed at it with
 host-resolver rules and an SPKI pin; dev certs are git-ignored), the 443 admin at
-`admin.pk.test`, and the LAN admin on `127.0.0.1:8081` (password `devpass`). It includes
+`admin.pk.test`, and the LAN admin on `127.0.0.1:8574` (password `devpass`). It includes
 deliberately misconfigured routers so lint has something to find. Unit tests run without
 it (a software authenticator drives real WebAuthn verification); `tests/test_e2e.py`
 needs it and is skipped otherwise.

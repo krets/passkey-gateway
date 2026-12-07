@@ -63,6 +63,7 @@ services:
       GATEWAY_DEFAULT_MAX_PASSKEYS: ${GATEWAY_DEFAULT_MAX_PASSKEYS:-2}
       ADMIN_LAN_ENABLED: ${ADMIN_LAN_ENABLED:-true}
       ADMIN_PASSWORD: ${ADMIN_PASSWORD:-}
+      ADMIN_LAN_LISTEN: 0.0.0.0:${ADMIN_LAN_PORT:-8571}
       # Optional: for a Traefik that uses providers.file instead of Docker labels.
       TRAEFIK_DYNAMIC_DIR: ${TRAEFIK_DYNAMIC_DIR:-}
       GATEWAY_INTERNAL_HOST: ${GATEWAY_INTERNAL_HOST:-passkey-gateway}
@@ -78,7 +79,7 @@ services:
     # LAN break-glass admin UI. Docker-published ports bypass ufw/firewalld INPUT
     # rules, so bind to a LAN address rather than relying on the host firewall.
     ports:
-      - "${ADMIN_LAN_BIND:-127.0.0.1}:8081:8081"
+      - "${ADMIN_LAN_BIND:-127.0.0.1}:${ADMIN_LAN_PORT:-8571}:${ADMIN_LAN_PORT:-8571}"
     labels:
       # Router names are prefixed: a shared Traefik may already have an "auth" router.
       - traefik.enable=true

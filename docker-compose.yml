@@ -97,6 +97,7 @@ services:
       GATEWAY_DEFAULT_MAX_PASSKEYS: ${GATEWAY_DEFAULT_MAX_PASSKEYS:-2}
       ADMIN_LAN_ENABLED: ${ADMIN_LAN_ENABLED:-true}
       ADMIN_PASSWORD: ${ADMIN_PASSWORD:-}
+      ADMIN_LAN_LISTEN: 0.0.0.0:${ADMIN_LAN_PORT:-8571}
       # The gateway writes its Traefik routes here, matching the resolvers above.
       TRAEFIK_DYNAMIC_DIR: /traefik-dynamic
       GATEWAY_INTERNAL_HOST: ${GATEWAY_INTERNAL_HOST:-gateway}
@@ -113,7 +114,7 @@ services:
     # LAN break-glass admin UI. Docker-published ports bypass ufw/firewalld INPUT
     # rules, so bind to a LAN address rather than relying on the host firewall.
     ports:
-      - "${ADMIN_LAN_BIND:-127.0.0.1}:8081:8081"
+      - "${ADMIN_LAN_BIND:-127.0.0.1}:${ADMIN_LAN_PORT:-8571}:${ADMIN_LAN_PORT:-8571}"
     networks: [edge]
 
 volumes:

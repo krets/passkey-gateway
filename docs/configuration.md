@@ -26,8 +26,9 @@ wizard instead (see [deploy.md](deploy.md#first-start-and-the-setup-wizard)).
 | `GATEWAY_SELF_INVITES` | `true` | signed-in people may invite another passkey of their own |
 | `GATEWAY_SELF_INVITE_MINUTES` | `15` | lifetime of a self-service invite link |
 | `GATEWAY_DEFAULT_MAX_PASSKEYS` | `2` | default passkey limit for new accounts |
-| `ADMIN_LAN_ENABLED` | `true` | break-glass LAN listener on :8081 |
+| `ADMIN_LAN_ENABLED` | `true` | break-glass LAN listener |
 | `ADMIN_LAN_BIND` | `127.0.0.1` | host address the LAN port is published on (compose) |
+| `ADMIN_LAN_PORT` | `8571` | port the LAN admin listens and is published on (compose) |
 | `ADMIN_PASSWORD` | — | LAN admin password; overrides the one set in setup. With neither, the LAN admin does not start |
 | `TRUSTED_PROXIES` | none (compose: `172.16.0.0/12`) | CIDRs whose forwarding headers are believed |
 | `TRAEFIK_API_URL` | off (compose: `http://traefik:8080`; external: what the wizard found) | discovery source |

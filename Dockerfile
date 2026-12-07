@@ -8,6 +8,6 @@ RUN printf '#!/bin/sh\nexec python -m gateway.cli "$@"\n' > /usr/local/bin/gatew
  && chmod +x /usr/local/bin/gatewayctl
 ENV PATH=/app/.venv/bin:$PATH PYTHONUNBUFFERED=1
 VOLUME /data
-EXPOSE 8080 8081 8082
+EXPOSE 8080 8082 8571
 HEALTHCHECK --interval=30s --timeout=3s --start-period=30s --start-interval=1s CMD python -c "import urllib.request;urllib.request.urlopen('http://127.0.0.1:8080/healthz')"
 CMD ["python", "-m", "gateway"]

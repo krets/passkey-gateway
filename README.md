@@ -35,7 +35,7 @@ approval by pairing code is optional.
             ┌──────────────────────── gateway ─────┴───────────────┐
             │ :8080  /verify + passkey pages on GATEWAY_AUTH_HOST  │
             │ :8082  admin UI on GATEWAY_ADMIN_HOST (via Traefik)  │
-            │ :8081  break-glass LAN admin (optional, password)    │
+            │ :8571  break-glass LAN admin (optional, password)    │
             │ SQLite: accounts, invites, passkeys, sessions, admin │
             │ scopes, public list, discovered routers, audit log   │
             └──────────────────────────────────────────────────────┘

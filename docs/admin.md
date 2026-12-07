@@ -19,9 +19,10 @@
   patterns, revoking anything, or changing the public list needs another assertion if the
   last one is older than 5 minutes. The app enforces all of this itself, so it stays
   closed even if the middleware is missing.
-- **Break-glass LAN admin** on `:8081` (`ADMIN_LAN_ENABLED`, default on), password
-  `ADMIN_PASSWORD`, published on `ADMIN_LAN_BIND` (default `127.0.0.1`). Docker-published
-  ports bypass ufw/firewalld INPUT rules, so bind to a LAN address. Its actions are
+- **Break-glass LAN admin** on `:8571` (`ADMIN_LAN_ENABLED`, default on), password
+  `ADMIN_PASSWORD`, published on `ADMIN_LAN_BIND` (default `127.0.0.1`) and
+  `ADMIN_LAN_PORT` (default `8571`). Docker-published ports bypass ufw/firewalld INPUT
+  rules, so bind to a LAN address. Its actions are
   audited as actor `lan`. Disable it once 443 admin works if you do not want a password
   path at all.
 - **CLI**, `docker compose exec gateway gatewayctl ...`: talks to the DB directly, opens

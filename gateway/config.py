@@ -55,7 +55,7 @@ class Config:
     admin_max: int = 3600
     stepup_window: int = 300
     admin_lan_enabled: bool = True
-    admin_lan_listen: tuple[str, int] = ("0.0.0.0", 8081)
+    admin_lan_listen: tuple[str, int] = ("0.0.0.0", 8571)
     admin_password: str = ""
     trusted_proxies: list = field(default_factory=list)
     traefik_api_url: str = ""
@@ -274,7 +274,7 @@ def from_env(env: dict[str, str] | None = None) -> Config:
         admin_max=int(float(g("ADMIN_MAX_MINUTES", "60")) * 60),
         stepup_window=int(g("ADMIN_STEPUP_SECONDS", "300")),
         admin_lan_enabled=_bool(env.get("ADMIN_LAN_ENABLED"), True),
-        admin_lan_listen=_listen(g("ADMIN_LAN_LISTEN"), ("0.0.0.0", 8081)),
+        admin_lan_listen=_listen(g("ADMIN_LAN_LISTEN"), ("0.0.0.0", 8571)),
         admin_password=env.get("ADMIN_PASSWORD", ""),
         trusted_proxies=parse_networks(g("TRUSTED_PROXIES")),
         traefik_api_url=g("TRAEFIK_API_URL").rstrip("/"),

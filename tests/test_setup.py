@@ -12,7 +12,7 @@ from gateway.store import Store
 
 from .test_cli import redeem
 
-LAN = "http://localhost:8081"
+LAN = "http://localhost:8571"
 TOKEN = "setup-token-for-tests"
 
 

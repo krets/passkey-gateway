@@ -45,7 +45,7 @@ def test_documented_gateway_env_vars_are_forwarded():
     section = section[:section.index("\n## ")]
     documented = set(re.findall(r"`([A-Z][A-Z0-9_]+)`", section))
     # Host/Traefik-only settings, or internal container path fixed by volume mounts.
-    non_gateway = {"ADMIN_LAN_BIND", "GATEWAY_DB", "TRAEFIK_ACME_EMAIL", "TRAEFIK_DNS_PROVIDER",
+    non_gateway = {"ADMIN_LAN_BIND", "ADMIN_LAN_PORT", "GATEWAY_DB", "TRAEFIK_ACME_EMAIL", "TRAEFIK_DNS_PROVIDER",
                    "TRAEFIK_ACME_CA_SERVER", "CF_DNS_API_TOKEN"}
     forwarded = gateway_env("docker-compose.yml")
     assert (documented - non_gateway) <= forwarded
