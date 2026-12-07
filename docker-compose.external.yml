@@ -21,7 +21,7 @@
 # PROTECT_MODE=entrypoint instead expects the middleware on the whole entrypoint
 # (--entrypoints.<ep>.http.middlewares=passkey-auth@docker), like the full stack.
 #
-# See README: "Using an existing Traefik". The project name matches
+# See docs/existing-traefik.md. The project name matches
 # docker-compose.yml, so switching between the two keeps the gateway's database.
 name: edge
 

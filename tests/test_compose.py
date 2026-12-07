@@ -39,9 +39,9 @@ def test_both_compose_files_give_the_gateway_the_same_settings():
 
 
 def test_documented_gateway_env_vars_are_forwarded():
-    """Every gateway setting in README's Environment reference reaches the container."""
-    readme = (ROOT / "README.md").read_text(encoding="utf-8")
-    section = readme[readme.index("## Environment reference"):]
+    """Every gateway setting in docs/configuration.md reaches the container."""
+    doc = (ROOT / "docs/configuration.md").read_text(encoding="utf-8")
+    section = doc[doc.index("## Environment reference"):]
     section = section[:section.index("\n## ")]
     documented = set(re.findall(r"`([A-Z][A-Z0-9_]+)`", section))
     # Host/Traefik-only settings, or internal container path fixed by volume mounts.

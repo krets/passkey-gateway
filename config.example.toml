@@ -1,5 +1,5 @@
 # Optional bootstrap seed, mounted at /config/config.toml. Copy to config.toml
-# (gitignored). Hosts outside GATEWAY_COOKIE_DOMAIN sign in by handoff (see README).
+# (gitignored). Hosts outside GATEWAY_COOKIE_DOMAIN sign in by handoff (see docs/outside-zone.md).
 
 # Hosts (or URL paths on them) that are not session-checked. The auth host is always public.
 [public]
