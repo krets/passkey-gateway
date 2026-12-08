@@ -840,32 +840,34 @@ including this browser. Passkeys stay valid; everyone signs in again.</p>{revoke
 <td>{'synced' if c['backed_up'] else 'device-bound'}</td><td>{status}</td>
 <td title='{fmt_date(c['last_used_at'])}'>{stale_badge(c['last_used_at'] or c['approved_at']) if c['status'] == 'approved' else ''}{ago(c['last_used_at'])}</td>
 <td class=num>{c['sessions']}</td><td class=acts><div class=row>{acts}</div></td></tr>""")
-        passkeys = (f"""<h2>Passkeys</h2><div class='card flush scroll'><table class=devices>
-<tr><th>Name</th><th>Type</th><th>Status</th><th>Last login</th><th class=num>Sessions</th>
-<th class=acts>Actions</th></tr>{''.join(rows)}</table></div>""" if rows else "")
+        passkeys = (f"""<section class='panel mb'><div class=panel-head><h2>Passkeys</h2></div>
+<div class='table-scroll'><table class=devices>
+<thead><tr><th>Name</th><th>Type</th><th>Status</th><th>Last login</th><th class=num>Sessions</th>
+<th class=acts>Actions</th></tr></thead><tbody>{''.join(rows)}</tbody></table></div></section>""" if rows else "")
 
         invite_rows = "".join(f"""<tr><td>{escape(i['created_by'])}</td>
 <td title='{fmt_date(i['expires_at'])}' class='{'soon' if i['expires_at'] - t < SOON else ''}'>in {left(i['expires_at'] - t)}</td>
 <td class=acts>{button(ctx, f"/invites/{i['id']}/cancel", "Cancel invite", back=here,
                        confirm="Cancel this invite link? It stops working at once.")}</td></tr>"""
                               for i in p["invites"])
-        invites = (f"""<h2>Open invites</h2><div class='card flush scroll'><table class=devices>
-<tr><th>Created by</th><th>Expires</th><th class=acts>Actions</th></tr>{invite_rows}</table></div>"""
+        invites = (f"""<section class='panel mb'><div class=panel-head><h2>Open invites</h2></div>
+<div class='table-scroll'><table class=devices>
+<thead><tr><th>Created by</th><th>Expires</th><th class=acts>Actions</th></tr></thead><tbody>{invite_rows}</tbody></table></div></section>"""
                    if invite_rows else "")
         empty = ""
         if not p["live_keys"] and not p["invites"]:
             new = (button(ctx, f"/accounts/{pid}/invite", "New invite link", back=here, stepup=star,
                           disabled=a.invite_blocked) if a.invite else "")
-            empty = f"<div class='row empty'><p class=muted>No passkeys and no open invite.</p>{new}</div>"
+            empty = f"<div class='card mb'><div class='row empty'><p class=instr>No passkeys and no open invite.</p>{new}</div></div>"
 
         entries = store.audit_log(person=pid, limit=20)
         arows = "".join(f"""<tr><td title='{fmt_date(e['at'])}'>{fmt_time(e['at'])}</td><td>{escape(e['actor'])}</td>
 <td>{escape(e['action'])}</td><td><pre class=diff>{escape(e['before'] or '')}{' → ' if e['before'] and e['after'] else ''}{escape(e['after'] or '')}</pre></td></tr>"""
                         for e in entries)
-        activity = (f"""<div class='row between'><h2>Activity</h2><a href='/audit?person={pid}'>Full audit log for {name}</a></div>
-<div class='card flush scroll'>{f"<table><tr><th>When</th><th>Actor</th><th>Action</th><th>Change</th></tr>{arows}</table>" if arows
-                                else "<p class=muted>No entries.</p>"}</div>""")
-        return tab_crumb, (f"<div class=person-page>{head}<div class=card>{summary}</div>{passkeys}{invites}"
+        activity = (f"""<section class=panel><div class=panel-head><h2>Activity</h2><a class=head-link href='/audit?person={pid}'>Full audit log for {name}</a></div>
+<div class='table-scroll'>{f"<table><thead><tr><th>When</th><th>Actor</th><th>Action</th><th>Change</th></tr></thead><tbody>{arows}</tbody></table>" if arows
+                                 else "<p class=muted>No entries.</p>"}</div></section>""")
+        return tab_crumb, (f"<div class=person-page>{head}<section class='panel mb'><div class=panel-head><h2>Account details</h2></div><div class=panel-body>{summary}</div></section>{passkeys}{invites}"
                            f"{empty}{activity}</div>{edit_dialog(ctx, here)}")
 
     # Services: one row per host, in sections by what it takes to get in. Problems first.
@@ -1000,7 +1002,7 @@ Hosts Traefik does not route are not listed. Hover a router for its rule.</p><di
 {table}"""
 
     def pattern_form(ctx: Ctx, back: str, action: str, fields: dict, with_scope: bool,
-                     matches: str = "") -> str:
+                     matches: str = "", cls: str = "card") -> str:
         scope_input = (f"<div><label>Scope</label><input name=scope required "
                        f"value='{escape(fields.get('scope', ''))}' placeholder=grafana></div>"
                        if with_scope else "")
@@ -1009,7 +1011,7 @@ Hosts Traefik does not route are not listed. Hover a router for its rule.</p><di
     placeholder='app.example.com'></div></div>
 <div class='row mt'><button name=op value=preview>Preview matches</button><button name=op value=save>Save</button></div>
 {matches}"""
-        return form(ctx, action, inner, back=back, cls="card", stepup="save")
+        return form(ctx, action, inner, back=back, cls=cls, stepup="save")
 
     def prefill(qp) -> dict:
         """A pattern or scope handed over in the query string, e.g. from the Services page."""
@@ -1070,17 +1072,18 @@ Hosts Traefik does not route are not listed. Hover a router for its rule.</p><di
         rows = "".join(bodies)
         head = """<div class=tab-head><h1>Scopes</h1><p class='muted intro'>A scope is a named set of host patterns. A protected host lets in anyone
 holding a scope that matches it; give people scopes on the People page.</p><div class=tab-acts><a class='btn small' href='#add'>New scope</a></div></div>"""
-        return head, f"""<details class=help><summary>Hosts no pattern matches, and hosts outside the zone</summary>
+        return head, f"""<section class='panel mb'><div class=panel-head><h2>Scope patterns</h2></div>
+<div class=panel-note><details class=help><summary>Hosts no pattern matches, and hosts outside the zone</summary>
 <p class=muted>{zone_note} <code>*</code> itself is built in and needs no patterns. {outside_note},
 and only once a pattern here matches it. A pattern also lets the auth host send signed-in people
 on to every host it matches, so keep patterns for outside hosts narrow (a regex such as
-<code>^.*$</code> would match any site).</p></details>
-<div class='card flush scroll'><table class=scopes><thead><tr><th>Pattern</th><th>Kind</th>
+<code>^.*$</code> would match any site).</p></details></div>
+<div class=table-scroll><table class=scopes><thead><tr><th>Pattern</th><th>Kind</th>
 <th>Matches now</th><th class=acts><span class=sr>Actions</span></th></tr></thead>
-{rows}</table>{"" if by_scope else f"<p class=muted>No scope patterns yet: {empty}</p>"}</div>
-<h2 id=add>Add a scope or pattern</h2>
-<p class=muted>A new scope name creates the scope; an existing one adds the pattern to it.</p>
-{PATTERN_HELP}{pattern_form(ctx, '/scopes', '/scopes', fields or prefill(qp), True, matches)}"""
+{rows}</table>{"" if by_scope else f"<p class=muted>No scope patterns yet: {empty}</p>"}</div></section>
+<section class=panel id=add><div class=panel-head><h2>Add a scope or pattern</h2></div>
+<div class=panel-body><p class=muted>A new scope name creates the scope; an existing one adds the pattern to it.</p>
+{PATTERN_HELP}{pattern_form(ctx, '/scopes', '/scopes', fields or prefill(qp), True, matches, cls='')}</div></section>"""
 
     def public_list(ctx: Ctx, qp, fields: dict | None = None, matches: str = "") -> tuple[str, str]:
         rows = "".join(f"""<tr><td><code>{escape(r['pattern'])}</code></td><td>{r['kind']}</td>
@@ -1089,13 +1092,14 @@ on to every host it matches, so keep patterns for outside hosts narrow (a regex 
                        for r in store.public_patterns())
         head = """<div class=tab-head><h1>Public access</h1><p class='muted intro'>Hosts and paths anyone can reach without signing in. They still pass
 through the gateway, which strips its cookies and spoofed identity headers before the backend.</p><div class=tab-acts><a class='btn small' href='#add'>Make a host public</a></div></div>"""
-        return head, f"""<div class='card flush scroll'><table class=public-rules><thead><tr><th>Pattern</th><th>Kind</th><th class=acts><span class=sr>Actions</span></th></tr></thead>
-<tbody>{rows or "<tr><td colspan=3 class=muted>Nothing is public.</td></tr>"}</tbody></table></div>
-<h2 id=add>Add a public host or path</h2>
-<p class=muted>A path on an exact or wildcard host leaves only that path open:
+        return head, f"""<section class='panel mb'><div class=panel-head><h2>Public hosts &amp; paths</h2></div>
+<div class=table-scroll><table class=public-rules><thead><tr><th>Pattern</th><th>Kind</th><th class=acts><span class=sr>Actions</span></th></tr></thead>
+<tbody>{rows or "<tr><td colspan=3 class=muted>Nothing is public.</td></tr>"}</tbody></table></div></section>
+<section class=panel id=add><div class=panel-head><h2>Add a public host or path</h2></div>
+<div class=panel-body><p class=muted>A path on an exact or wildcard host leaves only that path open:
 <code>app.example.com/healthz</code> (exact), <code>app.example.com/api/*</code> (under
 <code>/api/</code>) or <code>n8n.example.com/webhook*</code> (prefix).</p>
-{PATTERN_HELP}{pattern_form(ctx, '/public', '/public', fields or prefill(qp), False, matches)}"""
+{PATTERN_HELP}{pattern_form(ctx, '/public', '/public', fields or prefill(qp), False, matches, cls='')}</div></section>"""
 
     def audit_page(ctx: Ctx, qp, fields: dict | None = None) -> tuple[str, str]:
         hours = qp.get("hours", "")

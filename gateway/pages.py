@@ -110,13 +110,13 @@ def login_page(site: str, signed_in_as: str | None, admin_url: str | None = None
   <p>Signed in as <strong>{escape(signed_in_as)}</strong>. Your services will let you straight
   in from this browser.</p>
 </div>""", narrow=True, header=topbar(site, admin_url))
-    switch = (f"<p class=muted>Signed in as <strong>{escape(switching_from)}</strong>. "
+    switch = (f"<p class=instr>Signed in as <strong>{escape(switching_from)}</strong>. "
               "Choose a different passkey to continue.</p>" if switching_from else "")
     return page(f"Sign in · {site}", f"""
 <div class=card>
   <h1>{escape(site)}</h1>{switch}
   <button id=go class=primary>Sign in with passkey</button>
-  <div id=pending hidden><p class=muted>This passkey is waiting for approval. Give the admin this code:</p>
+  <div id=pending hidden><p class=instr>This passkey is waiting for approval. Give the admin this code:</p>
     <div class=code id=pcode></div></div>
   <div id=err class=err></div>
 </div>""", narrow=True, scripts=("webauthn.js", "login.js"))
@@ -127,7 +127,7 @@ def enroll_page(site: str) -> str:
 <div class=card>
   <h1>Set up a passkey</h1>
   <div id=form>
-    <p class=muted>Create a passkey for {escape(site)} on this device.
+    <p class=instr>Create a passkey for {escape(site)} on this device.
       This link works once.</p>
     <label for=label>Device name (optional)</label>
     <input id=label maxlength=60 placeholder="e.g. Pixel 9, MacBook">
@@ -136,7 +136,7 @@ def enroll_page(site: str) -> str:
   <div id=done hidden>
     <p>Passkey created. Send the admin this pairing code so they can approve it:</p>
     <div class=code id=pcode></div>
-    <p class=muted>After approval, sign in at <a href="/">{escape(site)}</a>.</p>
+    <p class=instr>After approval, sign in at <a href="/">{escape(site)}</a>.</p>
   </div>
   <div id=ready hidden>
     <p>Passkey created. You are signed in and ready to go.</p>
@@ -170,15 +170,15 @@ def account_page(site: str, acct, ident, creds, invites, used: int, cap: int, bl
         f"<td class=acts><button class='small danger' data-cancel={i['id']}>Cancel</button></td></tr>"
         for i in invites)
     approval = " The admin then approves it with the code it shows." if require_approval else ""
-    add = (f"<p class=muted>{escape(blocked)}</p>" if blocked else f"""
-<p class=muted>Adding a passkey makes a one-time link that works for {ttl_minutes} minutes.
+    add = (f"<p class=instr>{escape(blocked)}</p>" if blocked else f"""
+<p class=instr>Adding a passkey makes a one-time link that works for {ttl_minutes} minutes.
 Open it on the new device (or send it to yourself) and create the passkey there.{approval}</p>
 <button id=add class=primary>Add a passkey</button>""")
     return page(f"Your passkeys · {site}", f"""
 <div class='card mid'>
   <h1>Your passkeys</h1>
   <p class=muted>Signed in as <strong>{escape(acct['name'])}</strong> · {used} of {cap} passkey slots used</p>
-  <p class=muted>Lost a device? Revoke its passkey here. The passkey you are signed in with
+  <p class=instr>Lost a device? Revoke its passkey here. The passkey you are signed in with
   can only be revoked from another one.</p>
   <div class=table-wrap><table class=account-keys><thead><tr><th>Passkey</th><th>Kind</th><th>Last sign-in</th><th class=acts><span class=sr>Actions</span></th></tr></thead><tbody>{''.join(rows)}{open_rows}</tbody></table></div>
   <div class=mt>{add}</div>
