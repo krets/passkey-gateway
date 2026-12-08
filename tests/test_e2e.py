@@ -160,7 +160,7 @@ def test_full_lifecycle(browser, admin):
 
     # The landing page points a signed-in person at their passkeys (no admin link without *).
     phone.goto("https://auth.pk.test/")
-    expect(phone.get_by_role("link", name="Your passkeys")).to_be_visible()
+    expect(phone.locator("main").get_by_role("link", name="Your passkeys")).to_be_visible()
     expect(phone.get_by_role("link", name="Admin panel")).to_have_count(0)
 
     # Self-revoke: the phone removes the laptop, but never itself.

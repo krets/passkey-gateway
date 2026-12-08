@@ -11,7 +11,7 @@ GATEWAY_ROUTE_TARGETS, which bounds where a route may point:
 
     containers         single-label names: containers on Traefik's Docker network
     192.168.1.0/24     IP addresses inside this network
-    nas.lan            this hostname, exactly (e.g. host.docker.internal)
+    nas.example.com            this hostname, exactly (e.g. host.docker.internal)
 
 Loopback, link-local (cloud metadata), and the gateway and Traefik themselves
 are refused whatever the list says. Every route is gated: on the bundled stack

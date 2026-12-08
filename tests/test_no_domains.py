@@ -17,10 +17,12 @@ DOMAIN_RE = re.compile(
     rf"(?<![\w.-])((?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+(?:{TLDS}))(?![\w-])", re.I)
 
 # Reserved/documentation names and third-party infrastructure the project
-# legitimately references (image registries, ACME directories, package index).
+# legitimately references (image registries, ACME directories, package index,
+# the font licence's publisher), and Docker's reserved name for the host.
 ALLOWED = re.compile(r"""^(
     (.+\.)?example\.(com|net|org)
-  | localhost
+  | localhost | host\.docker\.internal
+  | (.+\.)?sil\.org
   | (.+\.)?letsencrypt\.org
   | ghcr\.io | docker\.io | (.+\.)?traefik\.io
   | (.+\.)?pythonhosted\.org | pypi\.org

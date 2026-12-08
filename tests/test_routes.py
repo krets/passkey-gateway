@@ -47,7 +47,7 @@ def test_allowed_targets(tmp_path, url, expected):
 
 
 @pytest.mark.parametrize("url,why", [
-    ("http://nas.lan:5000", "not allowed"),               # not listed
+    ("http://nas.example.com:5000", "not allowed"),               # not listed
     ("http://192.168.2.1", "outside"),                    # other network
     ("http://10.0.0.6", "outside"),                       # a bare IP allows only itself
     ("http://127.0.0.1:8080", "never"),                   # Traefik's own loopback
@@ -226,7 +226,7 @@ def test_cli_routes(tmp_path, store, capsys):
     out = capsys.readouterr().out
     assert "pve.example.com" in out and "https://192.168.1.2:8006" in out
     assert "serversTransports" in file_of(cfg)["http"]
-    assert cli.main(["routes", "add", "x.example.com", "http://nas.lan"], env) == 2
+    assert cli.main(["routes", "add", "x.example.com", "http://nas.example.com"], env) == 2
     assert cli.main(["routes", "remove", "pve.example.com"], env) == 0
     assert cli.main(["routes", "remove", "pve.example.com"], env) == 2
     assert [a["action"] for a in store.audit_log(action="route.")] == ["route.remove", "route.add"]

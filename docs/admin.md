@@ -132,7 +132,7 @@ anything else Traefik can reach:
 | `containers` | single-label names: containers on Traefik's Docker network, e.g. `http://grafana:3000` |
 | `host.docker.internal` | ports published on the Docker host, e.g. `http://host.docker.internal:8096` (the bundled Traefik resolves this name) |
 | `192.168.1.0/24` | addresses on that network, e.g. `https://192.168.1.20:8006` |
-| `nas.lan` | that hostname, exactly |
+| `nas.example.com` | that hostname, exactly |
 
 Loopback and link-local addresses, `traefik` and the gateway itself are refused whatever
 the list says. Leave the Docker networks' own ranges out: `containers` covers what is on
