@@ -1,0 +1,20 @@
+<!doctype html><html lang=en><head><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'><meta name=referrer content=no-referrer><title>Your passkeys · Example Homelab</title><link rel=icon href='../gateway/static/favicon.svg' type=image/svg+xml><link rel=stylesheet href='../gateway/static/app.css'><script src='../gateway/static/webauthn.js' defer></script><script src='../gateway/static/copy.js' defer></script><script src='../gateway/static/account.js' defer></script></head><body><header class=topbar><a class=brand href='auth-signed-in.html'><img src=../gateway/static/favicon.svg alt='' width=18 height=18> Example Homelab</a><span class=spacer></span>
+<a href='auth-account.html' class=on aria-current=page>Your passkeys</a><a href='admin-people.html'>Admin panel</a>
+<form method=post action=/logout><button class=linkish>Sign out</button></form></header><main class=''>
+<div class='card mid'>
+  <h1>Your passkeys</h1>
+  <p class=muted>Signed in as <strong>Alice Lindqvist</strong> · 4 of 5 passkey slots used</p>
+  <p class=muted>Lost a device? Revoke its passkey here. The passkey you are signed in with
+  can only be revoked from another one.</p>
+  <div class=table-wrap><table class=account-keys><thead><tr><th>Passkey</th><th>Kind</th><th>Last sign-in</th><th class=acts><span class=sr>Actions</span></th></tr></thead><tbody><tr><td>MacBook Pro <span class='pill ok'>signed in with this one</span></td><td data-label='Kind'>synced</td><td data-label='Last sign-in'>2026-12-08 13:22</td><td class=acts></td></tr><tr><td>YubiKey 5C Nano</td><td data-label='Kind'>this device only</td><td data-label='Last sign-in'>2026-10-24 14:32</td><td class=acts><button class='small danger' data-revoke=49320d4cb40886bf7589809c7482cdcb data-name='YubiKey 5C Nano'>Revoke</button></td></tr><tr><td>iPad Air <span class='pill pending'>waiting for approval</span></td><td data-label='Kind'>synced</td><td data-label='Last sign-in'>never</td><td class=acts><button class='small danger' data-revoke=a03e29d392444d23048ad70a3ef4784c data-name='iPad Air'>Revoke</button></td></tr><tr><td>invite link</td><td data-label='Expires'>2026-12-09 07:32</td><td data-label='Last sign-in'>—</td><td class=acts><button class='small danger' data-cancel=5>Cancel</button></td></tr></tbody></table></div>
+  <div class=mt>
+<p class=muted>Adding a passkey makes a one-time link that works for 15 minutes.
+Open it on the new device (or send it to yourself) and create the passkey there. The admin then approves it with the code it shows.</p>
+<button id=add class=primary>Add a passkey</button></div>
+  <div id=newinvite hidden>
+    <p>Open this link on the new device. It works once, for 15 minutes:</p>
+    <div class=linkrow><div class=link id=newlink></div>
+    <button class=copybtn type=button data-copy=newlink aria-label='Copy link' title='Copy link'><svg class=ic-copy viewBox='0 0 24 24' fill=none stroke=currentColor stroke-width=2 stroke-linecap=round stroke-linejoin=round aria-hidden=true><rect x=9 y=9 width=13 height=13 rx=2 /><path d='M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1'/></svg><svg class=ic-ok viewBox='0 0 24 24' fill=none stroke=currentColor stroke-width=2.2 stroke-linecap=round stroke-linejoin=round aria-hidden=true><path d='M20 6 9 17l-5-5'/></svg></button></div>
+  </div>
+  <div id=err class=err></div>
+</div></main></body></html>

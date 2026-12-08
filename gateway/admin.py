@@ -397,7 +397,8 @@ def create_app(cfg: Config, store: Store, mode: str = "web") -> Starlette:
                               f"<span class=sr> {escape(', '.join(issues))}</span></span>")
                              if issues else ""}
 
-    def chrome(ctx: Ctx, current: str, body: str, shown: str = "", status: int = 200) -> HTMLResponse:
+    def chrome(ctx: Ctx, current: str, body: str, shown: str = "", status: int = 200,
+               *, head: str = "") -> HTMLResponse:
         counts = tab_counts()
         nav = "".join(f"<a href='{href}'{' class=on aria-current=page' if href == current else ''}>"
                       f"{label}{counts.get(href, '')}</a>" for href, label in TABS)
@@ -410,7 +411,7 @@ def create_app(cfg: Config, store: Store, mode: str = "web") -> Starlette:
         return html(f"""<header class=adminbar><div><a class=brand href=/><img src=/static/favicon.svg alt='' width=18 height=18> {escape(site)}
 <span class=muted>· passkey gateway admin <span title=Version>v{__version__}</span></span></a><div class=muted>{identity()}</div></div>
 <span class=spacer></span><span class=muted>{who}</span>{signout}</header>
-<nav aria-label=Admin>{nav}</nav>
+<nav aria-label=Admin>{nav}</nav>{head}
 <div id=err class=err></div>{shown}{body}""", status,
                     title=f"{tab} · {admin_title}" if tab else admin_title,
                     meta={"csrf": ctx.csrf, "stepup-remaining": str(ctx.remaining),
@@ -422,7 +423,7 @@ def create_app(cfg: Config, store: Store, mode: str = "web") -> Starlette:
 <p class=muted>{escape(site)} · {identity()}</p>
 <form method=post action=/login>
   <label for=pw>Admin password</label><input id=pw type=password name=password autofocus>
-  <br><br><button class=primary>Sign in</button>
+  <button class='primary mt-lg'>Sign in</button>
 </form><div class=err>{escape(error)}</div></div>""", 401 if error else 200, narrow=True, scripts=())
 
     def enter_page(ident: Identity) -> HTMLResponse:
@@ -716,7 +717,7 @@ Confirm with your passkey to open the admin panel.</p>
 from their own page.</p><button class='primary auto'>Create invite</button>""",
                     back="/", cls="", stepup="star")
 
-    def dashboard(ctx: Ctx, qp, fields: dict | None = None) -> str:
+    def dashboard(ctx: Ctx, qp, fields: dict | None = None) -> tuple[str, str]:
         key, direction, q = list_state(qp)
         list_q = list_query(key, direction, q)
         people = load_people()
@@ -756,12 +757,13 @@ from their own page.</p><button class='primary auto'>Create invite</button>""",
         if pending:
             items = "".join(f"""<tr><td><a href='/people/{p['id']}'>{escape(p['name'])}</a></td>
 <td>{escape(c['label'] or '—')}</td><td><span class=pcode>{escape(c['pairing_code'])}</span></td>
-<td class=row>{button(ctx, f"/credentials/{c['credential_id'].hex()}/approve", "Approve", back="/",
+<td class=acts><div class=row>{button(ctx, f"/credentials/{c['credential_id'].hex()}/approve", "Approve", back="/",
                       stepup=privileged(p['account']))}
 {button(ctx, f"/credentials/{c['credential_id'].hex()}/reject", "Reject", back="/", danger=True,
-        stepup=True)}</td></tr>""" for p, c in pending)
-            waiting = (f"<div class='card mb attention'><strong>Waiting for approval</strong>"
-                       f"<table>{items}</table></div>")
+        stepup=True)}</div></td></tr>""" for p, c in pending)
+            waiting = (f"<section class='panel mb attention'><div class=panel-head>"
+                       f"<strong>Waiting for approval</strong><span class='pill pending'>{len(pending)} pending</span></div>"
+                       f"<table>{items}</table></section>")
 
         table = (f"""<div class=listbar id=filterbar hidden><input type=search id=filter
   placeholder='Filter by name or scope' aria-label='Filter by name or scope' value='{escape(q)}'
@@ -775,17 +777,17 @@ from their own page.</p><button class='primary auto'>Create invite</button>""",
                  if people else "<p class=muted>No people yet.</p>")
         revoke_all = button(ctx, "/sessions/revoke", "Revoke every session", back="/",
                             danger=True, stepup=True, confirm="Sign every device out, including this one?")
-        return f"""<h1>People</h1>
-<p class='muted intro'>Everyone who can sign in, the scopes each one holds, and invites not yet used.</p>
-{health_banner()}{waiting}
+        head = ("<div class=tab-head><h1>People</h1>"
+                "<p class='muted intro'>Everyone who can sign in, the scopes each one holds, "
+                "and invites not yet used.</p></div>")
+        return head, f"""{health_banner()}{waiting}
 <details class='card mb newinvite'{' open' if fields else ''}><summary>New invite</summary>{new_invite_form(ctx, fields)}</details>
 {table}
 {edit_dialog(ctx, '/')}
-<h2>Danger zone</h2>
-<div class='card dangerzone'><div class='row between'><p>Sign every person out on every device,
-including this browser. Passkeys stay valid; everyone signs in again.</p>{revoke_all}</div></div>"""
+<details class='card dangerzone'><summary>Danger zone</summary><div class='row between'><p>Sign every person out on every device,
+including this browser. Passkeys stay valid; everyone signs in again.</p>{revoke_all}</div></details>"""
 
-    def person_page(ctx: Ctx, qp, pid: int) -> str | None:
+    def person_page(ctx: Ctx, qp, pid: int) -> tuple[str, str] | None:
         found = load_people(pid)
         if not found:
             return None
@@ -798,8 +800,8 @@ including this browser. Passkeys stay valid; everyone signs in again.</p>{revoke
         name = escape(acct["name"])
         admin_pill = " <span class='pill admin'>admin</span>" if acct["admin"] else ""
         word = f"inactive · {st.reason}" if st.key == "inactive" else st.word
-        head = f"""<p class=backlink><a href='/{escape('?' + bq) if bq else ''}'>← People</a></p>
-<div class=person-head {person_data(ctx, p, here)}><h1>{name}</h1>{admin_pill}
+        tab_crumb = f"<div class='tab-head tab-crumb'><p class=backlink><a href='/{escape('?' + bq) if bq else ''}'>← People</a></p></div>"
+        head = f"""<div class=person-head {person_data(ctx, p, here)}><h1>{name}</h1>{admin_pill}
 <span class='state s-{st.key}'>{escape(word)}</span><span class=spacer></span>{person_menu(ctx, p, here)}</div>"""
 
         summary = f"""<dl class=summary>
@@ -863,8 +865,8 @@ including this browser. Passkeys stay valid; everyone signs in again.</p>{revoke
         activity = (f"""<div class='row between'><h2>Activity</h2><a href='/audit?person={pid}'>Full audit log for {name}</a></div>
 <div class='card flush scroll'>{f"<table><tr><th>When</th><th>Actor</th><th>Action</th><th>Change</th></tr>{arows}</table>" if arows
                                 else "<p class=muted>No entries.</p>"}</div>""")
-        return (f"<div class=person-page>{head}<div class=card>{summary}</div>{passkeys}{invites}"
-                f"{empty}{activity}</div>{edit_dialog(ctx, here)}")
+        return tab_crumb, (f"<div class=person-page>{head}<div class=card>{summary}</div>{passkeys}{invites}"
+                           f"{empty}{activity}</div>{edit_dialog(ctx, here)}")
 
     # Services: one row per host, in sections by what it takes to get in. Problems first.
     HOST_SECTIONS = (  # key, heading, short form for the summary line, collapsed
@@ -908,7 +910,7 @@ including this browser. Passkeys stay valid; everyone signs in again.</p>{revoke
         return (f"<div title='{escape(tip)}'><code>{escape(r['name'])}</code> "
                 f"<span class=muted>{escape(eps)}</span>{pills}</div>")
 
-    def services(ctx: Ctx, qp, fields: dict | None = None) -> str:
+    def services(ctx: Ctx, qp, fields: dict | None = None) -> tuple[str, str]:
         show_stale = qp.get("stale") == "1"
         policy = policies.get()
         held = scope_holders()
@@ -985,17 +987,16 @@ including this browser. Passkeys stay valid; everyone signs in again.</p>{revoke
             bodies.append(f"<tbody class='sec{' collapsed' if collapsed else ''}' id=hs-{key}>"
                           f"<tr class=sec-head><th colspan=4 scope=rowgroup>{head}</th></tr>"
                           f"{''.join(rows[key])}</tbody>")
-        toggle = ("<a href='/services'>Hide stale</a>" if show_stale
-                  else "<a href='/services?stale=1'>Show stale</a>")
-        table = (f"""<p class=muted>{len(by_host) + len(unparsed)} hosts: {' · '.join(summary)}</p>
+        toggle = ("<a class='btn small' href='/services'>Hide stale</a>" if show_stale
+                  else "<a class='btn small' href='/services?stale=1'>Show stale</a>")
+        table = (f"""<div class=status-strip><span class=status-total>{len(by_host) + len(unparsed)} hosts</span>{''.join(summary)}</div>
 <div class='card flush scroll'><table class=hosts><thead><tr><th>Host</th><th>Who gets in</th>
 <th>Traefik routers</th><th class=acts><span class=sr>Actions</span></th></tr></thead>
 {''.join(bodies)}</table></div>""" if bodies else
                  "<div class=card><p class=muted>Nothing discovered.</p></div>")
-        return f"""<div class='row between'><h1>Services</h1>{toggle}</div>
-<p class='muted intro'>Every host the Traefik API reports a router for, and who can reach it.
-Hosts Traefik does not route are not listed. Hover a router for its rule.</p>
-<div class='card mb'>{discovery_section()}{checks_section()}</div>
+        head = f"""<div class=tab-head><h1>Services</h1><p class='muted intro'>Every host the Traefik API reports a router for, and who can reach it.
+Hosts Traefik does not route are not listed. Hover a router for its rule.</p><div class=tab-acts>{toggle}</div></div>"""
+        return head, f"""<div class='card flush mb diag-panel'><div class=diag-block>{discovery_section()}</div><div class=diag-block>{checks_section()}</div></div>
 {table}"""
 
     def pattern_form(ctx: Ctx, back: str, action: str, fields: dict, with_scope: bool,
@@ -1005,8 +1006,8 @@ Hosts Traefik does not route are not listed. Hover a router for its rule.</p>
                        if with_scope else "")
         inner = f"""<div class=grid>{scope_input}
   <div><label>Pattern</label><input name=pattern required value='{escape(fields.get('pattern', ''))}'
-    placeholder='app.example.com'></div></div><br>
-<div class=row><button name=op value=preview>Preview matches</button><button name=op value=save>Save</button></div>
+    placeholder='app.example.com'></div></div>
+<div class='row mt'><button name=op value=preview>Preview matches</button><button name=op value=save>Save</button></div>
 {matches}"""
         return form(ctx, action, inner, back=back, cls="card", stepup="save")
 
@@ -1019,7 +1020,7 @@ Hosts Traefik does not route are not listed. Hover a router for its rule.</p>
 <code>**.media.example.com</code> one or more labels · <code>^regex$</code> anchored regex
 (whole host, case-insensitive).</p></details>"""
 
-    def scopes(ctx: Ctx, qp, fields: dict | None = None, matches: str = "") -> str:
+    def scopes(ctx: Ctx, qp, fields: dict | None = None, matches: str = "") -> tuple[str, str]:
         zone_note = ("The session cookie stays on the sign-in host, so a gated host that "
                      "matches no pattern is closed to everyone, <code>*</code> included."
                      if cfg.host_only else
@@ -1067,10 +1068,9 @@ Hosts Traefik does not route are not listed. Hover a router for its rule.</p>
 <th colspan=4 scope=rowgroup><div class='row between'><span>{escape(scope)} · {people_link(scope, n)}</span>
 {add}</div></th></tr>{rows}</tbody>""")
         rows = "".join(bodies)
-        return f"""<div class='row between'><h1>Scopes</h1><a class=btn href='#add'>New scope</a></div>
-<p class='muted intro'>A scope is a named set of host patterns. A protected host lets in anyone
-holding a scope that matches it; give people scopes on the People page.</p>
-<details class=help><summary>Hosts no pattern matches, and hosts outside the zone</summary>
+        head = """<div class=tab-head><h1>Scopes</h1><p class='muted intro'>A scope is a named set of host patterns. A protected host lets in anyone
+holding a scope that matches it; give people scopes on the People page.</p><div class=tab-acts><a class='btn small' href='#add'>New scope</a></div></div>"""
+        return head, f"""<details class=help><summary>Hosts no pattern matches, and hosts outside the zone</summary>
 <p class=muted>{zone_note} <code>*</code> itself is built in and needs no patterns. {outside_note},
 and only once a pattern here matches it. A pattern also lets the auth host send signed-in people
 on to every host it matches, so keep patterns for outside hosts narrow (a regex such as
@@ -1082,23 +1082,22 @@ on to every host it matches, so keep patterns for outside hosts narrow (a regex 
 <p class=muted>A new scope name creates the scope; an existing one adds the pattern to it.</p>
 {PATTERN_HELP}{pattern_form(ctx, '/scopes', '/scopes', fields or prefill(qp), True, matches)}"""
 
-    def public_list(ctx: Ctx, qp, fields: dict | None = None, matches: str = "") -> str:
+    def public_list(ctx: Ctx, qp, fields: dict | None = None, matches: str = "") -> tuple[str, str]:
         rows = "".join(f"""<tr><td><code>{escape(r['pattern'])}</code></td><td>{r['kind']}</td>
-<td>{form(ctx, '/public/remove', f"<input type=hidden name=pattern value='{escape(r['pattern'])}'>"
+<td class=acts>{form(ctx, '/public/remove', f"<input type=hidden name=pattern value='{escape(r['pattern'])}'>"
           "<button class='small danger'>Remove</button>", back='/public', stepup='1')}</td></tr>"""
                        for r in store.public_patterns())
-        return f"""<div class='row between'><h1>Public access</h1><a class=btn href='#add'>Make a host public</a></div>
-<p class='muted intro'>Hosts and paths anyone can reach without signing in. They still pass
-through the gateway, which strips its cookies and spoofed identity headers before the backend.</p>
-<div class=card><table><tr><th>Pattern</th><th>Kind</th><th></th></tr>
-{rows or "<tr><td colspan=3 class=muted>Nothing is public.</td></tr>"}</table></div>
+        head = """<div class=tab-head><h1>Public access</h1><p class='muted intro'>Hosts and paths anyone can reach without signing in. They still pass
+through the gateway, which strips its cookies and spoofed identity headers before the backend.</p><div class=tab-acts><a class='btn small' href='#add'>Make a host public</a></div></div>"""
+        return head, f"""<div class='card flush scroll'><table class=public-rules><thead><tr><th>Pattern</th><th>Kind</th><th class=acts><span class=sr>Actions</span></th></tr></thead>
+<tbody>{rows or "<tr><td colspan=3 class=muted>Nothing is public.</td></tr>"}</tbody></table></div>
 <h2 id=add>Add a public host or path</h2>
 <p class=muted>A path on an exact or wildcard host leaves only that path open:
 <code>app.example.com/healthz</code> (exact), <code>app.example.com/api/*</code> (under
 <code>/api/</code>) or <code>n8n.example.com/webhook*</code> (prefix).</p>
 {PATTERN_HELP}{pattern_form(ctx, '/public', '/public', fields or prefill(qp), False, matches)}"""
 
-    def audit_page(ctx: Ctx, qp, fields: dict | None = None) -> str:
+    def audit_page(ctx: Ctx, qp, fields: dict | None = None) -> tuple[str, str]:
         hours = qp.get("hours", "")
         since = now() - int(float(hours) * 3600) if hours.replace(".", "", 1).isdigit() else None
         person = int(qp["person"]) if str(qp.get("person", "")).isdigit() else None
@@ -1115,15 +1114,14 @@ through the gateway, which strips its cookies and spoofed identity headers befor
                    else f"deleted person #{person}")
             scope_note = (f"<p class=muted>Entries about {who} · <a href='/audit'>all entries</a></p>"
                           f"<input type=hidden name=person value={person}>")
-        return f"""<h1>Audit log</h1>
-<p class='muted intro'>Every change made here, on the LAN admin or with <code>gatewayctl</code>.</p>
-<form method=get action=/audit class=filters>{scope_note}
+        head = """<div class=tab-head><h1>Audit log</h1><p class='muted intro'>Every change made here, on the LAN admin or with <code>gatewayctl</code>.</p></div>"""
+        return head, f"""<form method=get action=/audit class=filters>{scope_note}
   <div><label>Actor contains</label><input name=actor value='{escape(qp.get('actor', ''))}'></div>
   <div><label>Action contains</label><input name=action value='{escape(qp.get('action', ''))}'></div>
   <div><label>Last N hours</label><input name=hours value='{escape(hours)}'></div>
   <button>Filter</button></form>
-<div class=card><table><tr><th>When</th><th>Actor</th><th>Action</th><th>Target</th><th>Change</th>
-<th>IP</th><th>Agent</th></tr>{rows or "<tr><td colspan=7 class=muted>No entries.</td></tr>"}</table></div>"""
+<div class='card flush scroll'><table class=audit><thead><tr><th>When</th><th>Actor</th><th>Action</th><th>Target</th><th>Change</th>
+<th>IP</th><th>Agent</th></tr></thead><tbody>{rows or "<tr><td colspan=7 class=muted>No entries.</td></tr>"}</tbody></table></div>"""
 
     RENDER = {"/": dashboard, "/services": services, "/scopes": scopes,
               "/public": public_list, "/audit": audit_page}
@@ -1134,11 +1132,12 @@ through the gateway, which strips its cookies and spoofed identity headers befor
         person no longer exists)."""
         m = PERSON_RE.match(path)
         if m:
-            body = person_page(ctx, qp, int(m.group(1)))
-            if body is not None:
-                return chrome(ctx, "/", body, shown, status)
+            res = person_page(ctx, qp, int(m.group(1)))
+            if res is not None:
+                return chrome(ctx, "/", res[1], shown, status, head=res[0])
             path, qp = "/", {}
-        return chrome(ctx, path, RENDER[path](ctx, qp, fields), shown, status)
+        head, body = RENDER[path](ctx, qp, fields)
+        return chrome(ctx, path, body, shown, status, head=head)
 
     def view(path: str):
         async def handler(request: Request) -> Response:
@@ -1156,11 +1155,11 @@ through the gateway, which strips its cookies and spoofed identity headers befor
         ctx = resolve(request)
         if isinstance(ctx, Response):
             return ctx
-        body = person_page(ctx, request.query_params, request.path_params["id"])
-        if body is None:
-            return chrome(ctx, "/", "<h1>Not found</h1><p>No such person. <a href='/'>← People</a></p>",
-                          status=404)
-        return chrome(ctx, "/", body)
+        res = person_page(ctx, request.query_params, request.path_params["id"])
+        if res is None:
+            return chrome(ctx, "/", "<h1>Not found</h1><p>No such person.</p>", status=404,
+                          head="<div class='tab-head tab-crumb'><p class=backlink><a href='/'>← People</a></p></div>")
+        return chrome(ctx, "/", res[1], head=res[0])
 
     # ---- actions -------------------------------------------------------
 
@@ -1500,7 +1499,8 @@ through the gateway, which strips its cookies and spoofed identity headers befor
                 matches = (f"<p class=mt>{pattern.kind} pattern <code>{escape(pattern.text)}</code>"
                            f" matches these discovered hosts:</p><ul>{items}</ul>")
                 path = "/scopes" if kind == "scope" else "/public"
-                return chrome(ctx, path, render_form(ctx, {}, fields, matches))
+                head, body = render_form(ctx, {}, fields, matches)
+                return chrome(ctx, path, body, head=head)
             if kind == "scope":
                 scope, text = store.add_scope_pattern(fields.get("scope", ""), pattern.text)
                 audit(ctx, "scope.add", scope, after={"scope": scope, "pattern": text})

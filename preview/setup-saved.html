@@ -1,0 +1,26 @@
+<!doctype html><html lang=en><head><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'><meta name=referrer content=no-referrer><title>Gateway setup</title><link rel=icon href='../gateway/static/favicon.svg' type=image/svg+xml><link rel=stylesheet href='../gateway/static/app.css'><script src='../gateway/static/copy.js' defer></script></head><body><main class='mid'><div class=setup-stack>
+<section class='panel panel-ok'>
+<div class=panel-head><span class=step-num>OK</span><h1>Setup saved</h1><span class='pill ok'>restarting</span></div>
+<div class=panel-body><p>Configured endpoints:</p>
+<div class=endpoint-grid>
+<div class=endpoint-cell><span class=kicker>Sign-in host</span><code>https://auth.h.example.com</code></div>
+<div class=endpoint-cell><span class=kicker>Admin panel</span><code>https://admin.h.example.com</code></div>
+</div></div></section>
+<section class=panel><div class=panel-head><span class=step-num>01</span><h2>Traefik</h2></div>
+<div class=panel-body><p>The gateway's routes come from its Docker labels, which read <code>.env</code>. Add these
+lines to it, then run <code>docker compose up -d</code>:</p><pre>GATEWAY_AUTH_HOST=auth.h.example.com
+GATEWAY_ADMIN_HOST=admin.h.example.com
+TRAEFIK_CERT_RESOLVER=letsencrypt</pre>
+<p class=muted>The gateway will read Traefik's API at <code>http://traefik:8080</code> to check your routers.</p><p>Routers on your Traefik that serve the zone without a login, or carry it where it cannot work:</p><ul class=checks><li><code>grafana@docker</code>: grafana.h.example.com is in h.example.com but the router lacks passkey-auth; add the label traefik.http.routers.grafana.middlewares=passkey-auth@docker (append it if the router has middlewares)</li></ul><p class=muted>The passkey link below only works once the sign-in host answers over HTTPS through Traefik.</p></div></section><section class=panel><div class=panel-head><span class=step-num>02</span><h2>First passkey</h2></div>
+<div class=panel-body><p>Once Traefik serves that host, create the passkey for
+<strong>Alice</strong> with this link. It works once, for 7 days, and is
+shown only now, so copy it:</p>
+<div class=linkrow><div class=link id=newlink>https://auth.h.example.com/enroll#omIX17WQtlhUUWkH19Ybjonq9-mD_4fA</div>
+<button class=copybtn type=button data-copy=newlink aria-label='Copy link' title='Copy link'><svg class=ic-copy viewBox='0 0 24 24' fill=none stroke=currentColor stroke-width=2 stroke-linecap=round stroke-linejoin=round aria-hidden=true><rect x=9 y=9 width=13 height=13 rx=2 /><path d='M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1'/></svg><svg class=ic-ok viewBox='0 0 24 24' fill=none stroke=currentColor stroke-width=2.2 stroke-linecap=round stroke-linejoin=round aria-hidden=true><path d='M20 6 9 17l-5-5'/></svg></button></div>
+<p class=muted>Lost it? <code>gatewayctl list-accounts</code> shows the account's id, and
+<code>gatewayctl issue-invite --account &lt;id&gt; --preapprove</code> issues another (run both
+with <code>docker compose exec gateway</code>).</p></div></section><section class=panel><div class=panel-head><span class=step-num>03</span><h2>Checks</h2></div>
+<div class=panel-body><ul class=checks><li><span class='pill ok'>ok</span> wildcard record exists: new services need no DNS record of their own</li><li><span class='pill warning'>warning</span> admin.h.example.com does not exist in DNS: create an A/AAAA or CNAME record</li></ul>
+<p class=muted>After the restart the gateway checks that <code>https://auth.h.example.com</code> reaches
+it, every minute until it does, and logs the outcome (<code>docker compose logs -f gateway</code>).
+<code>docker compose exec gateway gatewayctl check</code> runs the checks at once.</p></div></section></div></main></body></html>

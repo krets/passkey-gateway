@@ -1,0 +1,46 @@
+<!doctype html><html lang=en><head><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'><meta name=referrer content=no-referrer><title>Gateway setup</title><link rel=icon href='../gateway/static/favicon.svg' type=image/svg+xml><link rel=stylesheet href='../gateway/static/app.css'><script src='../gateway/static/copy.js' defer></script></head><body><main class='mid'><header class=setup-head>
+<div class=kicker>Passkey gateway</div>
+<h1>Initial setup</h1>
+<p class='muted intro'>Configure your protected zone, proxy discovery, and initial administrator access.</p>
+</header><form method=post action=/setup class=setup-stack>
+<button class=sr tabindex=-1 aria-hidden=true>Save and finish setup</button>
+<input type=hidden name=csrf value='-j8-k5sKa30v05GQmNjSdf7AnrUoRDz_'>
+<section class=panel>
+<div class=panel-head><span class=step-num>01</span><h2>Domain &amp; session cookie</h2></div>
+<div class=panel-body>
+<label for=zone>Protected zone</label>
+<input id=zone name=zone value='' placeholder='h.example.com' autofocus>
+<p class=muted>Sign in at <code>auth.&lt;zone&gt;</code>, administer at
+<code>admin.&lt;zone&gt;</code>; passkeys belong to the zone. Hosts outside it, such as other sites on the same Traefik, are left alone unless you protect them too: give one a scope and it signs in through <code>auth.&lt;zone&gt;</code>.</p>
+<fieldset><legend>Session cookie</legend><div class=choice-grid><label class=choice><input type=radio name=cookie value=zone checked> <strong>Shared across the zone.</strong> One sign-in covers every service under it. Best for a subdomain kept for protected services.</label><label class=choice><input type=radio name=cookie value=host> <strong>Sign-in host only.</strong> For a domain that also holds sites with logins of their own, such as <code>www</code> or a Nextcloud: they never see the session cookie. Each protected host, the admin host too, gets its own session from <code>auth.&lt;zone&gt;</code>, and needs a scope before anyone can sign in to it.</label></div></fieldset>
+<details open><summary>Advanced</summary>
+<p class=muted>Leave blank to derive from the zone. Changing the passkey domain later
+invalidates every passkey.</p><p class=muted>Fields marked <code>set by …</code> come from <code>.env</code>; edit or remove them there to change them.</p><div class='grid adv-grid'><div><label for=GATEWAY_AUTH_HOST>Sign-in host</label><input id=GATEWAY_AUTH_HOST name=GATEWAY_AUTH_HOST value='' placeholder='derived from the zone'></div><div><label for=GATEWAY_ADMIN_HOST>Admin host</label><input id=GATEWAY_ADMIN_HOST name=GATEWAY_ADMIN_HOST value='' placeholder='derived from the zone'></div><div><label for=GATEWAY_RP_ID>Passkey domain (RP ID)</label><input id=GATEWAY_RP_ID name=GATEWAY_RP_ID value='' placeholder='derived from the zone'></div><div><label for=GATEWAY_COOKIE_DOMAIN>Cookie domain</label><input id=GATEWAY_COOKIE_DOMAIN name=GATEWAY_COOKIE_DOMAIN value='' placeholder='derived from the zone'></div><div class=adv-full><label for=GATEWAY_RP_NAME>Site name</label><input id=GATEWAY_RP_NAME value='Example Homelab' readonly disabled> <span class='muted field-hint'>set by GATEWAY_RP_NAME</span></div></div></details>
+</div></section>
+<section class=panel>
+<div class=panel-head><span class=step-num>02</span><h2>Your Traefik</h2></div>
+<div class=panel-body><div class=probe-well><p><span class='pill ok'>found</span> Traefik 3.2.1 at
+<code>http://traefik:8080</code>: HTTPS entrypoint <code>websecure</code>,
+certificate resolver <code>letsencrypt</code>, 2 routers,
+providers Docker, File.</p></div><label for=TRAEFIK_API_URL>Traefik API</label><div class=input-action><input id=TRAEFIK_API_URL name=TRAEFIK_API_URL value='http://traefik:8080' placeholder='http://traefik:8080'><button name=op value=detect formnovalidate>Test Traefik API</button></div></div>
+</section>
+<section class=panel>
+<div class=panel-head><span class=step-num>03</span><h2>People</h2></div>
+<div class=panel-body><label for=admin_name>First admin's name</label><input id=admin_name name=admin_name value='admin'><p class=muted>Setup creates this account with access to every service and the admin panel, and shows a link to create its passkey.</p></div></section>
+<section class=panel>
+<div class=panel-head><span class=step-num>04</span><h2>Break-glass password</h2><span class=head-meta>Optional</span></div>
+<div class=panel-body>
+<p class=muted>Signs in to this LAN admin page (port 8571) when no
+passkey works. Without one, the LAN admin is off after setup and
+<code>docker compose exec gateway gatewayctl</code> is the way back in.
+</p>
+<div class='grid pw-grid'>
+<div><label for=password>Password</label><input id=password name=password type=password
+autocomplete=new-password></div>
+<div><label for=password2>Again</label><input id=password2 name=password2 type=password
+autocomplete=new-password></div>
+</div></div></section>
+<div class=setup-footer>
+<span class=muted>Settings are stored locally in the gateway database.</span>
+<button class='primary auto'>Save and finish setup</button>
+</div></form></main></body></html>

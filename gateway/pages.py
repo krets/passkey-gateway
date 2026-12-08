@@ -96,7 +96,7 @@ def topbar(site: str, admin_url: str | None, current: str = "") -> str:
         on = " class=on aria-current=page" if href == current else ""
         return f"<a href='{escape(href)}'{on}>{label}</a>"
     admin = link(admin_url, "Admin panel") if admin_url else ""
-    return f"""<header class=topbar><a class=brand href=/>{escape(site)}</a><span class=spacer></span>
+    return f"""<header class=topbar><a class=brand href=/><img src=/static/favicon.svg alt='' width=18 height=18> {escape(site)}</a><span class=spacer></span>
 {link("/account", "Your passkeys")}{admin}
 <form method=post action=/logout><button class=linkish>Sign out</button></form></header>"""
 
@@ -131,7 +131,7 @@ def enroll_page(site: str) -> str:
       This link works once.</p>
     <label for=label>Device name (optional)</label>
     <input id=label maxlength=60 placeholder="e.g. Pixel 9, MacBook">
-    <br><br><button id=go class=primary>Create passkey</button>
+    <button id=go class='primary mt-lg'>Create passkey</button>
   </div>
   <div id=done hidden>
     <p>Passkey created. Send the admin this pairing code so they can approve it:</p>
@@ -163,11 +163,11 @@ def account_page(site: str, acct, ident, creds, invites, used: int, cap: int, bl
         remove = ("" if current else f"<button class='small danger' data-revoke={c['credential_id'].hex()} "
                   f"data-name='{name}'>Revoke</button>")
         rows.append(f"<tr><td>{name}{here}{state}</td>"
-                    f"<td>{'synced' if c['backed_up'] else 'this device only'}</td>"
-                    f"<td>{_when(c['last_used_at'])}</td><td>{remove}</td></tr>")
+                    f"<td data-label='Kind'>{'synced' if c['backed_up'] else 'this device only'}</td>"
+                    f"<td data-label='Last sign-in'>{_when(c['last_used_at'])}</td><td class=acts>{remove}</td></tr>")
     open_rows = "".join(
-        f"<tr><td>invite link</td><td>expires {_when(i['expires_at'])}</td><td></td>"
-        f"<td><button class='small danger' data-cancel={i['id']}>Cancel</button></td></tr>"
+        f"<tr><td>invite link</td><td data-label='Expires'>{_when(i['expires_at'])}</td><td data-label='Last sign-in'>—</td>"
+        f"<td class=acts><button class='small danger' data-cancel={i['id']}>Cancel</button></td></tr>"
         for i in invites)
     approval = " The admin then approves it with the code it shows." if require_approval else ""
     add = (f"<p class=muted>{escape(blocked)}</p>" if blocked else f"""
@@ -180,7 +180,7 @@ Open it on the new device (or send it to yourself) and create the passkey there.
   <p class=muted>Signed in as <strong>{escape(acct['name'])}</strong> · {used} of {cap} passkey slots used</p>
   <p class=muted>Lost a device? Revoke its passkey here. The passkey you are signed in with
   can only be revoked from another one.</p>
-  <table><tr><th>Passkey</th><th>Kind</th><th>Last sign-in</th><th></th></tr>{''.join(rows)}{open_rows}</table>
+  <div class=table-wrap><table class=account-keys><thead><tr><th>Passkey</th><th>Kind</th><th>Last sign-in</th><th class=acts><span class=sr>Actions</span></th></tr></thead><tbody>{''.join(rows)}{open_rows}</tbody></table></div>
   <div class=mt>{add}</div>
   <div id=newinvite hidden>
     <p>Open this link on the new device. It works once, for {ttl_minutes} minutes:</p>

@@ -193,7 +193,7 @@ def env_snippet(c: Config, env: dict[str, str], t: detect.Traefik | None) -> lis
 
 
 def traefik_steps(c: Config, env: dict[str, str] | None = None, t: detect.Traefik | None = None,
-                  store: Store | None = None, *, has_invite: bool = True) -> str:
+                  store: Store | None = None, *, has_invite: bool = True, step: str = "01") -> str:
     """What is left outside the gateway for its hosts to answer over HTTPS."""
     hosts = [h for h in (c.auth_host, c.admin_host) if h]
     if not c.traefik_dynamic_dir:
@@ -220,10 +220,10 @@ def traefik_steps(c: Config, env: dict[str, str] | None = None, t: detect.Traefi
                       if t is not None and t.found else "")
         link_note = ("<p class=muted>The passkey link below only works once the sign-in host "
                      "answers over HTTPS through Traefik.</p>" if has_invite else "")
-        return f"""<h2>Traefik</h2>
-<p>The gateway's routes come from its Docker labels, which read <code>.env</code>. Add these
+        return f"""<section class=panel><div class=panel-head><span class=step-num>{step}</span><h2>Traefik</h2></div>
+<div class=panel-body><p>The gateway's routes come from its Docker labels, which read <code>.env</code>. Add these
 lines to it, then run <code>docker compose up -d</code>:</p><pre>{escape(lines)}</pre>
-{stored_api}{fixes}{link_note}"""
+{stored_api}{fixes}{link_note}</div></section>"""
     if c.cert_wildcard:
         records = f"*.{c.cert_domain}"
         cert = (f"Traefik requests the wildcard certificate <code>*.{escape(c.cert_domain)}</code> "
@@ -236,23 +236,24 @@ lines to it, then run <code>docker compose up -d</code>:</p><pre>{escape(lines)}
                 "<code>TRAEFIK_DNS_PROVIDER</code> and its credentials in <code>.env</code>.")
     link_note = (f"<p class=muted>The link works once <code>{escape(c.auth_origin)}</code> answers.</p>"
                  if has_invite else "")
-    return f"""<h2>Traefik</h2>
-<p>Traefik has the gateway's routes already: the gateway wrote them to its configuration
+    return f"""<section class=panel><div class=panel-head><span class=step-num>{step}</span><h2>Traefik</h2></div>
+<div class=panel-body><p>Traefik has the gateway's routes already: the gateway wrote them to its configuration
 directory. What remains:</p>
 <ul><li>DNS: <code>{escape(records)}</code> must point at this server. A wildcard record
 <code>*.{escape(c.service_domain)}</code> covers every service you add later.</li>
 <li>{cert}</li></ul>
-{link_note}"""
+{link_note}</div></section>"""
 
 
 def dns_report(c: Config, found: list) -> str:
     """The DNS checks, run while saving, and what happens after the restart."""
     rows = "".join(f"<li><span class='pill {f.severity}'>{escape(f.severity)}</span> "
                    f"{escape(f.message)}</li>" for f in found)
-    return f"""<h2>Checks</h2>{f"<ul class=checks>{rows}</ul>" if rows else ""}
+    return f"""<section class=panel><div class=panel-head><span class=step-num>03</span><h2>Checks</h2></div>
+<div class=panel-body>{f"<ul class=checks>{rows}</ul>" if rows else ""}
 <p class=muted>After the restart the gateway checks that <code>{escape(c.auth_origin)}</code> reaches
 it, every minute until it does, and logs the outcome (<code>docker compose logs -f gateway</code>).
-<code>docker compose exec gateway gatewayctl check</code> runs the checks at once.</p>"""
+<code>docker compose exec gateway gatewayctl check</code> runs the checks at once.</p></div></section>"""
 
 
 def setup_url(cfg: Config, token: str) -> str:
@@ -304,15 +305,57 @@ def wizard_app(env: dict[str, str], cfg: Config, store: Store, problems: list[st
             origin, f"{request.url.scheme}://{request.headers.get('host', '')}")
 
     def locked_note(var: str) -> str:
-        return f"<span class=muted>set by {var}</span>"
+        return f"<span class='muted field-hint'>set by {var}</span>"
 
-    def field(var: str, value: str, locked: dict[str, str], placeholder: str = "") -> str:
+    def error_map(shown: list[str], form: dict[str, str]) -> tuple[list[tuple[str, str]], dict[str, str]]:
+        """Map each validation message to its controlling field id."""
+        items: list[tuple[str, str]] = []
+        by_field: dict[str, str] = {}
+        for msg in shown:
+            fid = ""
+            if "protected zone" in msg.lower():
+                fid = "zone"
+            elif "first admin" in msg:
+                fid = "admin_name"
+            elif "passkey limit" in msg:
+                fid = "reissue_invite"
+            elif "passwords differ" in msg:
+                fid = "password2"
+            elif "break-glass password" in msg:
+                fid = "password"
+            elif "Traefik API" in msg or "starts with http://" in msg:
+                fid = "TRAEFIK_API_URL"
+            elif "admin host is required" in msg:
+                fid = "GATEWAY_ADMIN_HOST" if form.get("GATEWAY_ADMIN_HOST", "").strip() else "zone"
+            else:
+                for var in ADVANCED:
+                    if var in msg:
+                        fid = var if form.get(var, "").strip() else "zone"
+                        break
+            items.append((fid, msg))
+            if fid and fid not in by_field:
+                by_field[fid] = msg
+        return items, by_field
+
+    def field_err_attrs(fid: str, by_field: dict[str, str]) -> str:
+        return f" aria-invalid=true aria-describedby=err-{fid}" if fid in by_field else ""
+
+    def field_err_html(fid: str, by_field: dict[str, str]) -> str:
+        msg = by_field.get(fid)
+        return f"<p class=field-err id=err-{fid}>{escape(msg)}</p>" if msg else ""
+
+    def field(var: str, value: str, locked: dict[str, str], placeholder: str = "",
+              by_field: dict[str, str] | None = None) -> str:
+        by_field = by_field or {}
         label = f"<label for={var}>{LABELS[var]}</label>"
+        span = " class=adv-full" if var == "GATEWAY_RP_NAME" else ""
         if var in locked:
-            return (f"{label}<input id={var} value='{escape(locked[var])}' readonly disabled> "
-                    f"{locked_note(var)}")
+            return (f"<div{span}>{label}<input id={var} value='{escape(locked[var])}' readonly disabled> "
+                    f"{locked_note(var)}</div>")
         ph = f" placeholder='{escape(placeholder)}'" if placeholder else ""
-        return f"{label}<input id={var} name={var} value='{escape(value)}'{ph}>"
+        inv = field_err_attrs(var, by_field)
+        ferr = field_err_html(var, by_field)
+        return f"<div{span}>{label}<input id={var} name={var} value='{escape(value)}'{ph}{inv}>{ferr}</div>"
 
     external = not cfg.traefik_dynamic_dir
 
@@ -344,12 +387,16 @@ def wizard_app(env: dict[str, str], cfg: Config, store: Store, problems: list[st
                          "gets its own session from <code>auth.&lt;zone&gt;</code>, and needs a "
                          "scope before anyone can sign in to it.")))
         shown = errors if errors is not None else [p for p in problems if "must be set" not in p]
+        err_items, by_field = error_map(shown, form)
         err = ("<div class='card flash err' role=alert><ul>"
-               + "".join(f"<li>{escape(p)}</li>" for p in shown) + "</ul></div>") if shown else ""
-        advanced = "".join(field(v, form.get(v, ""), locked, "derived from the zone")
+               + "".join(f"<li><a href='#{fid}'>{escape(p)}</a></li>" if fid else f"<li>{escape(p)}</li>"
+                         for fid, p in err_items)
+               + "</ul></div>") if shown else ""
+        advanced = "".join(field(v, form.get(v, ""), locked, "derived from the zone", by_field)
                            for v in ADVANCED)
         has_locked_adv = any(v in locked for v in ADVANCED)
-        open_adv = " open" if (has_locked_adv or any(form.get(v) for v in ADVANCED)) else ""
+        has_adv_err = any(v in by_field for v in ADVANCED)
+        open_adv = " open" if (has_locked_adv or has_adv_err or any(form.get(v) for v in ADVANCED)) else ""
         locked_hint = ("<p class=muted>Fields marked <code>set by …</code> come from "
                        "<code>.env</code>; edit or remove them there to change them.</p>"
                        if has_locked_adv else "")
@@ -359,13 +406,15 @@ def wizard_app(env: dict[str, str], cfg: Config, store: Store, problems: list[st
             existing_name = escape(existing[0]["name"])
             admin = (f"<p class=muted>An admin account (<strong>{existing_name}</strong>) already "
                      "exists, so no new one is created.</p>"
-                     f"<label class=check><input type=checkbox name=reissue_invite value=1{reissue}> "
+                     f"<label class=check><input id=reissue_invite type=checkbox name=reissue_invite value=1{reissue}"
+                     f"{field_err_attrs('reissue_invite', by_field)}> "
                      f"Issue a fresh passkey invite link for <strong>{existing_name}</strong> "
                      "<span class=muted>(useful if the domain changed or you lost the first link)</span>"
-                     "</label>")
+                     f"</label>{field_err_html('reissue_invite', by_field)}")
         else:
             admin = (f"<label for=admin_name>First admin's name</label><input id=admin_name "
-                     f"name=admin_name value='{escape(form.get('admin_name', 'admin'))}'>"
+                     f"name=admin_name value='{escape(form.get('admin_name', 'admin'))}'"
+                     f"{field_err_attrs('admin_name', by_field)}>{field_err_html('admin_name', by_field)}"
                      "<p class=muted>Setup creates this account with access to every service "
                      "and the admin panel, and shows a link to create its passkey.</p>")
         outside_note = (
@@ -375,68 +424,104 @@ def wizard_app(env: dict[str, str], cfg: Config, store: Store, problems: list[st
             "Every HTTPS router passes the gateway, so a host outside the zone needs a scope "
             "(it then signs in through <code>auth.&lt;zone&gt;</code>) or a place on the "
             "public list.")
-        return html(f"""{err}<div class=card><h1>Set up the gateway</h1>
-<form method=post action=/setup>
+        step_people = "03" if external else "02"
+        step_pw = "04" if external else "03"
+        return html(f"""<header class=setup-head>
+<div class=kicker>Passkey gateway</div>
+<h1>Initial setup</h1>
+<p class='muted intro'>Configure your protected zone, proxy discovery, and initial administrator access.</p>
+</header>{err}<form method=post action=/setup class=setup-stack>
 <button class=sr tabindex=-1 aria-hidden=true>Save and finish setup</button>
 <input type=hidden name=csrf value='{escape(csrf)}'>
+<section class=panel>
+<div class=panel-head><span class=step-num>01</span><h2>Domain &amp; session cookie</h2></div>
+<div class=panel-body>
 <label for=zone>Protected zone</label>
-<input id=zone name=zone value='{escape(zone)}' placeholder='h.example.com' autofocus>
-<p class=muted>Sign in at <code>auth.&lt;zone&gt;</code>, administer at
+<input id=zone name=zone value='{escape(zone)}' placeholder='h.example.com' autofocus{field_err_attrs('zone', by_field)}>
+{field_err_html('zone', by_field)}<p class=muted>Sign in at <code>auth.&lt;zone&gt;</code>, administer at
 <code>admin.&lt;zone&gt;</code>; passkeys belong to the zone. {outside_note}</p>
-<fieldset><legend>Session cookie</legend>{cookie_choice}</fieldset>
+<fieldset><legend>Session cookie</legend><div class=choice-grid>{cookie_choice}</div></fieldset>
 <details{open_adv}><summary>Advanced</summary>
 <p class=muted>Leave blank to derive from the zone. Changing the passkey domain later
-invalidates every passkey.</p>{locked_hint}{advanced}</details>
-{traefik_section(form, traefik)}
-<h2>People</h2>{admin}
-<h2>Break-glass password</h2>
-<p class=muted>Optional. Signs in to this LAN admin page (port {cfg.admin_lan_listen[1]}) when no
+invalidates every passkey.</p>{locked_hint}<div class='grid adv-grid'>{advanced}</div></details>
+</div></section>
+{traefik_section(form, traefik, by_field)}
+<section class=panel>
+<div class=panel-head><span class=step-num>{step_people}</span><h2>People</h2></div>
+<div class=panel-body>{admin}</div></section>
+<section class=panel>
+<div class=panel-head><span class=step-num>{step_pw}</span><h2>Break-glass password</h2><span class=head-meta>Optional</span></div>
+<div class=panel-body>
+<p class=muted>Signs in to this LAN admin page (port {cfg.admin_lan_listen[1]}) when no
 passkey works. Without one, the LAN admin is off after setup and
 <code>docker compose exec gateway gatewayctl</code> is the way back in.
 {"ADMIN_PASSWORD in the environment takes precedence." if cfg.admin_password else ""}</p>
-<label for=password>Password</label><input id=password name=password type=password
-autocomplete=new-password>
-<label for=password2>Again</label><input id=password2 name=password2 type=password
-autocomplete=new-password>
-<br><br><button class=primary>Save and finish setup</button>
-</form></div>""", status)
+<div class='grid pw-grid'>
+<div><label for=password>Password</label><input id=password name=password type=password
+autocomplete=new-password{field_err_attrs('password', by_field)}>{field_err_html('password', by_field)}</div>
+<div><label for=password2>Again</label><input id=password2 name=password2 type=password
+autocomplete=new-password{field_err_attrs('password2', by_field)}>{field_err_html('password2', by_field)}</div>
+</div></div></section>
+<div class=setup-footer>
+<span class=muted>Settings are stored locally in the gateway database.</span>
+<button class='primary auto'>Save and finish setup</button>
+</div></form>""", status)
 
-    def traefik_section(form: dict[str, str], traefik: detect.Traefik | None) -> str:
+    def traefik_section(form: dict[str, str], traefik: detect.Traefik | None,
+                        by_field: dict[str, str] | None = None) -> str:
         if not external:
             return ""
+        by_field = by_field or {}
         locked = env_settings(env)
         if "TRAEFIK_API_URL" in locked:
             api = (f"<label>Traefik API</label><input value='{escape(locked['TRAEFIK_API_URL'])}' "
                    f"readonly disabled> {locked_note('TRAEFIK_API_URL')}")
+            probe_ctrl = f"{api}<div class=mt><button name=op value=detect formnovalidate>Test Traefik API</button></div>"
         else:
             value = form.get("TRAEFIK_API_URL") or (traefik.api_url if traefik else "")
-            api = ("<label for=TRAEFIK_API_URL>Traefik API</label><input id=TRAEFIK_API_URL "
-                   f"name=TRAEFIK_API_URL value='{escape(value)}' "
-                   f"placeholder='{escape(detect.CANDIDATES[0])}'>")
-        test_btn = "<div class=mt><button name=op value=detect formnovalidate>Test Traefik API</button></div>"
-        return f"<h2>Your Traefik</h2>{traefik_summary(traefik)}{api}{test_btn}"
+            probe_ctrl = (f"<label for=TRAEFIK_API_URL>Traefik API</label>"
+                          f"<div class=input-action><input id=TRAEFIK_API_URL "
+                          f"name=TRAEFIK_API_URL value='{escape(value)}' "
+                          f"placeholder='{escape(detect.CANDIDATES[0])}'"
+                          f"{field_err_attrs('TRAEFIK_API_URL', by_field)}>"
+                          "<button name=op value=detect formnovalidate>Test Traefik API</button></div>"
+                          f"{field_err_html('TRAEFIK_API_URL', by_field)}")
+        return f"""<section class=panel>
+<div class=panel-head><span class=step-num>02</span><h2>Your Traefik</h2></div>
+<div class=panel-body><div class=probe-well>{traefik_summary(traefik)}</div>{probe_ctrl}</div>
+</section>"""
 
     def done_page(result: Result, found: list) -> HTMLResponse:
         c = result.cfg
         first = "Once Traefik serves that host, create" if external else "Create"
-        invite = (f"""<h2>First passkey</h2><p>{first} the passkey for
+        invite_step = "02" if external else "01"
+        traefik_step = "01" if external else "02"
+        invite = (f"""<section class=panel><div class=panel-head><span class=step-num>{invite_step}</span><h2>First passkey</h2></div>
+<div class=panel-body><p>{first} the passkey for
 <strong>{escape(result.admin_name)}</strong> with this link. It works once, for 7 days, and is
 shown only now, so copy it:</p>
 <div class=linkrow><div class=link id=newlink>{escape(result.invite)}</div>
 {pages.copy_button("newlink")}</div>
 <p class=muted>Lost it? <code>gatewayctl list-accounts</code> shows the account's id, and
 <code>gatewayctl issue-invite --account &lt;id&gt; --preapprove</code> issues another (run both
-with <code>docker compose exec gateway</code>).</p>""" if result.invite else
-                  """<h2>Admin access</h2><p class=muted>The existing admin account was kept. If
+with <code>docker compose exec gateway</code>).</p></div></section>""" if result.invite else
+                  f"""<section class=panel><div class=panel-head><span class=step-num>{invite_step}</span><h2>Admin access</h2></div>
+<div class=panel-body><p class=muted>The existing admin account was kept. If
 the domain changed or you need a fresh passkey link, run
 <code>docker compose exec gateway gatewayctl list-accounts</code> and
-<code>docker compose exec gateway gatewayctl issue-invite --account &lt;id&gt; --preapprove</code>.</p>""")
+<code>docker compose exec gateway gatewayctl issue-invite --account &lt;id&gt; --preapprove</code>.</p></div></section>""")
         # With an existing Traefik the link is dead until .env has the hosts and the
         # gateway is recreated, so that comes first.
-        steps = traefik_steps(c, env, result.traefik, store, has_invite=bool(result.invite))
-        return html(f"""<div class=card><h1>Setup saved</h1>
-<p>The gateway is restarting with these settings. Signing in happens at
-<code>{escape(c.auth_origin)}</code>, the admin panel at <code>{escape(c.admin_origin)}</code>.</p>
+        steps = traefik_steps(c, env, result.traefik, store, has_invite=bool(result.invite),
+                              step=traefik_step)
+        return html(f"""<div class=setup-stack>
+<section class='panel panel-ok'>
+<div class=panel-head><span class=step-num>OK</span><h1>Setup saved</h1><span class='pill ok'>restarting</span></div>
+<div class=panel-body><p>Configured endpoints:</p>
+<div class=endpoint-grid>
+<div class=endpoint-cell><span class=kicker>Sign-in host</span><code>{escape(c.auth_origin)}</code></div>
+<div class=endpoint-cell><span class=kicker>Admin panel</span><code>{escape(c.admin_origin)}</code></div>
+</div></div></section>
 {steps if external else invite}{invite if external else steps}{dns_report(c, found)}</div>""")
 
     async def setup_get(request: Request) -> Response:
