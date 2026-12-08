@@ -293,14 +293,15 @@ def create_app(cfg: Config, store: Store) -> Starlette:
                     "Not set up", f"{host} " + ("" if cfg.host_only else f"is not inside {cfg.cookie_domain} and ")
                     + "has no scope yet, so nobody can sign in to it. The administrator can give it one.",
                     fix, asset_base=cfg.auth_origin,
-                    link_text="Give it a scope in the admin panel"), 403)
+                    link_text="Give it a scope in the admin panel",
+                    site=site, stamp="403 NO SCOPE", tone="bad"), 403)
             return start_handoff(cfg, raw, target, headers)
 
         if not policy.allows(ident.scopes, host):
             again = f"{cfg.auth_origin}/?switch=1&rd={quote(cfg.scheme + '://' + fwd_host + '/', safe='')}"
             return page(pages.message_page(
                 "No access", f"{ident.name} is not allowed to use {host}.", again,
-                asset_base=cfg.auth_origin), 403)
+                asset_base=cfg.auth_origin, site=site, stamp="403 NO ACCESS", tone="bad"), 403)
 
         return Response(status_code=200, headers=upstream_headers(stripped, {
             "X-Gateway-User": header_safe(ident.name),
@@ -311,7 +312,8 @@ def create_app(cfg: Config, store: Store) -> Starlette:
         made = redeem_code(cfg, store, raw, host, uri)
         if made is None:
             return page(pages.message_page(*expired_text(cfg, host, fwd_host),
-                                           link_text="Try again", asset_base=cfg.auth_origin), 403)
+                                           link_text="Try again", asset_base=cfg.auth_origin,
+                                           site=site, stamp="403 EXPIRED", tone="bad"), 403)
         token, max_age, rd = made
         return set_host_session(cfg, RedirectResponse(rd, 302, headers=headers), token, max_age)
 

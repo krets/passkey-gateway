@@ -8,7 +8,7 @@ import time
 import pytest
 
 from gateway import admin
-from gateway.admin import STALE_FACES, ago, safe_back, sort_people, stale_badge, stale_face
+from gateway.admin import ago, safe_back, sort_people, stale_badge
 from gateway.people import access_policy, allowed, person_state
 from gateway.store import Store
 
@@ -20,30 +20,27 @@ DAY = 86400
 
 # ---- small helpers ------------------------------------------------------------
 
-@pytest.mark.parametrize("days, face", [
-    (0, ""), (29, ""), (30, "😑"), (59, "😑"), (60, "😶"), (90, "😐"), (150, "😕"),
-    (329, "😫"), (330, "😵"), (359, "😵"), (360, "💀"), (2000, "💀"),
+@pytest.mark.parametrize("days, cls", [
+    (0, ""), (29, ""), (30, "stale-warn"), (125, "stale-warn"),
+    (179, "stale-warn"), (180, "stale-dormant"), (370, "stale-dormant"),
 ])
-def test_stale_faces_by_month(days, face):
-    assert stale_face(int(time.time()) - days * DAY - 60) == face
-
-
-def test_stale_sequence_is_twelve_months_to_dead():
-    assert len(STALE_FACES) == 12 and STALE_FACES[0] == "😑" and STALE_FACES[-1] == "💀"
-    assert stale_face(None) == ""
+def test_stale_markers_by_age(days, cls):
+    badge = stale_badge(int(time.time()) - days * DAY - 60)
+    assert (cls in badge) if cls else (badge == "")
 
 
 def test_stale_badge_tooltip():
     badge = stale_badge(int(time.time()) - 45 * DAY - 60)
-    assert "title='No login for 45 days'" in badge and "😑" in badge
+    assert "title='No login for 45 days'" in badge and "stale-warn" in badge and "Stale: no login for 45 days." in badge
     assert stale_badge(int(time.time()) - 3 * DAY) == ""
+    assert stale_badge(None) == ""
 
 
 def test_ago():
     t = int(time.time())
     assert ago(None) == "never" and ago(t) == "today" and ago(t - DAY - 5) == "yesterday"
-    assert ago(t - 12 * DAY - 5) == "12 days ago" and ago(t - 95 * DAY) == "3 months ago"
-    assert ago(t - 800 * DAY) == "2 years ago"
+    assert ago(t - 12 * DAY - 5) == "12 days ago" and ago(t - 95 * DAY) == "3mo ago"
+    assert ago(t - 800 * DAY) == "2y ago"
 
 
 def person(name, last=None, sessions=0, scopes="grafana", keys=1, expires=None):
@@ -136,7 +133,7 @@ def test_access_policy_wording():
     assert access_policy(acct_row()) == "no expiry"
     assert access_policy(acct_row(access_days=14)) == "14 days after first approval (not yet approved)"
     assert access_policy(acct_row(access_days=1)).startswith("1 day after")
-    assert re.fullmatch(r"ends \d{1,2} \w{3} \d{4}, \d\d:\d\d",
+    assert re.fullmatch(r"ends \d{4}-\d\d-\d\d \d\d:\d\d",
                         access_policy(acct_row(access_days=14, access_expires_at=t + 5 * DAY)))
     assert access_policy(acct_row(access_days=1, access_expires_at=t - 5)).startswith("expired ")
 
@@ -199,7 +196,7 @@ def test_sections_and_reasons(entered, store, cfg):
         assert section_of(page, name) == "inactive" and f"<span class=reason> · {reason}</span>" in row
         assert "class='person inactive'" in row
     sleepy = row_of(page, "Sleepy")
-    assert "😶" in sleepy and "No login for 75 days" in sleepy
+    assert "stale-warn" in sleepy and "No login for 75 days" in sleepy
     # No Status column, no red pills, no second line in any cell.
     assert ">Status<" not in page and "pill revoked" not in page and "pill expired" not in page
     assert "class=sub" not in page and "<br>" not in page.split("<table class=people>")[1].split("</table>")[0]

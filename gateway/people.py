@@ -109,18 +109,16 @@ DAY = 86400
 
 
 def fmt_date(ts: int | None) -> str:
-    """19 Dec 2026, 01:57 (server local time, like every timestamp in the admin UI)."""
+    """2026-12-19 01:57 (server local time, like every timestamp in the admin UI)."""
     if not ts:
         return "—"
-    tm = time.localtime(ts)
-    return f"{tm.tm_mday} {time.strftime('%b %Y, %H:%M', tm)}"
+    return time.strftime("%Y-%m-%d %H:%M", time.localtime(ts))
 
 
 def fmt_day(ts: int | None) -> str:
     if not ts:
         return "—"
-    tm = time.localtime(ts)
-    return f"{tm.tm_mday} {time.strftime('%b %Y', tm)}"
+    return time.strftime("%Y-%m-%d", time.localtime(ts))
 
 
 def num(n: float) -> str:

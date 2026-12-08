@@ -299,3 +299,19 @@ def test_switching_passkeys_ends_the_old_session_and_its_hosts(gw, auth, cfg, st
     assert store.identity(bob, cfg.session_idle) is None
     r = verify(gw, SHOP, "/", f"{HOST_COOKIE}={session}")
     assert r.status_code == 302 and r.headers["location"].startswith(f"{AUTH}/?rd=")
+
+
+def test_denial_page_allows_cross_origin_fonts(gw, auth, cfg, store):
+    store.add_scope_pattern("x", "other.example.com")
+    token, _ = approved_session(store, cfg, "Alice", "grafana")
+    r = verify(gw, "other.example.com", "/", f"pkg_session={token}")
+    assert r.status_code == 403
+    csp = r.headers["content-security-policy"]
+    assert f"font-src 'self' {AUTH}" in csp
+    assert f"style-src 'self' {AUTH}" in csp
+    assert f"{AUTH}/static/app.css" in r.text
+    font = auth.get("/static/ibm-plex-sans-400.woff2")
+    assert font.status_code == 200
+    assert font.headers["content-type"].startswith("font/woff2")
+    assert font.headers["access-control-allow-origin"] == "*"
+    assert font.headers["cross-origin-resource-policy"] == "cross-origin"

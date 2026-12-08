@@ -179,19 +179,22 @@ def populate_store(db_path: str):
 
     # 3. Clara (Active, admin + specific scopes + unknown scope, expiring soon < 24h)
     clara_id = store.create_account("Clara Morales", "grafana media legacy-ci", 3, 7.0, admin=True)
+    store.q("UPDATE accounts SET created_at=? WHERE id=?", t - 6 * DAY, clara_id)
     clara_key = add_cred(clara_id, "iPhone 16", status="approved", backed_up=True,
                          created_ago=6 * DAY, last_used_ago=3 * 3600)
     store.q("UPDATE accounts SET access_expires_at=? WHERE id=?", t + 5 * 3600, clara_id)
     store.create_session(clara_key, cfg.session_max)
 
-    # 4. Jürgen (Active, stale login ~4 months ago -> stale face emoji, multi-day expiry)
+    # 4. Jürgen (Active, stale login ~4 months ago -> amber stale marker, multi-day expiry)
     jurgen_id = store.create_account("Jürgen Weber", "media", 2, 30.0, admin=False)
+    store.q("UPDATE accounts SET created_at=? WHERE id=?", t - 200 * DAY, jurgen_id)
     add_cred(jurgen_id, "Surface Laptop", status="approved", backed_up=False,
              created_ago=200 * DAY, last_used_ago=125 * DAY)
     store.q("UPDATE accounts SET access_expires_at=? WHERE id=?", t + 12 * DAY, jurgen_id)
 
-    # 5. Mei (Active, very stale login > 1 year -> skull emoji)
+    # 5. Mei (Active, very stale login > 1 year -> red dormant marker)
     mei_id = store.create_account("Mei Lin", "*", 2, None, admin=False)
+    store.q("UPDATE accounts SET created_at=? WHERE id=?", t - 400 * DAY, mei_id)
     add_cred(mei_id, "Mac mini", status="approved", backed_up=True,
              created_ago=400 * DAY, last_used_ago=370 * DAY)
 
@@ -206,17 +209,20 @@ def populate_store(db_path: str):
 
     # 8. Dan (Inactive: access expired, has an approved passkey that is now blocked)
     dan_id = store.create_account("Dan Kowalski", "grafana", 2, 14.0, admin=False)
+    store.q("UPDATE accounts SET created_at=? WHERE id=?", t - 30 * DAY, dan_id)
     add_cred(dan_id, "Pixel 8", status="approved", backed_up=True,
              created_ago=30 * DAY, last_used_ago=17 * DAY)
     store.q("UPDATE accounts SET access_expires_at=? WHERE id=?", t - 3 * DAY, dan_id)
 
     # 9. Eve (Inactive: revoked)
     eve_id = store.create_account("Eve Rossi", "ops", 2, None, admin=False)
+    store.q("UPDATE accounts SET created_at=? WHERE id=?", t - 14 * DAY, eve_id)
     add_cred(eve_id, "Workstation", status="approved", backed_up=False)
     store.revoke_account(eve_id)
 
     # 10. Leo (Inactive: invite expired)
     leo_id = store.create_account("Leo Novak", "media", 2, None, admin=False)
+    store.q("UPDATE accounts SET created_at=? WHERE id=?", t - 5 * DAY, leo_id)
     inv_l, _ = store.create_invite(leo_id, 3600, "admin")
     store.q("UPDATE invites SET created_at=?, expires_at=? WHERE id=?",
             t - 5 * DAY, t - 4 * DAY, inv_l)
@@ -335,22 +341,25 @@ async def generate_all() -> list[tuple[str, str, str]]:
             manifest.append(("Auth host", "auth-login.html",
                              "Sign-in card (logged out)"))
 
-            # Switching passkey + pending pairing code & error state
+            # Switching passkey + pending pairing code (amber state, merged once)
             r = await client.get("/?switch=1", cookies=auth_cookies)
             switching_html = rewrite_auth_links(r.text, home="auth-login.html")
             switching_html = switching_html.replace(
-                "<div id=pending hidden>",
-                "<div id=pending>",
+                "class='card card-accent' id=login-card",
+                "class='card card-warn' id=login-card",
+            ).replace(
+                "<span class=stamp>SIGN IN</span>",
+                "<span class=stamp>PENDING</span>",
+            ).replace(
+                "<div id=pending class=pending-box hidden>",
+                "<div id=pending class=pending-box>",
             ).replace(
                 "<div class=code id=pcode></div>",
                 "<div class=code id=pcode>482 910</div>",
-            ).replace(
-                "<div id=err class=err></div>",
-                "<div id=err class=err>This passkey has not been approved yet.</div>",
             )
             write_page("auth-login-switching.html", switching_html)
             manifest.append(("Auth host", "auth-login-switching.html",
-                             "Sign-in card (switching passkey + unapproved pairing code & error)"))
+                             "Sign-in card (switching passkey + unapproved pairing code)"))
 
             # Signed-in landing page
             r = await client.get("/", cookies=auth_cookies)
@@ -364,11 +373,17 @@ async def generate_all() -> list[tuple[str, str, str]]:
             manifest.append(("Auth host", "auth-enroll.html#demo-invite-token",
                              "Passkey enrollment form"))
 
-            # Enroll waiting for approval (#done visible, scripts stripped so static state stays fixed)
+            # Enroll waiting for approval (#done visible, enroll.js stripped so static state stays fixed)
             enroll_pending = rewrite_auth_links(r.text, home="auth-login.html")
-            enroll_pending = re.sub(r"<script[^>]*></script>", "", enroll_pending)
-            enroll_pending = enroll_pending.replace("<div id=form>", "<div id=form hidden>")
-            enroll_pending = enroll_pending.replace("<div id=done hidden>", "<div id=done>")
+            enroll_pending = re.sub(r"<script[^>]*enroll\.js[^>]*></script>", "", enroll_pending)
+            enroll_pending = enroll_pending.replace(
+                "class='card card-accent' id=enroll-card",
+                "class='card card-warn' id=enroll-card",
+            ).replace(
+                "<span class=stamp>ENROLL</span>",
+                "<span class=stamp>PENDING</span>",
+            ).replace("<div id=form>", "<div id=form hidden>")
+            enroll_pending = enroll_pending.replace("<div id=done class=pending-box hidden>", "<div id=done class=pending-box>")
             enroll_pending = enroll_pending.replace(
                 "<div class=code id=pcode></div>",
                 "<div class=code id=pcode>731 049</div>",
@@ -379,8 +394,14 @@ async def generate_all() -> list[tuple[str, str, str]]:
 
             # Enroll ready (#ready + #ready-admin visible)
             enroll_ready = rewrite_auth_links(r.text, home="auth-signed-in.html")
-            enroll_ready = re.sub(r"<script[^>]*></script>", "", enroll_ready)
-            enroll_ready = enroll_ready.replace("<div id=form>", "<div id=form hidden>")
+            enroll_ready = re.sub(r"<script[^>]*enroll\.js[^>]*></script>", "", enroll_ready)
+            enroll_ready = enroll_ready.replace(
+                "class='card card-accent' id=enroll-card",
+                "class='card card-ok' id=enroll-card",
+            ).replace(
+                "<span class=stamp>ENROLL</span>",
+                "<span class=stamp>READY</span>",
+            ).replace("<div id=form>", "<div id=form hidden>")
             enroll_ready = enroll_ready.replace("<div id=ready hidden>", "<div id=ready>")
             enroll_ready = enroll_ready.replace("<span id=ready-admin hidden>", "<span id=ready-admin>")
             enroll_ready = enroll_ready.replace(
@@ -553,11 +574,9 @@ async def generate_all() -> list[tuple[str, str, str]]:
             # Services page (include stale=1 so stale pills and every host section appear)
             r = await adm_client.get("/services?stale=1", cookies=admin_cookies)
             services_html = rewrite_admin_links(r.text, alice_id=alice_id, inactive_id=dan_id)
-            # Open the lint findings <details> as well so both tables can be styled directly
-            services_html = services_html.replace("<details><summary>", "<details open><summary>", 1)
             write_page("admin-services.html", services_html)
             manifest.append(("Admin panel", "admin-services.html",
-                             "Services tab — Traefik lint & DNS checks open, all 7 host sections"))
+                             "Services tab — host table first, errors open & passing checks collapsed"))
 
             # Scopes page (with pattern preview rendered)
             r = await adm_client.post(

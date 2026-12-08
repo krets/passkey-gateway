@@ -17,6 +17,8 @@ STATIC_TYPES = {
     ".css": "text/css; charset=utf-8",
     ".js": "text/javascript; charset=utf-8",
     ".svg": "image/svg+xml",
+    ".woff2": "font/woff2",
+    ".txt": "text/plain; charset=utf-8",
 }
 STATIC_FILES = {p.name: p.read_bytes() for p in STATIC_DIR.iterdir() if p.suffix in STATIC_TYPES}
 
@@ -41,10 +43,12 @@ def static(request: Request) -> Response:
     if name not in STATIC_FILES:
         return PlainTextResponse("Not found", 404)
     headers = {"Cache-Control": "no-cache"}
-    if name.endswith((".css", ".svg")):
+    if name.endswith((".css", ".svg", ".woff2")):
         # Denial pages on hosts outside the zone load assets cross-site; a proxy-wide
         # Cross-Origin-Resource-Policy: same-site would otherwise block them there.
         headers["Cross-Origin-Resource-Policy"] = "cross-origin"
+    if name.endswith(".woff2"):
+        headers["Access-Control-Allow-Origin"] = "*"
     if name.endswith(".svg"):
         headers["Content-Security-Policy"] = "default-src 'none'"
         headers["X-Content-Type-Options"] = "nosniff"
@@ -64,7 +68,8 @@ def favicon(request: Request) -> Response:
 def csp(style_origin: str = "") -> str:
     assets = f"'self' {style_origin}".strip()
     return (f"default-src 'none'; script-src 'self'; connect-src 'self'; img-src {assets};"
-            f" style-src {assets}; form-action 'self'; base-uri 'none'; frame-ancestors 'none'")
+            f" style-src {assets}; font-src {assets}; form-action 'self';"
+            " base-uri 'none'; frame-ancestors 'none'")
 
 
 def security_headers(style_origin: str = "", *, no_store: bool = True) -> dict[str, str]:
@@ -101,30 +106,39 @@ def topbar(site: str, admin_url: str | None, current: str = "") -> str:
 <form method=post action=/logout><button class=linkish>Sign out</button></form></header>"""
 
 
+def card_bar(site: str, stamp: str, asset_base: str = "") -> str:
+    """Equipment-label header for standalone auth, setup, and error cards."""
+    return (f"<div class=card-bar><span class=card-brand>"
+            f"<img src='{asset_base}/static/favicon.svg' alt='' width=18 height=18>"
+            f"<span>{escape(site)}</span></span>"
+            f"<span class=stamp>{escape(stamp)}</span></div>")
+
+
 def login_page(site: str, signed_in_as: str | None, admin_url: str | None = None,
                switching_from: str | None = None) -> str:
     if signed_in_as:
         return page(site, f"""
-<div class=card>
+<div class='card card-ok'>{card_bar(site, "SIGNED IN")}
   <h1>You're signed in</h1>
   <p>Signed in as <strong>{escape(signed_in_as)}</strong>. Your services will let you straight
   in from this browser.</p>
+  <div class='row mt-lg'><a class='btn primary' href='/account'>Your passkeys</a>{f"<a class='btn' href='{escape(admin_url)}'>Admin panel</a>" if admin_url else ""}</div>
 </div>""", narrow=True, header=topbar(site, admin_url))
     switch = (f"<p class=instr>Signed in as <strong>{escape(switching_from)}</strong>. "
               "Choose a different passkey to continue.</p>" if switching_from else "")
     return page(f"Sign in · {site}", f"""
-<div class=card>
-  <h1>{escape(site)}</h1>{switch}
+<div class='card card-accent' id=login-card>{card_bar(site, "SIGN IN")}
+  <h1>Sign in</h1>{switch}
   <button id=go class=primary>Sign in with passkey</button>
-  <div id=pending hidden><p class=instr>This passkey is waiting for approval. Give the admin this code:</p>
-    <div class=code id=pcode></div></div>
+  <div id=pending class=pending-box hidden><p class=instr>This passkey is waiting for admin approval. Give them this code:</p>
+    <div class=coderow><div class=code id=pcode></div>{copy_button("pcode", "Copy code")}</div></div>
   <div id=err class=err></div>
-</div>""", narrow=True, scripts=("webauthn.js", "login.js"))
+</div>""", narrow=True, scripts=("webauthn.js", "copy.js", "login.js"))
 
 
 def enroll_page(site: str) -> str:
     return page(f"Set up passkey · {site}", f"""
-<div class=card>
+<div class='card card-accent' id=enroll-card>{card_bar(site, "ENROLL")}
   <h1>Set up a passkey</h1>
   <div id=form>
     <p class=instr>Create a passkey for {escape(site)} on this device.
@@ -133,17 +147,17 @@ def enroll_page(site: str) -> str:
     <input id=label maxlength=60 placeholder="e.g. Pixel 9, MacBook">
     <button id=go class='primary mt-lg'>Create passkey</button>
   </div>
-  <div id=done hidden>
-    <p>Passkey created. Send the admin this pairing code so they can approve it:</p>
-    <div class=code id=pcode></div>
-    <p class=instr>After approval, sign in at <a href="/">{escape(site)}</a>.</p>
+  <div id=done class=pending-box hidden>
+    <p class=instr>Passkey created. Send the admin this pairing code so they can approve it:</p>
+    <div class=coderow><div class=code id=pcode></div>{copy_button("pcode", "Copy code")}</div>
+    <div class='row mt-lg'><a class='btn' href="/">Back to {escape(site)}</a></div>
   </div>
   <div id=ready hidden>
     <p>Passkey created. You are signed in and ready to go.</p>
-    <p><a href="/">Continue to {escape(site)}</a><span id=ready-admin hidden> · <a id=ready-admin-link href="">Open admin panel</a></span></p>
+    <div class='row mt-lg'><a class='btn primary' href="/">Continue to {escape(site)}</a><span id=ready-admin hidden><a class='btn' id=ready-admin-link href="">Open admin panel</a></span></div>
   </div>
   <div id=err class=err></div>
-</div>""", narrow=True, scripts=("webauthn.js", "enroll.js"))
+</div>""", narrow=True, scripts=("webauthn.js", "copy.js", "enroll.js"))
 
 
 def _when(ts) -> str:
@@ -193,7 +207,8 @@ Open it on the new device (or send it to yourself) and create the passkey there.
 
 
 def message_page(title: str, text: str, link: str | None = None, asset_base: str = "",
-                 link_text: str = "Sign in with a different passkey") -> str:
-    a = f"<p><a href='{escape(link)}'>{escape(link_text)}</a></p>" if link else ""
-    return page(title, f"<div class=card><h1>{escape(title)}</h1><p>{escape(text)}</p>{a}</div>",
+                 link_text: str = "Sign in with a different passkey",
+                 *, site: str = "Passkey gateway", stamp: str = "NOTICE", tone: str = "bad") -> str:
+    a = f"<div class='row mt-lg'><a class='btn primary' href='{escape(link)}'>{escape(link_text)}</a></div>" if link else ""
+    return page(title, f"<div class='card card-{tone}'>{card_bar(site, stamp, asset_base)}<h1>{escape(title)}</h1><p>{escape(text)}</p>{a}</div>",
                 narrow=True, asset_base=asset_base)

@@ -1,5 +1,5 @@
-<!doctype html><html lang=en><head><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'><meta name=referrer content=no-referrer><title>Set up passkey · Example Homelab</title><link rel=icon href='../gateway/static/favicon.svg' type=image/svg+xml><link rel=stylesheet href='../gateway/static/app.css'><script src='../gateway/static/webauthn.js' defer></script><script src='../gateway/static/enroll.js' defer></script></head><body><main class='narrow'>
-<div class=card>
+<!doctype html><html lang=en><head><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'><meta name=referrer content=no-referrer><title>Set up passkey · Example Homelab</title><link rel=icon href='../gateway/static/favicon.svg' type=image/svg+xml><link rel=stylesheet href='../gateway/static/app.css'><script src='../gateway/static/webauthn.js' defer></script><script src='../gateway/static/copy.js' defer></script><script src='../gateway/static/enroll.js' defer></script></head><body><main class='narrow'>
+<div class='card card-accent' id=enroll-card><div class=card-bar><span class=card-brand><img src='../gateway/static/favicon.svg' alt='' width=18 height=18><span>Example Homelab</span></span><span class=stamp>ENROLL</span></div>
   <h1>Set up a passkey</h1>
   <div id=form>
     <p class=instr>Create a passkey for Example Homelab on this device.
@@ -8,14 +8,14 @@
     <input id=label maxlength=60 placeholder="e.g. Pixel 9, MacBook">
     <button id=go class='primary mt-lg'>Create passkey</button>
   </div>
-  <div id=done hidden>
-    <p>Passkey created. Send the admin this pairing code so they can approve it:</p>
-    <div class=code id=pcode></div>
-    <p class=instr>After approval, sign in at <a href="auth-login.html">Example Homelab</a>.</p>
+  <div id=done class=pending-box hidden>
+    <p class=instr>Passkey created. Send the admin this pairing code so they can approve it:</p>
+    <div class=coderow><div class=code id=pcode></div><button class=copybtn type=button data-copy=pcode aria-label='Copy code' title='Copy code'><svg class=ic-copy viewBox='0 0 24 24' fill=none stroke=currentColor stroke-width=2 stroke-linecap=round stroke-linejoin=round aria-hidden=true><rect x=9 y=9 width=13 height=13 rx=2 /><path d='M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1'/></svg><svg class=ic-ok viewBox='0 0 24 24' fill=none stroke=currentColor stroke-width=2.2 stroke-linecap=round stroke-linejoin=round aria-hidden=true><path d='M20 6 9 17l-5-5'/></svg></button></div>
+    <div class='row mt-lg'><a class='btn' href="auth-login.html">Back to Example Homelab</a></div>
   </div>
   <div id=ready hidden>
     <p>Passkey created. You are signed in and ready to go.</p>
-    <p><a href="auth-login.html">Continue to Example Homelab</a><span id=ready-admin hidden> · <a id=ready-admin-link href="">Open admin panel</a></span></p>
+    <div class='row mt-lg'><a class='btn primary' href="auth-login.html">Continue to Example Homelab</a><span id=ready-admin hidden><a class='btn' id=ready-admin-link href="">Open admin panel</a></span></div>
   </div>
   <div id=err class=err></div>
 </div></main></body></html>

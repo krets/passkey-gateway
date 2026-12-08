@@ -12,6 +12,14 @@ async function login() {
     if (res.pairing_code) {
       document.getElementById('pending').hidden = false;
       document.getElementById('pcode').textContent = res.pairing_code;
+      const card = document.getElementById('login-card');
+      if (card) {
+        card.classList.remove('card-accent');
+        card.classList.add('card-warn');
+        const st = card.querySelector('.stamp');
+        if (st) st.textContent = 'PENDING';
+      }
+      return;
     }
     setErr(res.error);
   } catch (e) { setErr(explain(e)); }

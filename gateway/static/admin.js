@@ -263,14 +263,13 @@ document.addEventListener('input', e => {
 document.querySelectorAll('.scope-pick').forEach(syncPick);
 
 // ---- Access preview -------------------------------------------------------------
-// Dates in the server's time zone, formatted like the server's: 19 Dec 2026, 01:57.
+// Dates in the server's time zone, formatted like the server's: 2026-12-19 01:57.
 
-const MONTHS = 'Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec'.split(' ');
 function fmtDate(ms) {
   const m = document.querySelector('meta[name=tz-offset]');
   const d = new Date(ms + (m ? Number(m.content) : 0) * 1000);
   const p = n => String(n).padStart(2, '0');
-  return `${d.getUTCDate()} ${MONTHS[d.getUTCMonth()]} ${d.getUTCFullYear()}, ${p(d.getUTCHours())}:${p(d.getUTCMinutes())}`;
+  return `${d.getUTCFullYear()}-${p(d.getUTCMonth() + 1)}-${p(d.getUTCDate())} ${p(d.getUTCHours())}:${p(d.getUTCMinutes())}`;
 }
 function daysText(n) { return `${n} day${n === 1 ? '' : 's'}`; }
 function accessPreview(mode, daysValue) {

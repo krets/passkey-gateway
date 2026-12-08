@@ -50,10 +50,9 @@ PERSON_RE = re.compile(r"^/people/(\d+)$")
 DAY = 86400
 SOON = DAY  # an Expires cell turns amber below this
 
-# One face per 30 days without a login, from a month to "dead" at 12 months.
-# Purely an indicator: staleness changes nothing about access.
-STALE_FACES = "😑 😶 😐 😒 😕 😬 😟 😧 😩 😫 😵 💀".split()
 STALE_AFTER_DAYS = 30
+DORMANT_AFTER_DAYS = 180
+SEVERITY_ORDER = {"error": 0, "warning": 1, "info": 2, "ok": 3}
 
 # People list sorting, applied within each section. Default: name ascending.
 SORT_KEYS = ("name", "scopes", "passkeys", "login", "sessions", "expires")
@@ -145,19 +144,16 @@ def days_since(ts: int | None) -> int | None:
     return None if not ts else max(0, (now() - ts) // DAY)
 
 
-def stale_face(ts: int | None) -> str:
-    """The emoji for a login `ts` long ago, or "" while it is under 30 days."""
+def stale_badge(ts: int | None) -> str:
     days = days_since(ts)
     if days is None or days < STALE_AFTER_DAYS:
         return ""
-    return STALE_FACES[min(days // STALE_AFTER_DAYS, len(STALE_FACES)) - 1]
-
-
-def stale_badge(ts: int | None) -> str:
-    face = stale_face(ts)
-    if not face:
-        return ""
-    return f"<span class=staleface title='No login for {days_since(ts)} days'>{face}</span>"
+    dormant = days >= DORMANT_AFTER_DAYS
+    cls = "stale-dormant" if dormant else "stale-warn"
+    kind = "Dormant" if dormant else "Stale"
+    tip = f"No login for {days} days"
+    return (f"<span class='stale-mark {cls}' title='{tip}' aria-hidden=true></span>"
+            f"<span class=sr>{kind}: {tip.lower()}. </span>")
 
 
 def ago(ts: int | None) -> str:
@@ -171,8 +167,103 @@ def ago(ts: int | None) -> str:
     if days < 60:
         return f"{days} days ago"
     if days < 730:
-        return f"{days // 30} months ago"
-    return f"{days // 365} years ago"
+        return f"{days // 30}mo ago"
+    return f"{days // 365}y ago"
+
+
+def short_ua(ua: str) -> str:
+    """Short human-readable client label from a User-Agent string."""
+    if not ua:
+        return "—"
+    m = re.search(r"python-httpx/(\d+\.\d+)", ua)
+    if m:
+        return f"httpx {m.group(1)}"
+    m = re.search(r"\bcurl/(\d+\.\d+)", ua)
+    if m:
+        return f"curl {m.group(1)}"
+    browser = ""
+    if "Edg/" in ua:
+        browser = "Edge"
+    elif "OPR/" in ua or "Opera" in ua:
+        browser = "Opera"
+    elif "Firefox/" in ua:
+        browser = "Firefox"
+    elif "Chrome/" in ua:
+        browser = "Chrome"
+    elif "Safari/" in ua:
+        browser = "Safari"
+    os_name = ""
+    if "Windows" in ua:
+        os_name = "Windows"
+    elif "iPhone" in ua or "iPad" in ua:
+        os_name = "iOS"
+    elif "Android" in ua:
+        os_name = "Android"
+    elif "Mac OS X" in ua or "Macintosh" in ua:
+        os_name = "macOS"
+    elif "Linux" in ua:
+        os_name = "Linux"
+    if browser and os_name:
+        return f"{browser} / {os_name}"
+    if browser:
+        return browser
+    if os_name:
+        return os_name
+    return ua[:32] + ("…" if len(ua) > 32 else "")
+
+
+def format_actor(actor: str) -> str:
+    if "/" in actor:
+        name, dev = actor.split("/", 1)
+        return f"<div class=actor-name>{escape(name)}</div><div class='actor-dev muted'>{escape(dev)}</div>"
+    return f"<div class=actor-name>{escape(actor)}</div>"
+
+
+def _fmt_diff_val(v) -> str:
+    if isinstance(v, bool):
+        return "true" if v else "false"
+    if v is None:
+        return "none"
+    return str(v)
+
+
+def format_diff(before_raw: str | None, after_raw: str | None) -> str:
+    try:
+        before = json.loads(before_raw) if before_raw else None
+    except ValueError:
+        before = None
+    try:
+        after = json.loads(after_raw) if after_raw else None
+    except ValueError:
+        after = None
+    if isinstance(before, dict) or isinstance(after, dict):
+        b = before if isinstance(before, dict) else {}
+        a = after if isinstance(after, dict) else {}
+        keys = sorted(set(b) | set(a))
+        lines = []
+        for k in keys:
+            if k in b and k in a:
+                lines.append(f"<div class=diff-line><span class=diff-key>{escape(k)}:</span> "
+                             f"{escape(_fmt_diff_val(b[k]))} → {escape(_fmt_diff_val(a[k]))}</div>")
+            elif k in a:
+                lines.append(f"<div class=diff-line><span class=diff-key>{escape(k)}:</span> "
+                             f"{escape(_fmt_diff_val(a[k]))}</div>")
+            else:
+                lines.append(f"<div class=diff-line><span class=diff-key>{escape(k)}:</span> "
+                             f"{escape(_fmt_diff_val(b[k]))} → —</div>")
+        return f"<div class=diff-lines>{''.join(lines)}</div>" if lines else ""
+    raw = f"{before_raw or ''}{' → ' if before_raw and after_raw else ''}{after_raw or ''}"
+    return f"<pre class=diff>{escape(raw)}</pre>" if raw else ""
+
+
+def public_kind(pattern: str, host_kind: str) -> str:
+    if "/" in pattern:
+        path = pattern.partition("/")[2]
+        if path.endswith("/*"):
+            return "wildcard"
+        if path.endswith("*"):
+            return "prefix"
+    return host_kind
 
 
 def sort_people(people: list[dict], key: str, direction: str) -> list[dict]:
@@ -337,8 +428,10 @@ def create_app(cfg: Config, store: Store, mode: str = "web") -> Starlette:
                                         headers=headers)
             return deny(401, "Authentication required")
         if not ident.admin:
-            return html(f"<div class=card><h1>No admin access</h1><p>{escape(ident.name)} is not "
-                        "an admin account.</p></div>", 403, narrow=True, scripts=())
+            return html(f"<div class='card card-bad'>{pages.card_bar(site, '403 NO ACCESS')}<h1>No admin access</h1>"
+                        f"<p>{escape(ident.name)} is not an admin account.</p>"
+                        f"<div class='row mt-lg'><a class='btn primary' href='{escape(cfg.auth_origin)}/'>Back to {escape(site)}</a></div></div>",
+                        403, narrow=True, scripts=())
         adm = store.admin_session(token, "web", cfg.admin_idle, parent, ident.credential_id)
         if adm is None:
             return enter_page(ident) if is_get else deny(401, "Confirm with your passkey first")
@@ -419,7 +512,7 @@ def create_app(cfg: Config, store: Store, mode: str = "web") -> Starlette:
 
     def lan_login_form(error: str = "") -> HTMLResponse:
         return html(f"""
-<div class=card><h1>Passkey gateway admin</h1>
+<div class='card {('card-bad' if error else 'card-neutral')}'>{pages.card_bar(site, 'LAN ADMIN')}<h1>Passkey gateway admin</h1>
 <p class=muted>{escape(site)} · {identity()}</p>
 <form method=post action=/login>
   <label for=pw>Admin password</label><input id=pw type=password name=password autofocus>
@@ -428,7 +521,7 @@ def create_app(cfg: Config, store: Store, mode: str = "web") -> Starlette:
 
     def enter_page(ident: Identity) -> HTMLResponse:
         return html(f"""
-<div class=card><h1>Passkey gateway admin</h1>
+<div class='card card-warn'>{pages.card_bar(site, 'STEP-UP')}<h1>Passkey gateway admin</h1>
 <p class=muted>{escape(site)} · {identity()}</p>
 <p>Signed in as <strong>{escape(ident.name)}</strong> ({escape(ident.label or 'passkey')}).
 Confirm with your passkey to open the admin panel.</p>
@@ -595,9 +688,10 @@ Confirm with your passkey to open the admin panel.</p>
     # ---- pages ---------------------------------------------------------
 
     def findings_table(findings, where: str = "Router") -> str:
+        ordered = sorted(findings, key=lambda f: SEVERITY_ORDER.get(f.severity, 9))
         rows = "".join(f"<tr><td><span class='pill {f.severity}'>{f.severity}</span></td>"
                        f"<td>{escape(f.kind)}</td><td>{escape(f.router)}</td><td>{escape(f.message)}</td></tr>"
-                       for f in findings)
+                       for f in ordered)
         return (f"<table><tr><th></th><th>Kind</th><th>{where}</th><th>Finding</th></tr>{rows}</table>"
                 if rows else "<p class=muted>No lint findings.</p>")
 
@@ -607,15 +701,18 @@ Confirm with your passkey to open the admin panel.</p>
         at, found = checks.stored(store)
         if at is None:
             return "<p class=muted>Reachability and DNS checks have not run yet.</p>"
-        bad = checks.problems(found)
+        bad = sorted(checks.problems(found), key=lambda f: SEVERITY_ORDER.get(f.severity, 9))
+        passing = [f for f in found if f.severity in ("ok", "info")]
         errors = sum(f.severity == "error" for f in bad)
         state = ("<span class='pill ok'>ok</span>" if not bad else
                  f"<span class='pill {'error' if errors else 'warning'}'>{len(bad)} "
                  f"problem{'s' if len(bad) != 1 else ''}</span>")
-        return (f"<p>Reachability and DNS {state} · checked {fmt_time(at)} · "
-                "<code>gatewayctl check</code> runs them now</p>"
-                f"<details{' open' if bad else ''}><summary>Checks</summary>"
-                f"{findings_table(found, 'Host')}</details>")
+        prob_html = (f"<details{' open' if errors or bad else ''}><summary>Problems ({len(bad)})</summary>"
+                     f"{findings_table(bad, 'Host')}</details>" if bad else "")
+        pass_html = (f"<details><summary>Passing checks ({len(passing)})</summary>"
+                     f"{findings_table(passing, 'Host')}</details>" if passing else "")
+        return (f"<p>Reachability and DNS {state} · checked <span class=ts>{fmt_time(at)}</span> · "
+                f"<code>gatewayctl check</code> runs them now</p>{prob_html}{pass_html}")
 
     def discovery_section() -> str:
         disc = store.get_meta("discovery")
@@ -625,13 +722,14 @@ Confirm with your passkey to open the admin panel.</p>
             return "<p class=muted>Waiting for the first poll of the Traefik API.</p>"
         state = ("<span class='pill ok'>ok</span>" if disc["ok"] else
                  f"<span class='pill error'>failing</span> <code>{escape(disc.get('error') or '')}</code>")
-        findings = lint(store.routers(), policies.get(), cfg, store.get_meta("forwardauth_middlewares"))
+        findings = sorted(lint(store.routers(), policies.get(), cfg, store.get_meta("forwardauth_middlewares")),
+                          key=lambda f: SEVERITY_ORDER.get(f.severity, 9))
         errors = sum(f.severity == "error" for f in findings)
         summary = (f"{len(findings)} lint finding{'s' if len(findings) != 1 else ''}"
                    + (f", <span class=error>{errors} error{'s' if errors != 1 else ''}</span>" if errors else ""))
-        return (f"<p>Traefik API {state} · last success {fmt_time(disc.get('ok_at'))} · "
+        return (f"<p>Traefik API {state} · last success <span class=ts>{fmt_time(disc.get('ok_at'))}</span> · "
                 f"{disc.get('routers', 0)} routers</p>"
-                + (f"<details><summary>{summary}</summary>{findings_table(findings)}</details>"
+                + (f"<details{' open' if errors else ''}><summary>{summary}</summary>{findings_table(findings)}</details>"
                    if findings else "<p class=muted>No lint findings.</p>"))
 
     def health_issues() -> list[str]:
@@ -861,8 +959,8 @@ including this browser. Passkeys stay valid; everyone signs in again.</p>{revoke
             empty = f"<div class='card mb'><div class='row empty'><p class=instr>No passkeys and no open invite.</p>{new}</div></div>"
 
         entries = store.audit_log(person=pid, limit=20)
-        arows = "".join(f"""<tr><td title='{fmt_date(e['at'])}'>{fmt_time(e['at'])}</td><td>{escape(e['actor'])}</td>
-<td>{escape(e['action'])}</td><td><pre class=diff>{escape(e['before'] or '')}{' → ' if e['before'] and e['after'] else ''}{escape(e['after'] or '')}</pre></td></tr>"""
+        arows = "".join(f"""<tr><td class=ts title='{fmt_date(e['at'])}'>{fmt_time(e['at'])}</td><td>{format_actor(e['actor'])}</td>
+<td><code>{escape(e['action'])}</code></td><td>{format_diff(e['before'], e['after'])}</td></tr>"""
                         for e in entries)
         activity = (f"""<section class=panel><div class=panel-head><h2>Activity</h2><a class=head-link href='/audit?person={pid}'>Full audit log for {name}</a></div>
 <div class='table-scroll'>{f"<table><thead><tr><th>When</th><th>Actor</th><th>Action</th><th>Change</th></tr></thead><tbody>{arows}</tbody></table>" if arows
@@ -998,8 +1096,8 @@ including this browser. Passkeys stay valid; everyone signs in again.</p>{revoke
                  "<div class=card><p class=muted>Nothing discovered.</p></div>")
         head = f"""<div class=tab-head><h1>Services</h1><p class='muted intro'>Every host the Traefik API reports a router for, and who can reach it.
 Hosts Traefik does not route are not listed. Hover a router for its rule.</p><div class=tab-acts>{toggle}</div></div>"""
-        return head, f"""<div class='card flush mb diag-panel'><div class=diag-block>{discovery_section()}</div><div class=diag-block>{checks_section()}</div></div>
-{table}"""
+        return head, f"""{table}
+<div class='card flush mt diag-panel'><div class=diag-block>{discovery_section()}</div><div class=diag-block>{checks_section()}</div></div>"""
 
     def pattern_form(ctx: Ctx, back: str, action: str, fields: dict, with_scope: bool,
                      matches: str = "", cls: str = "card") -> str:
@@ -1086,7 +1184,7 @@ on to every host it matches, so keep patterns for outside hosts narrow (a regex 
 {PATTERN_HELP}{pattern_form(ctx, '/scopes', '/scopes', fields or prefill(qp), True, matches, cls='')}</div></section>"""
 
     def public_list(ctx: Ctx, qp, fields: dict | None = None, matches: str = "") -> tuple[str, str]:
-        rows = "".join(f"""<tr><td><code>{escape(r['pattern'])}</code></td><td>{r['kind']}</td>
+        rows = "".join(f"""<tr><td><code>{escape(r['pattern'])}</code></td><td>{public_kind(r['pattern'], r['kind'])}</td>
 <td class=acts>{form(ctx, '/public/remove', f"<input type=hidden name=pattern value='{escape(r['pattern'])}'>"
           "<button class='small danger'>Remove</button>", back='/public', stepup='1')}</td></tr>"""
                        for r in store.public_patterns())
@@ -1105,12 +1203,23 @@ through the gateway, which strips its cookies and spoofed identity headers befor
         hours = qp.get("hours", "")
         since = now() - int(float(hours) * 3600) if hours.replace(".", "", 1).isdigit() else None
         person = int(qp["person"]) if str(qp.get("person", "")).isdigit() else None
-        rows = "".join(f"""<tr><td>{fmt_time(a['at'])}</td><td>{escape(a['actor'])}</td>
-<td>{escape(a['action'])}</td><td>{escape(a['target'] or '')}</td>
-<td><pre class=diff>{escape(a['before'] or '')}{' → ' if a['before'] and a['after'] else ''}{escape(a['after'] or '')}</pre></td>
-<td>{escape(a['ip'] or '')}</td><td class=muted>{escape((a['user_agent'] or '')[:60])}</td></tr>"""
-                       for a in store.audit_log(since=since, actor=qp.get("actor", ""),
-                                                action=qp.get("action", ""), person=person))
+        arows = []
+        for a in store.audit_log(since=since, actor=qp.get("actor", ""),
+                                 action=qp.get("action", ""), person=person):
+            raw_json = ""
+            if a["before"] or a["after"]:
+                raw_json = f"{a['before'] or ''}{' → ' if a['before'] and a['after'] else ''}{a['after'] or ''}"
+            meta_rows = "".join([
+                f"<dt>IP</dt><dd>{escape(a['ip'] or '—')}</dd>",
+                f"<dt>Agent</dt><dd>{escape(a['user_agent'] or '—')}</dd>",
+                f"<dt>Raw</dt><dd><pre class=diff>{escape(raw_json or '—')}</pre></dd>",
+            ])
+            client = (f"<span class=ua-short>{escape(short_ua(a['user_agent'] or ''))}</span>"
+                      f"<details class=audit-more><summary>Details</summary><dl class=audit-meta>{meta_rows}</dl></details>")
+            arows.append(f"""<tr><td class=ts>{fmt_time(a['at'])}</td><td>{format_actor(a['actor'])}</td>
+<td><code>{escape(a['action'])}</code></td><td>{escape(a['target'] or '—')}</td>
+<td>{format_diff(a['before'], a['after'])}</td><td>{client}</td></tr>""")
+        rows = "".join(arows)
         scope_note = ""
         if person is not None:
             acct = store.account(person)
@@ -1125,7 +1234,7 @@ through the gateway, which strips its cookies and spoofed identity headers befor
   <div><label>Last N hours</label><input name=hours value='{escape(hours)}'></div>
   <button>Filter</button></form>
 <div class='card flush scroll'><table class=audit><thead><tr><th>When</th><th>Actor</th><th>Action</th><th>Target</th><th>Change</th>
-<th>IP</th><th>Agent</th></tr></thead><tbody>{rows or "<tr><td colspan=7 class=muted>No entries.</td></tr>"}</tbody></table></div>"""
+<th>Client</th></tr></thead><tbody>{rows or "<tr><td colspan=6 class=muted>No entries.</td></tr>"}</tbody></table></div>"""
 
     RENDER = {"/": dashboard, "/services": services, "/scopes": scopes,
               "/public": public_list, "/audit": audit_page}

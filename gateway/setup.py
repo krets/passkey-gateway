@@ -271,7 +271,7 @@ def auth_app(cfg: Config) -> Starlette:
         return PlainTextResponse("ok (setup mode)")
 
     async def other(request: Request) -> Response:
-        return HTMLResponse(pages.page("Being set up", """<div class=card><h1>Being set up</h1>
+        return HTMLResponse(pages.page("Being set up", f"""<div class='card card-neutral'>{pages.card_bar('Passkey gateway', '503 SETUP')}<h1>Being set up</h1>
 <p>This gateway is not configured yet. Its administrator finishes setup on the server.</p></div>""",
                                        narrow=True), 503, headers=headers)
 
@@ -290,8 +290,9 @@ def wizard_app(env: dict[str, str], cfg: Config, store: Store, problems: list[st
     sessions: dict[str, str] = {}   # setup cookie -> CSRF token, in memory: a restart ends them
     done = False
 
-    def html(body: str, status: int = 200) -> HTMLResponse:
-        return HTMLResponse(pages.page("Gateway setup", body, mid=True, scripts=("copy.js",)),
+    def html(body: str, status: int = 200, *, narrow: bool = False) -> HTMLResponse:
+        return HTMLResponse(pages.page("Gateway setup", body, narrow=narrow, mid=not narrow,
+                                       scripts=("copy.js",)),
                             status, headers=headers)
 
     def csrf_of(request: Request) -> str | None:
@@ -528,11 +529,11 @@ the domain changed or you need a fresh passkey link, run
         given = request.query_params.get("token")
         if given is not None:
             if not limiter.allow(request.client.host if request.client else ""):
-                return html("<div class=card><p>Too many attempts. Wait a minute.</p></div>", 429)
+                return html(f"<div class='card card-bad'>{pages.card_bar('Passkey gateway', '429 LIMIT')}<h1>Too many attempts</h1><p>Wait a minute and try again.</p></div>", 429, narrow=True)
             if done or not hmac.compare_digest(given, token):
                 log.warning("Setup: wrong or stale token")
-                return html("""<div class=card><h1>Setup link expired</h1><p>This link is not the
-current one. Run <code>docker compose logs gateway</code> for the current link.</p></div>""", 403)
+                return html(f"""<div class='card card-bad'>{pages.card_bar('Passkey gateway', '403 EXPIRED')}<h1>Setup link expired</h1><p>This link is not the
+current one. Run <code>docker compose logs gateway</code> for the current link.</p></div>""", 403, narrow=True)
             sid = secrets.token_urlsafe(32)
             sessions[sid] = secrets.token_urlsafe(24)
             resp = RedirectResponse("/setup", 303, headers=headers)
@@ -541,9 +542,9 @@ current one. Run <code>docker compose logs gateway</code> for the current link.<
             return resp
         csrf = csrf_of(request)
         if csrf is None or done:
-            return html("""<div class=card><h1>Gateway setup</h1><p>Open the setup link from the log:
+            return html(f"""<div class='card card-neutral'>{pages.card_bar('Passkey gateway', '401 LOCKED')}<h1>Gateway setup</h1><p>Open the setup link from the log:
 <code>docker compose logs gateway</code>. It is also in the file <code>setup-token</code> next to the
-database.</p></div>""", 401)
+database.</p></div>""", 401, narrow=True)
         traefik = await asyncio.to_thread(detect.detect, cfg, api_url_of({})) if external else None
         return form_page(csrf, traefik=traefik)
 
