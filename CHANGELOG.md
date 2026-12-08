@@ -6,6 +6,13 @@ Keep a Changelog, versions follow Semantic Versioning, and each release is a
 
 ## Unreleased
 
+### Added
+
+- Routes from the admin panel: a **Routes** tab (and `gatewayctl routes`) sends a host
+  to a backend without access to the Docker host, written for Traefik's file provider.
+  Off until `GATEWAY_ROUTE_TARGETS` lists where routes may point. The bundled Traefik
+  now resolves `host.docker.internal` to the Docker host.
+
 ### Changed
 
 - The break-glass LAN admin moved from port 8081 to 8571, which is less likely

@@ -79,11 +79,17 @@ class Config:
     self_invites: bool = True           # signed-in people may invite another passkey of their own
     self_invite_ttl: int = 15 * 60
     default_max_passkeys: int = 2
+    # Routes from the admin panel (see routes.py): what their targets may be. Empty: off.
+    route_targets: list[str] = field(default_factory=list)
 
     def __post_init__(self):
         self.rp_name = self.rp_name or self.rp_id
         self.redirect_domains = self.redirect_domains or [self.cookie_domain]
         self.cert_domain = self.cert_domain or (self.rp_id if self.host_only else self.cookie_domain)
+
+    @property
+    def routes_enabled(self) -> bool:
+        return bool(self.route_targets and self.traefik_dynamic_dir)
 
     @property
     def auth_origin(self) -> str:
@@ -215,6 +221,11 @@ class Config:
             out.append("GATEWAY_SELF_INVITE_MINUTES must be between 1 and 1440")
         if self.default_max_passkeys < 1:
             out.append("GATEWAY_DEFAULT_MAX_PASSKEYS must be at least 1")
+        if self.route_targets and not self.traefik_dynamic_dir:
+            out.append("GATEWAY_ROUTE_TARGETS needs TRAEFIK_DYNAMIC_DIR: routes are written "
+                       "for Traefik's file provider")
+        from .routes import target_problems
+        out += target_problems(self.route_targets)
         if self.admin_rate_limit_per_minute > self.rate_limit_per_minute:
             out.append("GATEWAY_ADMIN_RATE_LIMIT_PER_MINUTE must not exceed "
                        "GATEWAY_RATE_LIMIT_PER_MINUTE")
@@ -293,6 +304,7 @@ def from_env(env: dict[str, str] | None = None) -> Config:
         cert_domain=g("TRAEFIK_CERT_DOMAIN").lower().lstrip("*."),
         check_seconds=int(g("GATEWAY_CHECK_SECONDS", "900")),
         check_ca_file=g("GATEWAY_CHECK_CA_FILE"),
+        route_targets=_list(g("GATEWAY_ROUTE_TARGETS")),
     )
 
 

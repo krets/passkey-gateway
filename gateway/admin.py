@@ -31,7 +31,7 @@ from webauthn import generate_authentication_options, options_to_json, verify_au
 from webauthn.helpers import base64url_to_bytes
 from webauthn.helpers.structs import PublicKeyCredentialDescriptor, UserVerificationRequirement
 
-from . import __version__, pages
+from . import __version__, pages, routes
 from .config import Config
 from . import checks
 from .checks import PROBE_PREFIX
@@ -45,7 +45,7 @@ from .store import Identity, Store, normalize_scopes, now, sha256
 
 LAN_TTL = 12 * 3600
 STEPUP_COOKIE = "pkg_stepup"
-PAGES = ("/", "/services", "/scopes", "/public", "/audit")
+PAGES = ("/", "/services", "/routes", "/scopes", "/public", "/audit")
 PERSON_RE = re.compile(r"^/people/(\d+)$")
 DAY = 86400
 SOON = DAY  # an Expires cell turns amber below this
@@ -60,7 +60,7 @@ DESC_FIRST = ("passkeys", "login", "sessions")
 LIST_PARAMS = ("sort", "dir", "q")
 # POST paths whose form lives on a page: on an error that page is re-rendered with
 # the submitted values, so nothing typed is lost.
-FORM_PAGES = {"/accounts": "/", "/scopes": "/scopes", "/public": "/public"}
+FORM_PAGES = {"/accounts": "/", "/scopes": "/scopes", "/public": "/public", "/routes": "/routes"}
 
 
 def safe_back(back: str) -> str:
@@ -470,8 +470,10 @@ def create_app(cfg: Config, store: Store, mode: str = "web") -> Starlette:
         role = "alert" if error else "status"
         return f"<div class='card flash {cls}' role={role}{mark}>{escape(text)}</div>"
 
-    TABS = (("/", "People"), ("/services", "Services"), ("/scopes", "Scopes"),
-            ("/public", "Public access"), ("/audit", "Audit log"))
+    # Routes are written for Traefik's file provider: no tab without one to write to.
+    TABS = (("/", "People"), ("/services", "Services"),
+            *((("/routes", "Routes"),) if cfg.traefik_dynamic_dir else ()),
+            ("/scopes", "Scopes"), ("/public", "Public access"), ("/audit", "Audit log"))
 
     def identity() -> str:
         """What this panel administers: the site, the hosts it protects and where people sign in."""
@@ -1007,6 +1009,8 @@ including this browser. Passkeys stay valid; everyone signs in again.</p>{revoke
             pills += " <span class='pill ungated' title='Reaches the backend without the gateway'>ungated</span>"
         if r["stale"]:
             pills += " <span class='pill stale'>stale</span>"
+        if r["name"].startswith(routes.PREFIX):
+            pills += " <a class=muted href=/routes>on Routes</a>"
         return (f"<div title='{escape(tip)}'><code>{escape(r['name'])}</code> "
                 f"<span class=muted>{escape(eps)}</span>{pills}</div>")
 
@@ -1236,7 +1240,80 @@ through the gateway, which strips its cookies and spoofed identity headers befor
 <div class='card flush scroll'><table class=audit><thead><tr><th>When</th><th>Actor</th><th>Action</th><th>Target</th><th>Change</th>
 <th>Client</th></tr></thead><tbody>{rows or "<tr><td colspan=6 class=muted>No entries.</td></tr>"}</tbody></table></div>"""
 
-    RENDER = {"/": dashboard, "/services": services, "/scopes": scopes,
+    def who_gets_in(host: str, policy, held) -> tuple[str, str]:
+        """(who reaches a routed host, the action that changes it) for the Routes page."""
+        q = quote(host, safe="")
+        give = f"<a class='btn small' href='/scopes?pattern={q}#add'>Give it a scope</a>"
+        status = host_status({"kind": "exact", "value": host}, True, policy)
+        if status == "protected":
+            found = sorted(policy.scopes_for(host))
+            people = sum(bool("*" in sc or sc & set(found)) for sc in held)
+            return (", ".join(f"<a href='/?q={quote(sc)}'>{escape(sc)}</a>" for sc in found)
+                    + f" <span class=muted>· {people} {'person' if people == 1 else 'people'}</span>", "")
+        if status == "public":
+            return "Anyone, without signing in", ""
+        if status == "unscoped":
+            return "All-access (<code>*</code>) only", give
+        return "<span class=error>Nobody yet</span>", give
+
+    def routes_page(ctx: Ctx, qp, fields: dict | None = None) -> tuple[str, str]:
+        head = """<div class=tab-head><h1>Routes</h1><p class='muted intro'>Send a host to a backend without
+touching the Docker host: Traefik picks up a new route within seconds. Every route passes the gateway,
+so nobody but all-access people get in until its host has a scope.</p></div>"""
+        if not cfg.traefik_dynamic_dir:
+            return head, ("<div class=card><p class=muted>Routes need Traefik's file provider "
+                          "(TRAEFIK_DYNAMIC_DIR), which this gateway does not write to.</p></div>")
+        policy, held = policies.get(), scope_holders()
+        live = {r.name.split("@")[0]: r for r in store.routers()}
+        rows = []
+        for r in store.routes():
+            who, act = who_gets_in(r["host"], policy, held)
+            found = live.get(routes.router_name(r))
+            traefik = ("" if not cfg.traefik_api_url else
+                       "<span class=muted>waiting for Traefik</span>" if found is None else
+                       f"<span class='pill {'ok' if found.status == 'enabled' else 'error'}'>"
+                       f"{escape(found.status)}</span>")
+            insecure = " <span class=muted>· certificate not checked</span>" if r["insecure"] else ""
+            remove = form(ctx, "/routes/remove",
+                          f"<input type=hidden name=host value='{escape(r['host'])}'>"
+                          "<button class='small danger'>Remove</button>", back="/routes", stepup="1",
+                          confirm=f"Remove the route for {r['host']}? Traefik stops serving it.")
+            link = f"https://{r['host']}/"
+            rows.append(f"""<tr><td><a href='{escape(link)}' rel=noreferrer><code>{escape(r['host'])}</code></a></td>
+<td><code>{escape(r['target'])}</code>{insecure}</td><td>{who}</td><td>{traefik}</td>
+<td class=acts>{act} {remove}</td></tr>""")
+        if not cfg.routes_enabled:
+            note = ("<div class='card mb attention'><strong>Routes are off.</strong> Set "
+                    "<code>GATEWAY_ROUTE_TARGETS</code> on the gateway to the networks and names "
+                    "routes may point to, e.g. <code>containers host.docker.internal</code>, then "
+                    "<code>docker compose up -d</code>. Until then Traefik serves none of the routes "
+                    "below. See <code>docs/admin.md</code>.</div>")
+            add = ""
+        else:
+            note = ""
+            f = fields or {}
+            allowed = " ".join(f"<code>{escape(a)}</code>" for a in cfg.route_targets)
+            add = form(ctx, "/routes", f"""<div class=grid>
+  <div><label for=route-host>Host</label><input id=route-host name=host required
+    value='{escape(f.get('host', ''))}' placeholder='app.{escape(cfg.service_domain)}'></div>
+  <div><label for=route-target>Backend URL</label><input id=route-target name=target required
+    value='{escape(f.get('target', ''))}' placeholder='http://app:8080'></div></div>
+<label class='check mt'><input type=checkbox name=insecure value=1{' checked' if f.get('insecure') else ''}>
+  <span>The backend is https with a self-signed certificate (Traefik will not check it)</span></label>
+<div class='row mt'><button class=primary>Add route</button></div>""", back="/routes", cls="", stepup="1")
+            add = f"""<section class=panel id=add><div class=panel-head><h2>Add a route</h2></div>
+<div class=panel-body><p class=muted>Allowed backends (<code>GATEWAY_ROUTE_TARGETS</code>): {allowed}.
+<code>containers</code> means a container name on Traefik's network, e.g. <code>http://grafana:3000</code>;
+a port published on the Docker host is <code>http://host.docker.internal:PORT</code> when that name is allowed.
+The host needs DNS pointing here{'' if cfg.cert_wildcard else ', and Traefik requests a certificate for it'}.</p>
+{add}</div></section>"""
+        table = (f"""<section class='panel mb'><div class=panel-head><h2>Routes</h2></div>
+<div class=table-scroll><table class=routes><thead><tr><th>Host</th><th>Backend</th><th>Who gets in</th>
+<th>Traefik</th><th class=acts><span class=sr>Actions</span></th></tr></thead>
+<tbody>{''.join(rows) or "<tr><td colspan=5 class=muted>No routes yet.</td></tr>"}</tbody></table></div></section>""")
+        return head, note + table + add
+
+    RENDER = {"/": dashboard, "/services": services, "/routes": routes_page, "/scopes": scopes,
               "/public": public_list, "/audit": audit_page}
 
     def render(ctx: Ctx, path: str, qp, fields: dict | None = None, shown: str = "",
@@ -1623,6 +1700,22 @@ through the gateway, which strips its cookies and spoofed identity headers befor
             return Flash(f"Added {text} to the public list.")
         return fn
 
+    def add_route(ctx, params, f, request):
+        row = routes.add(cfg, store, str(f.get("host", "")), str(f.get("target", "")),
+                         bool(f.get("insecure")))
+        audit(ctx, "route.add", row["host"], after=routes.describe(row))
+        if policies.get().scopes_for(row["host"]) or policies.get().is_public(row["host"]):
+            return Flash(f"Added {row['host']} → {row['target']}. Traefik serves it within seconds.")
+        return Flash(f"Added {row['host']} → {row['target']}. Only all-access people get in until "
+                     "its host has a scope: add one below.", to=f"/scopes?pattern={quote(row['host'], safe='')}#add")
+
+    def remove_route(ctx, params, f, request):
+        row = routes.remove(cfg, store, str(f.get("host", "")))
+        if row is None:
+            raise ValueError("No such route.")
+        audit(ctx, "route.remove", row["host"], before=routes.describe(row))
+        return Flash(f"Removed the route for {row['host']}.")
+
     def remove_scope_pattern(ctx, params, f, request):
         scope, pattern = str(f.get("scope", "")), str(f.get("pattern", ""))
         if not store.remove_scope_pattern(scope, pattern):
@@ -1788,7 +1881,7 @@ through the gateway, which strips its cookies and spoofed identity headers befor
     async def old_invites(request: Request) -> Response:
         return RedirectResponse("/", 301, headers=headers)  # the people table moved to the dashboard
 
-    routes = [Route(path, view(path)) for path in PAGES] + [
+    endpoints = [Route(path, view(path)) for path in PAGES] + [
         Route("/people/{id:int}", person_view),
         Route("/invites", old_invites),
         Route("/favicon.ico", pages.favicon),
@@ -1820,11 +1913,13 @@ through the gateway, which strips its cookies and spoofed identity headers befor
         Route("/scopes/remove", action(remove_scope_pattern, stepup=True), methods=["POST"]),
         Route("/public", action(pattern_action("public"), stepup=saving), methods=["POST"]),
         Route("/public/remove", action(remove_public, stepup=True), methods=["POST"]),
+        Route("/routes", action(add_route, stepup=True), methods=["POST"]),
+        Route("/routes/remove", action(remove_route, stepup=True), methods=["POST"]),
     ]
     if web:
-        routes += [Route(HANDOFF_PATH, handoff),
+        endpoints += [Route(HANDOFF_PATH, handoff),
                    Route("/api/stepup/options", stepup_options, methods=["POST"]),
                    Route("/api/stepup/verify", stepup_verify, methods=["POST"])]
     else:
-        routes += [Route("/login", lan_login, methods=["POST"])]
-    return Starlette(routes=routes)
+        endpoints += [Route("/login", lan_login, methods=["POST"])]
+    return Starlette(routes=endpoints)

@@ -74,6 +74,9 @@ services:
       GATEWAY_CHECK_SECONDS: ${GATEWAY_CHECK_SECONDS:-}
       GATEWAY_CHECK_CA_FILE: ${GATEWAY_CHECK_CA_FILE:-}
       GATEWAY_SEED_CONFIG: ${GATEWAY_SEED_CONFIG:-}
+      # Routes from the admin panel: where they may point. Blank: no routes. See
+      # docs/admin.md, e.g. "containers host.docker.internal".
+      GATEWAY_ROUTE_TARGETS: ${GATEWAY_ROUTE_TARGETS:-}
     volumes:
       - gateway-data:/data
     # LAN break-glass admin UI. Docker-published ports bypass ufw/firewalld INPUT

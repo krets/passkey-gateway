@@ -238,6 +238,7 @@ SQLite. Secrets (invite tokens, session, admin session and host session IDs, cha
 | challenges | id\_hash, purpose, challenge, invite\_id, binding, expires\_at | Single-use WebAuthn challenges, and the reachability probe's secret. |
 | scope\_patterns | scope, pattern, kind | Unique per (scope, pattern). |
 | public\_patterns | pattern, kind | |
+| routes | host, target, insecure | Routes from the admin panel, written for Traefik's file provider. |
 | services | name, provider, rule, hosts, entrypoints, middlewares, status, gated, stale, first\_seen, last\_seen | Discovered routers. Never read by forwardAuth. |
 | audit | at, actor, action, target, before, after, ip, user\_agent | |
 | meta | key, value | Discovery status, seed marker, policy revision, identity settings from setup, break-glass password (scrypt hash), last check results. |
@@ -280,14 +281,15 @@ Claude.ai custom connectors cannot use a passkey cookie. They speak the MCP auth
 
 Until then, such hosts go on the public list (protected some other way) or bypass the gateway.
 
-## Managed routes (idea)
+## Managed routes
 
-A service that lives only on the LAN (another proxy, or a bare `http://<ip>:<port>`) has no router on the public Traefik, so the gateway never sees it and Services does not list it. Exposing it today means hand-writing a file-provider route ([deploy.md](deploy.md#services-on-other-machines)). Since the gateway already writes `passkey-gateway.yml` into `TRAEFIK_DYNAMIC_DIR`, the admin Services page could offer **Expose a service**: host, upstream URL, scope (new or existing), and an option to skip TLS verification for self-signed backends. Saving writes the router and service into that file, creates the scope pattern and records the change in the audit log; Services then shows managed, label-discovered and other-provider routes side by side.
+A service with no router on Traefik (a container with no labels, a port published on the host, a box on the LAN) can be routed from the admin panel's **Routes** tab or `gatewayctl routes`, without access to the Docker host. A route is a host and a backend URL, with an option to skip TLS verification for a self-signed https backend. The gateway stores routes in the database and writes them to `passkey-gateway-routes.yml` next to its own file in `TRAEFIK_DYNAMIC_DIR`, which Traefik reloads on its own. Discovery then lists them on Services like any other router.
 
-- Only where the gateway writes Traefik's dynamic file (the bundled stack, or an existing Traefik with the directory mounted); elsewhere the form shows the YAML to paste instead.
-- Step-up required: it points the internet-facing Traefik at any LAN address, which an admin could already do by editing files, but now in one click.
-- Deliberately host → URL only, not a Traefik config editor; headers, path rules and the like stay in the operator's own files.
-- A backend that keeps a second, LAN-entrypoint router on the same Traefik trips the "protected on one router, open on another" lint error; reach it directly on the LAN instead.
+- **Opt-in on the host.** Routes are off until `GATEWAY_ROUTE_TARGETS` lists where they may point: `containers` (single-label names, i.e. containers on Traefik's Docker network), CIDRs, and exact hostnames such as `host.docker.internal` (which the bundled Traefik resolves to the Docker host). Loopback, link-local and the gateway and Traefik themselves are refused regardless. Turning routes off removes the file, so Traefik drops them; the rows stay.
+- **Why the allowlist.** Scopes decide who reaches what is routed; routes decide what is routed. Without a bound, a hijacked admin session could put any address Traefik can reach (a router's admin page, the Traefik API) on the internet, behind a passkey only it holds, or on the public list. The allowlist keeps that reach to what the operator chose on the host.
+- **Closed by default.** Each route is gated, by the entrypoint middleware on the bundled stack or by the gateway middleware on its router in `PROTECT_MODE=router` (never both: a second pass would see the cookies the first one stripped). Until a scope matches its host only `*` reaches it.
+- **Step-up and audit.** Adding or removing a route needs a fresh passkey assertion and is logged (`route.add`, `route.remove`).
+- **Small on purpose.** Host → URL only, not a Traefik config editor. A host another router already serves is refused. Headers, path rules and the like stay in the operator's own files.
 
 ## Implementation
 

@@ -6,6 +6,7 @@
 - [Accounts, invites and passkeys](#accounts-invites-and-passkeys)
 - [Scope patterns](#scope-patterns)
 - [The public list](#the-public-list)
+- [Routes](#routes)
 - [Database vs config.toml](#database-vs-configtoml)
 
 ## Ways in
@@ -16,7 +17,7 @@
   session: host-only `Secure; HttpOnly; SameSite=Strict` cookie, stored hashed, bound to
   the parent session and passkey, 15 min idle / 1 h absolute. Creating an admin or `*`
   account (or inviting to one), granting or removing the admin flag, changing scopes or
-  patterns, revoking anything, or changing the public list needs another assertion if the
+  patterns, revoking anything, or changing the public list or routes needs another assertion if the
   last one is older than 5 minutes. The app enforces all of this itself, so it stays
   closed even if the middleware is missing.
 - **Break-glass LAN admin** on `:8571` (`ADMIN_LAN_ENABLED`, default on), password
@@ -39,6 +40,7 @@ gatewayctl set-admin ID on|off
 gatewayctl revoke-sessions (--account ID | --all)
 gatewayctl scopes list | scopes add SCOPE PATTERN | scopes remove SCOPE [PATTERN]
 gatewayctl public list | public add PATTERN | public remove PATTERN
+gatewayctl routes list | routes add HOST URL [--insecure] | routes remove HOST
 gatewayctl lint            # exit 1 on findings (PROTECT_MODE=router: on errors)
 gatewayctl check           # DNS and HTTPS reachability checks, now
 gatewayctl settings [--clear]
@@ -108,6 +110,43 @@ Non-browser clients (API clients, CLIs, remote MCP connectors such as a Claude.a
 connector) cannot sign in with a passkey. Until the OAuth phase in [spec.md](spec.md)
 exists, put such hosts on the public list (and protect them some other way) or route them
 around the gateway.
+
+## Routes
+
+The **Routes** tab sends a host to a backend that has no Traefik router of its own, a
+container without labels or a port published on the Docker host, without touching the
+host: Traefik picks the route up within seconds. It needs Traefik's file provider, so it
+works on the bundled stack (or an existing Traefik with `TRAEFIK_DYNAMIC_DIR` mounted).
+
+Routes are off until you allow them on the host, in `.env`, then `docker compose up -d`:
+
+```
+GATEWAY_ROUTE_TARGETS=containers host.docker.internal
+```
+
+That list bounds where a route may point, so that an admin session can't route to
+anything else Traefik can reach:
+
+| Entry | Allows |
+| --- | --- |
+| `containers` | single-label names: containers on Traefik's Docker network, e.g. `http://grafana:3000` |
+| `host.docker.internal` | ports published on the Docker host, e.g. `http://host.docker.internal:8096` (the bundled Traefik resolves this name) |
+| `192.168.1.0/24` | addresses on that network, e.g. `https://192.168.1.20:8006` |
+| `nas.lan` | that hostname, exactly |
+
+Loopback and link-local addresses, `traefik` and the gateway itself are refused whatever
+the list says. Leave the Docker networks' own ranges out: `containers` covers what is on
+Traefik's network, and a CIDR such as `172.16.0.0/12` would also reach Traefik's API by
+address. A port published on all interfaces is also reachable on your LAN without the
+gateway; publish it on `127.0.0.1` and it stops being reachable through
+`host.docker.internal` too, so use `containers` for a container you want only behind the
+gateway (attach it to Traefik's network, `edge` on the bundled stack).
+
+Every route passes the gateway: until a scope matches its host, only `*` gets in. After
+adding one, the panel takes you to Scopes with the host filled in. The host still needs
+DNS pointing at Traefik, and, without a wildcard certificate, Traefik requests one for it.
+A host that another router already serves is refused. Removing a route, or clearing
+`GATEWAY_ROUTE_TARGETS`, takes it out of Traefik.
 
 ## Database vs config.toml
 

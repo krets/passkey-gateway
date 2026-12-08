@@ -23,7 +23,7 @@ import re
 import sys
 import time
 
-from . import __version__, checks
+from . import __version__, checks, routes
 from .config import SETTINGS_VARS, env_settings, from_env, load
 from .discovery import Discovery, lint
 from .store import Store, normalize_scopes, now
@@ -105,6 +105,17 @@ def parser() -> argparse.ArgumentParser:
     ss.add_parser("list")
     ss.add_parser("add").add_argument("pattern")
     ss.add_parser("remove").add_argument("pattern")
+
+    s = sub.add_parser("routes", help="routes Traefik sends to a backend, as the admin panel "
+                                      "adds them (needs GATEWAY_ROUTE_TARGETS)")
+    ss = s.add_subparsers(dest="op", required=True)
+    ss.add_parser("list")
+    a = ss.add_parser("add")
+    a.add_argument("host", help="e.g. app.h.example.com")
+    a.add_argument("target", help="the backend, e.g. http://app:8080")
+    a.add_argument("--insecure", action="store_true",
+                   help="an https target with a self-signed certificate")
+    ss.add_parser("remove").add_argument("host")
 
     sub.add_parser("lint", help="check Traefik routers against the gateway; exit 1 on findings "
                    "(PROTECT_MODE=router: on errors only)")
@@ -286,6 +297,25 @@ def main(argv: list[str] | None = None, env: dict[str, str] | None = None) -> in
                     return fail("nothing matched")
                 audit("public.remove", args.pattern, before={"pattern": args.pattern})
                 print(f"public: removed {args.pattern}", file=out)
+
+        elif args.cmd == "routes":
+            if args.op == "list":
+                rows = [[r["host"], r["target"], "yes" if r["insecure"] else ""]
+                        for r in store.routes()]
+                print(table(rows, ["HOST", "TARGET", "INSECURE TLS"]), file=out)
+                if not cfg.routes_enabled:
+                    print("routes are off (GATEWAY_ROUTE_TARGETS is not set), "
+                          "so Traefik has none of these", file=sys.stderr)
+            elif args.op == "add":
+                row = routes.add(cfg, store, args.host, args.target, args.insecure)
+                audit("route.add", row["host"], after=routes.describe(row))
+                print(f"route: {row['host']} -> {row['target']}", file=out)
+            else:
+                row = routes.remove(cfg, store, args.host)
+                if row is None:
+                    return fail("no such route")
+                audit("route.remove", row["host"], before=routes.describe(row))
+                print(f"route: removed {row['host']}", file=out)
 
         elif args.cmd == "lint":
             if cfg.traefik_api_url and not Discovery(cfg, store).poll_once():

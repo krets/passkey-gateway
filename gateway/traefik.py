@@ -73,15 +73,31 @@ def write(cfg: Config, configured: bool) -> bool:
     the last good file, and without one nothing on the entrypoint passes."""
     if not cfg.traefik_dynamic_dir:
         return False
-    path = os.path.join(cfg.traefik_dynamic_dir, FILENAME)
-    content = render(cfg, configured)
+    return put(cfg.traefik_dynamic_dir, FILENAME, render(cfg, configured))
+
+
+def write_routes(cfg: Config, routes) -> bool:
+    """The admin panel's routes (see routes.py), in a file of their own. With routes
+    off (or none) the file is removed, so Traefik drops them."""
+    from . import routes as r
+    if not cfg.traefik_dynamic_dir:
+        return False
+    if not cfg.routes_enabled or not routes:
+        return remove(cfg.traefik_dynamic_dir, r.FILENAME)
+    content = r.HEADER + json.dumps(r.dynamic_config(cfg, routes), indent=2) + "\n"
+    return put(cfg.traefik_dynamic_dir, r.FILENAME, content)
+
+
+def put(directory: str, filename: str, content: str) -> bool:
+    """Atomically replace directory/filename if its content differs. True if written."""
+    path = os.path.join(directory, filename)
     try:
         with open(path) as f:
             if f.read() == content:
                 return False
     except OSError:
         pass
-    tmp = os.path.join(cfg.traefik_dynamic_dir, f".{FILENAME}.tmp")
+    tmp = os.path.join(directory, f".{filename}.tmp")
     try:
         with open(tmp, "w") as f:
             f.write(content)
@@ -90,4 +106,17 @@ def write(cfg: Config, configured: bool) -> bool:
         log.error("Could not write Traefik configuration %s: %s", path, e)
         return False
     log.info("Wrote Traefik configuration %s", path)
+    return True
+
+
+def remove(directory: str, filename: str) -> bool:
+    path = os.path.join(directory, filename)
+    try:
+        os.remove(path)
+    except FileNotFoundError:
+        return False
+    except OSError as e:
+        log.error("Could not remove Traefik configuration %s: %s", path, e)
+        return False
+    log.info("Removed Traefik configuration %s", path)
     return True

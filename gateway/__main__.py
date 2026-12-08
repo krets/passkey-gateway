@@ -56,6 +56,7 @@ async def run() -> bool:
             tasks = []
         else:
             setup.remove_token(cfg)
+            traefik.write_routes(cfg, store.routes())
             try:
                 seed = read_seed(cfg.seed_path)
                 if store.seed_policy(seed) and seed:  # an absent file still marks the DB seeded

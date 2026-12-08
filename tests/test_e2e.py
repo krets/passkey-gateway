@@ -458,3 +458,40 @@ def test_public_path_leaves_webhook_open_and_rest_gated(browser):
     finally:
         gatewayctl("public", "remove", "n8n.pk.test/webhook*")
 
+
+
+def test_route_from_the_admin_panel(browser, admin):
+    """A container with no labels, routed from the Routes tab: gated, then scoped, then gone."""
+    host, scope = f"r{RUN}.pk.test", f"routed{RUN}"
+    admin.goto(f"{ADMIN}/routes")
+    admin.fill("#route-host", host)
+    admin.fill("#route-target", "http://traefik:8080")                    # never a target
+    admin.get_by_role("button", name="Add route").click()
+    expect(admin.locator(".flash.err")).to_contain_text("Traefik itself")
+    admin.fill("#route-target", "http://unlabeled:80")
+    admin.get_by_role("button", name="Add route").click()
+    # Unscoped, so the panel goes on to Scopes with the host filled in.
+    expect(admin).to_have_url(re.compile(r"/scopes\?pattern="))
+    admin.locator("form[action='/scopes'] input[name=scope]").fill(scope)
+    admin.locator("form[action='/scopes']").get_by_role("button", name="Save").click()
+    try:
+        anon = browser.new_context().new_page()
+        anon.goto(f"https://{host}/")
+        expect(anon).to_have_url(re.compile(r"^https://auth\.pk\.test/\?rd="))
+
+        page = device(browser)
+        enroll(page, invite(admin, uniq("Rita"), scope), "Rita phone")
+        page.goto(f"https://{host}/")
+        body = page.locator("body").inner_text()
+        assert f"X-Gateway-User: {uniq('Rita')}" in body and "pkg_session" not in body
+    finally:
+        admin.goto(f"{ADMIN}/routes")
+        admin.locator("tr", has_text=host).get_by_role("button", name="Remove").click()
+        expect(admin.locator("td", has_text=host)).to_have_count(0)
+        gatewayctl("scopes", "remove", scope)
+    # Traefik drops the router: the host is no longer served at all.
+    for _ in range(20):
+        if page.goto(f"https://{host}/").status == 404:
+            break
+        page.wait_for_timeout(250)
+    assert page.goto(f"https://{host}/").status == 404

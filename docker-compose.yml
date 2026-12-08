@@ -61,6 +61,10 @@ services:
       - /var/run/docker.sock:/var/run/docker.sock:ro
       - traefik-dynamic:/etc/traefik/dynamic
       - letsencrypt:/letsencrypt
+    # Lets routes from the admin panel reach ports published on this host
+    # (http://host.docker.internal:PORT), when GATEWAY_ROUTE_TARGETS allows that name.
+    extra_hosts:
+      - host.docker.internal:host-gateway
     networks: [edge]
 
   gateway:
@@ -108,6 +112,9 @@ services:
       GATEWAY_CHECK_SECONDS: ${GATEWAY_CHECK_SECONDS:-}
       GATEWAY_CHECK_CA_FILE: ${GATEWAY_CHECK_CA_FILE:-}
       GATEWAY_SEED_CONFIG: ${GATEWAY_SEED_CONFIG:-}
+      # Routes from the admin panel: where they may point. Blank: no routes. See
+      # docs/admin.md, e.g. "containers host.docker.internal".
+      GATEWAY_ROUTE_TARGETS: ${GATEWAY_ROUTE_TARGETS:-}
     volumes:
       - gateway-data:/data
       - traefik-dynamic:/traefik-dynamic

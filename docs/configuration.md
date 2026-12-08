@@ -38,6 +38,7 @@ wizard instead (see [deploy.md](deploy.md#first-start-and-the-setup-wizard)).
 | `GATEWAY_DB` | `/data/gateway.db` | SQLite file |
 | `GATEWAY_SEED_CONFIG` | `/config/config.toml` | optional first-start seed |
 | `TRAEFIK_DYNAMIC_DIR` | off (compose: `/traefik-dynamic`) | where the gateway writes its Traefik routes and middleware |
+| `GATEWAY_ROUTE_TARGETS` | off | where routes from the admin panel may point: `containers`, CIDRs, hostnames (see [admin.md](admin.md#routes)); needs `TRAEFIK_DYNAMIC_DIR` |
 | `GATEWAY_INTERNAL_HOST` | `gateway` | how Traefik reaches the gateway, in that file |
 | `TRAEFIK_ENTRYPOINT` | `websecure` | entrypoint of the gateway's own routes |
 | `TRAEFIK_CERT_RESOLVER` | none (compose: `le`, or `le-dns` with a DNS provider) | certificate resolver on the gateway's routes |

@@ -1181,6 +1181,7 @@ tbody.collapsed .sec-toggle::before { transform: rotate(-90deg); }
 table.people tr.person:hover td,
 table.hosts tbody tr:not(.sec-head):hover td,
 table.scopes tbody tr:not(.sec-head):hover td,
+table.routes tbody tr:hover td,
 table.devices tr:not(:has(th)):hover td,
 table.audit tbody tr:hover td,
 .card.flush > table tbody tr:hover td {
@@ -1564,6 +1565,8 @@ label.check {
   cursor: pointer;
 }
 label.check input { margin: 0; flex: none; }
+/* A long label stays beside its checkbox rather than wrapping below it. */
+label.check > span { flex: 1 1 0; min-width: 12ch; }
 .radios label.check { margin: 8px 0; font-weight: 400; }
 .preview { font-size: 13.5px; color: var(--muted); margin: 8px 0 0; }
 
@@ -1635,7 +1638,7 @@ details.other input.unknown-input { border-color: var(--warn); }
 
 /* Audit & scrollable wide tables with visible scroll cue */
 .card.flush.scroll,
-.table-scroll:has(table:not(.devices):not(.hosts):not(.scopes):not(.public-rules)) {
+.table-scroll:has(table:not(.devices):not(.hosts):not(.scopes):not(.public-rules):not(.routes)) {
   overflow-x: auto;
   overflow-y: hidden;
   background-image:
@@ -1722,17 +1725,18 @@ details.other input.unknown-input { border-color: var(--warn); }
   .attention td.acts form { display: block; width: 100%; }
   .attention td.acts button { width: 100%; min-height: 44px; font-size: 15px; }
 
-  /* Stack account-keys, devices, hosts, scopes, public-rules & diag tables (no page-level overflow) */
+  /* Stack account-keys, devices, hosts, scopes, public-rules, routes & diag tables (no page-level overflow) */
   .card.flush.scroll:has(table.hosts),
   .card.flush.scroll:has(table.scopes),
   .card.flush.scroll:has(table.public-rules),
   .card.flush.scroll:has(table.devices),
   .table-scroll:has(table.devices),
   .table-scroll:has(table.scopes),
-  .table-scroll:has(table.public-rules) { overflow-x: visible; background-image: none; }
+  .table-scroll:has(table.public-rules),
+  .table-scroll:has(table.routes) { overflow-x: visible; background-image: none; }
 
-  :is(table.account-keys, table.devices, table.hosts, table.scopes, table.public-rules, .diag-block table) thead,
-  :is(table.account-keys, table.devices, table.hosts, table.scopes, table.public-rules, .diag-block table) tr:has(> th:not([scope=rowgroup])) {
+  :is(table.account-keys, table.devices, table.hosts, table.scopes, table.public-rules, table.routes, .diag-block table) thead,
+  :is(table.account-keys, table.devices, table.hosts, table.scopes, table.public-rules, table.routes, .diag-block table) tr:has(> th:not([scope=rowgroup])) {
     position: absolute;
     width: 1px;
     height: 1px;
@@ -1741,17 +1745,17 @@ details.other input.unknown-input { border-color: var(--warn); }
     white-space: nowrap;
   }
 
-  :is(table.account-keys, table.devices, table.hosts, table.scopes, table.public-rules, .diag-block table) tr:not(.sec-head):not(:has(> th)) {
+  :is(table.account-keys, table.devices, table.hosts, table.scopes, table.public-rules, table.routes, .diag-block table) tr:not(.sec-head):not(:has(> th)) {
     display: flex;
     flex-direction: column;
     gap: 6px;
     padding: 12px 14px;
     border-bottom: 1px solid var(--line);
   }
-  :is(table.account-keys, table.devices, table.hosts, table.scopes, table.public-rules, .diag-block table) tbody:last-of-type tr:last-child {
+  :is(table.account-keys, table.devices, table.hosts, table.scopes, table.public-rules, table.routes, .diag-block table) tbody:last-of-type tr:last-child {
     border-bottom: 0;
   }
-  :is(table.account-keys, table.devices, table.hosts, table.scopes, table.public-rules, .diag-block table) td {
+  :is(table.account-keys, table.devices, table.hosts, table.scopes, table.public-rules, table.routes, .diag-block table) td {
     display: block;
     width: 100%;
     padding: 0;
@@ -1760,14 +1764,14 @@ details.other input.unknown-input { border-color: var(--warn); }
     white-space: normal;
     overflow-wrap: anywhere;
   }
-  :is(table.account-keys, table.devices, table.hosts, table.scopes, table.public-rules, .diag-block table) :is(td:first-child, td:last-child) {
+  :is(table.account-keys, table.devices, table.hosts, table.scopes, table.public-rules, table.routes, .diag-block table) :is(td:first-child, td:last-child) {
     padding-left: 0;
     padding-right: 0;
   }
-  :is(table.account-keys, table.devices, table.hosts, table.scopes, table.public-rules) td:first-child {
+  :is(table.account-keys, table.devices, table.hosts, table.scopes, table.public-rules, table.routes) td:first-child {
     font-weight: 600;
   }
-  :is(table.account-keys, table.devices, table.hosts, table.scopes, table.public-rules) td code {
+  :is(table.account-keys, table.devices, table.hosts, table.scopes, table.public-rules, table.routes) td code {
     overflow-wrap: anywhere;
     word-break: break-word;
   }
@@ -1776,14 +1780,14 @@ details.other input.unknown-input { border-color: var(--warn); }
     color: var(--muted);
     font-weight: 400;
   }
-  :is(table.account-keys, table.devices, table.hosts, table.scopes, table.public-rules) td.acts {
+  :is(table.account-keys, table.devices, table.hosts, table.scopes, table.public-rules, table.routes) td.acts {
     width: 100%;
     padding-top: 4px;
   }
-  :is(table.account-keys, table.devices, table.hosts, table.scopes, table.public-rules) td.acts:empty {
+  :is(table.account-keys, table.devices, table.hosts, table.scopes, table.public-rules, table.routes) td.acts:empty {
     display: none;
   }
-  :is(table.account-keys, table.devices, table.hosts, table.scopes, table.public-rules) td.acts .row {
+  :is(table.account-keys, table.devices, table.hosts, table.scopes, table.public-rules, table.routes) td.acts .row {
     justify-content: flex-start;
     flex-wrap: wrap;
   }

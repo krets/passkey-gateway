@@ -132,6 +132,14 @@ CREATE TABLE IF NOT EXISTS public_patterns (
     kind       TEXT NOT NULL CHECK (kind IN ('exact', 'wildcard', 'regex')),
     created_at INTEGER NOT NULL
 );
+-- Routes from the admin panel, written for Traefik's file provider (routes.py).
+CREATE TABLE IF NOT EXISTS routes (
+    id         INTEGER PRIMARY KEY,
+    host       TEXT NOT NULL UNIQUE,
+    target     TEXT NOT NULL,         -- backend URL, checked against GATEWAY_ROUTE_TARGETS
+    insecure   INTEGER NOT NULL DEFAULT 0,  -- https backend with a self-signed certificate
+    created_at INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS meta (
     key   TEXT PRIMARY KEY,
     value TEXT NOT NULL
@@ -800,6 +808,25 @@ class Store:
         return True
 
     # ---- meta / discovery ------------------------------------------------
+
+    # ---- routes ----------------------------------------------------------
+
+    def routes(self) -> list[sqlite3.Row]:
+        return self.q("SELECT * FROM routes ORDER BY host")
+
+    def add_route(self, host: str, target: str, insecure: bool) -> sqlite3.Row:
+        try:
+            self.q("INSERT INTO routes (host, target, insecure, created_at) VALUES (?,?,?,?)",
+                   host, target, int(insecure), now())
+        except sqlite3.IntegrityError:
+            raise ValueError(f"{host} already has a route") from None
+        return self.one("SELECT * FROM routes WHERE host=?", host)
+
+    def remove_route(self, host: str) -> sqlite3.Row | None:
+        row = self.one("SELECT * FROM routes WHERE host=?", host)
+        if row is not None:
+            self.q("DELETE FROM routes WHERE id=?", row["id"])
+        return row
 
     def get_meta(self, key: str, default=None):
         row = self.one("SELECT value FROM meta WHERE key=?", key)
